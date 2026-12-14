@@ -1,6 +1,19 @@
-# Voxl desktop build 3
+# Voxl desktop build 4
 
 For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep the previous executable until you have tested remote control and a call. This build was compiled on Linux for macOS 14+ (Apple Silicon and Intel) and CachyOS x86-64. The Mac executable uses ad-hoc signing and Homebrew x264 and Opus.
+
+## Upgrading from build 3
+
+Only the Mac Meet microphone relay has changed. Keep extension **1.3.0**, your existing pairing and service settings. No LaunchAgent edits are required. This build leaves any existing process-wide Interactive override in place.
+
+- **Automatic updates already enabled on the Mac** — disconnect the viewer when convenient. The next scheduled check can install build 4 while idle. To run it immediately from a local Mac session, use `python3 ~/.local/share/voxl-updates/voxl-update apply`. If it rolls back, check the updater log before trying a manual install.
+- **Manual upgrade** — extract the Mac ZIP and run `./check-mac` before stopping the old host. If it passes, back up the current binary, replace it in place and restart the same service with `--microphone-extension` still enabled. Verify remote control. If the new host fails, restore the backup and restart the original service. macOS may ask again for Screen Recording and Accessibility.
+
+### Check the microphone
+
+`./voxl --check-mic-clock` tests the timer for four seconds without accessing a microphone. The target is about 200 wakeups. The check requires at least 95% of the target rate and both scheduling requests to succeed. A terminal test can differ from a background service.
+
+Share your microphone in Voxl, select **Voxl Microphone** in Meet on the Mac and speak for at least five seconds. Look in the running host's logs for `mic clock: interactive=true, precise timer=true`, followed by the wakeup count and longest gap. Check the first four seconds for about 200 wakeups and a longest gap close to 20 ms. Stop sharing in the Voxl toolbar and look for `mic clock: returned to normal scheduling`. Confirm speech quality with another participant. If a process-wide Interactive workaround was already enabled, the measurements include that setting.
 
 ## First upgrade from build 1 or 2
 
@@ -12,7 +25,7 @@ For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep
 
 ## Automatic updates
 
-Enable once on the host after verifying build 3. Use Python 3.10 or newer and a user-owned standalone executable. On Mac, replace both placeholders with the actual executable path and the existing LaunchAgent's Label. The service must already be running.
+Enable once on the host after verifying build 4. Use Python 3.10 or newer and a user-owned standalone executable. On Mac, replace both placeholders with the actual executable path and the existing LaunchAgent's Label. The service must already be running.
 
 ```sh
 python3 ./voxl-update enable --binary "/path/to/voxl" --service "your.launchagent.label"

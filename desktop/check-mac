@@ -11,6 +11,11 @@ export HOME="$temp"
 ./voxl --help > "$temp/help" 2>&1
 grep -qF -- --camera-extension "$temp/help"
 grep -qF -- --microphone-extension "$temp/help"
+grep -qF -- --check-mic-clock "$temp/help"
+./voxl --check-mic-clock || {
+  echo "Microphone timer check failed. Keep the running host and retry when idle." >&2
+  exit 1
+}
 ./setup-camera files >/dev/null
 ext="$temp/Library/Application Support/voxl/camera-extension"
 for f in manifest.json pairing.json camera.js bridge.js worker.js; do

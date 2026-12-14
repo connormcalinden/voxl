@@ -113,6 +113,13 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     if help::print_if_asked(&args) {
         return;
     }
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == "--check-mic-clock") {
+        if !extension::check_mic_clock() {
+            std::process::exit(1);
+        }
+        return;
+    }
     let a = parse_args(args);
     if let Some(browser) = a.get("install-camera-extension") {
         if let Err(e) = extension::install(browser) {

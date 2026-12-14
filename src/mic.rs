@@ -52,6 +52,8 @@ const MAX_QUEUED: usize = 6 * FRAME;
 #[derive(Default)]
 pub struct Queue {
     samples: VecDeque<i16>,
+    #[cfg(any(target_os = "macos", test))]
+    last_audio: Option<Instant>,
     playing: bool,
     dropped: usize,
     /// Times the jitter queue ran dry mid-stream (each one is an audible gap).
@@ -59,6 +61,18 @@ pub struct Queue {
     // Add one frame of protection after a gap, up to 80 ms total.
     extra: usize,
     stable: usize,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Queue {
+    // Start on actual decoded audio, including quiet PCM. Stop clears the
+    // queue immediately. A stalled sender must not keep the boost forever.
+    pub(crate) fn needs_precise_timer(&self, listening: bool, now: Instant) -> bool {
+        listening
+            && self
+                .last_audio
+                .is_some_and(|t| now.duration_since(t).as_secs() < 1)
+    }
 }
 
 /// The next 20 ms to play: queued audio once the jitter buffer has filled, else silence.
@@ -205,6 +219,10 @@ pub(crate) fn start(
             };
             let push = |samples: &[i16]| {
                 let mut q = queue.lock();
+                #[cfg(any(target_os = "macos", test))]
+                if !samples.is_empty() {
+                    q.last_audio = Some(Instant::now());
+                }
                 q.samples.extend(samples);
                 let over = q.samples.len().saturating_sub(MAX_QUEUED);
                 if over > 0 {
@@ -283,4 +301,41 @@ fn jitter_guard_grows_after_gap_and_relaxes_on_stable_audio() {
         assert_eq!(frame[0], 9);
     }
     assert_eq!(q.lock().extra, 0);
+}
+
+#[test]
+fn precision_requires_a_live_sender_and_listener() {
+    use std::time::Duration;
+    // Hand the writer's actual jitter queue back to the test. Wait until
+    // the decoder has processed the final command and released its Arc.
+    let decoded = |commands: Vec<MicMsg>| {
+        let (tx, rx) = mpsc::channel();
+        let input = start(move |queue| tx.send(queue).unwrap(), Hub::new());
+        for cmd in commands {
+            input.send(cmd).unwrap();
+        }
+        drop(input);
+        let queue = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&queue) > 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Arc::try_unwrap(queue).ok().unwrap().into_inner()
+    };
+    use MicMsg::{Pcm, Start, Stop};
+    let quiet = || Bytes::from_static(&[0; FRAME * 2]);
+    let queue = decoded(vec![Start(1), Pcm(1, quiet()), Stop(2)]);
+    let now = queue.last_audio.unwrap();
+    assert!(!queue.needs_precise_timer(false, now));
+    assert!(queue.needs_precise_timer(true, now + Duration::from_millis(120)));
+    assert!(!queue.needs_precise_timer(true, now + Duration::from_secs(1)));
+    for cmds in [
+        vec![Start(1), Pcm(2, quiet())],
+        vec![Start(1), Pcm(1, Bytes::new())],
+        vec![Start(1), Pcm(1, quiet()), Stop(1)],
+        vec![Start(1), Pcm(1, quiet()), Start(2)],
+    ] {
+        assert!(!decoded(cmds).needs_precise_timer(true, Instant::now()));
+    }
 }

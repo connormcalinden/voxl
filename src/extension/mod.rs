@@ -1,7 +1,11 @@
 //! Local camera and microphone channels for the bundled Meet extension. Never expose this
 //! listener on the desktop streaming port, even with authentication disabled.
 mod install;
+#[cfg(target_os = "macos")]
+mod mac_clock;
 pub use install::install;
+#[cfg(target_os = "macos")]
+pub(crate) use mac_clock::check_mic_clock;
 
 use crate::hub::{Hub, Out};
 use crate::webcam::{parse_frame, Camera};
@@ -45,6 +49,16 @@ pub struct Relay {
     audio: broadcast::Sender<Message>,
 }
 
+const PERIOD: Duration = Duration::from_millis(20);
+
+fn sleep_tick(due: &mut Instant) {
+    *due += PERIOD;
+    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    if due.elapsed() > PERIOD {
+        *due = Instant::now();
+    }
+}
+
 impl Relay {
     pub(crate) fn new(hub: Arc<Hub>) -> Arc<Self> {
         Arc::new(Self {
@@ -63,14 +77,24 @@ impl Relay {
             move |queue| {
                 let mut frame = [0i16; crate::mic::FRAME];
                 let mut bytes = [0u8; crate::mic::FRAME * 2];
-                let period = Duration::from_millis(20);
                 let mut due = Instant::now();
+                #[cfg(target_os = "macos")]
+                let mut clock = None;
                 loop {
-                    due += period;
-                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
-                    if due.elapsed() > period {
-                        due = Instant::now();
+                    #[cfg(target_os = "macos")]
+                    {
+                        let listening = audio.receiver_count() > 0;
+                        if queue.lock().needs_precise_timer(listening, Instant::now()) {
+                            clock
+                                .get_or_insert_with(mac_clock::Clock::new)
+                                .tick(&mut due);
+                        } else {
+                            clock = None;
+                            sleep_tick(&mut due);
+                        }
                     }
+                    #[cfg(not(target_os = "macos"))]
+                    sleep_tick(&mut due);
                     crate::mic::next_frame(&queue, &mut frame);
                     if audio.receiver_count() == 0 {
                         continue;

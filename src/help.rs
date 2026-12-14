@@ -105,6 +105,7 @@ const PORTAL: &str = "";
 #[cfg(target_os = "macos")]
 const DESKTOP: &str = "
 Desktop (this Mac's screen):
+  --check-mic-clock             test the Meet relay timer for four seconds and exit
   --display                     display to stream: an index (0 is the main
                                 display) or a display ID
   --capture-scale               streamed pixels per point (default: native,
