@@ -88,6 +88,16 @@ impl Queue {
     }
 }
 
+/// Drops buffered audio and resets playback state so an idle writer waking for a new
+/// subscriber starts from fresh speech instead of a full pre-subscription backlog.
+pub(crate) fn clear(queue: &Mutex<Queue>) {
+    let mut q = queue.lock();
+    q.samples.clear();
+    q.playing = false;
+    q.extra = 0;
+    q.stable = 0;
+}
+
 /// The next 20 ms to play: queued audio once the jitter buffer has filled, else silence.
 pub fn next_frame(queue: &Mutex<Queue>, frame: &mut [i16]) {
     let mut q = queue.lock();

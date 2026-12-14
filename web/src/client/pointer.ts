@@ -33,8 +33,24 @@ export function setupPointer(
 	let pos: { x: number; y: number } | null = null;
 	let trackpad = false;
 
+	/** Cached on-screen rect of the surface to avoid forcing layout on every pointermove. */
+	let rect: DOMRect | null = null;
+	function invalidateRect() {
+		rect = null;
+	}
+	function surfaceRect(): DOMRect {
+		if (!rect || !rect.width || !rect.height)
+			rect = surface.getBoundingClientRect();
+		return rect;
+	}
+	if (typeof ResizeObserver !== 'undefined')
+		new ResizeObserver(invalidateRect).observe(surface);
+	window.addEventListener('resize', invalidateRect);
+	window.visualViewport?.addEventListener('resize', invalidateRect);
+	window.visualViewport?.addEventListener('scroll', invalidateRect);
+
 	function toDesk(p: { clientX: number; clientY: number }): [number, number] {
-		const r = surface.getBoundingClientRect();
+		const r = surfaceRect();
 		const x = Math.round(((p.clientX - r.left) * app.desk.w) / r.width);
 		const y = Math.round(((p.clientY - r.top) * app.desk.h) / r.height);
 		return [
@@ -73,7 +89,7 @@ export function setupPointer(
 		if (!app.desk.w) return;
 		const from = pos ?? { x: app.desk.w / 2, y: app.desk.h / 2 };
 		const at = moveDesk(from.x + dx, from.y + dy, force);
-		const r = surface.getBoundingClientRect();
+		const r = surfaceRect();
 		const cx = r.left + (at.x * r.width) / app.desk.w,
 			cy = r.top + (at.y * r.height) / app.desk.h;
 		const px = inside(cx, window.innerWidth),
@@ -100,7 +116,7 @@ export function setupPointer(
 		});
 	}
 	/** Desktop pixels per on-screen pixel. */
-	const deskPerPx = () => app.desk.w / surface.getBoundingClientRect().width;
+	const deskPerPx = () => app.desk.w / surfaceRect().width;
 
 	const touch = createTouch(app, {
 		moveTo: (x, y) => move({ clientX: x, clientY: y }, true),
@@ -133,6 +149,7 @@ export function setupPointer(
 		}
 	});
 	surface.addEventListener('pointerdown', (e) => {
+		invalidateRect();
 		e.preventDefault();
 		onInteract();
 		if (e.pointerType === 'touch') {
@@ -166,6 +183,7 @@ export function setupPointer(
 	// The touch captures the pointer to the surface, so its other events come there.
 	pad.addEventListener('pointerdown', (e) => {
 		if (e.pointerType !== 'touch') return;
+		invalidateRect();
 		e.preventDefault();
 		onInteract();
 		touch.down(e);
@@ -186,6 +204,7 @@ export function setupPointer(
 
 	return {
 		reset,
+		invalidateRect,
 		/** Touch moves a cursor like a laptop's trackpad (touch.ts) instead of pointing. */
 		setTrackpad(on: boolean) {
 			trackpad = on;

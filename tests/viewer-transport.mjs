@@ -464,8 +464,38 @@ function testTransport() {
 	assert.equal(sent.length, paused);
 	packet(0x12);
 	assert.equal(sent.at(-1)[4], 0x12);
+	// Zero-copy pre-framed media buffers (`head: 5`) write the timestamp in-place
+	// without allocating a second buffer on dedicated sockets too.
+	const preDed = new Uint8Array(5 + 3);
+	preDed.set([0x12, 42, 99], 5);
+	fromPage({ data: { t: 'sendBin', at: now, head: 5, d: preDed.buffer } });
+	const dedOut = sent.at(-1);
+	assert.equal(dedOut.buffer, preDed.buffer);
+	assert.equal(dedOut.byteOffset, 1);
+	assert.equal(dedOut.byteLength, 4 + 3);
+	assert.equal(
+		new DataView(dedOut.buffer, dedOut.byteOffset, 4).getUint32(0),
+		Math.floor(now)
+	);
+	assert.equal(dedOut[4], 0x12);
+	assert.equal(dedOut[5], 42);
+	assert.equal(dedOut[6], 99);
 	command('mi,0');
 	video(1);
 	assert.equal(sent.at(-1)[5], 0x14);
+	// Same pre-framed buffer on the timed fallback desktop socket.
+	const pre = new Uint8Array(5 + 7);
+	pre.set([0x14, 1, 0, 0, 0, 9, 77], 5);
+	fromPage({ data: { t: 'sendBin', at: now, head: 5, d: pre.buffer } });
+	const timedOut = sent.at(-1);
+	assert.equal(timedOut.buffer, pre.buffer);
+	assert.equal(timedOut.byteOffset, 0);
+	assert.equal(timedOut[0], 0x16);
+	assert.equal(
+		new DataView(timedOut.buffer, 1, 4).getUint32(0),
+		Math.floor(now)
+	);
+	assert.equal(timedOut[5], 0x14);
+	assert.equal(timedOut[11], 77);
 	console.log('Isolated spike, rising voice RTT and camera pause passed');
 }

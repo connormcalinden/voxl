@@ -6,6 +6,7 @@ use super::stream::{self, OutputType};
 use crate::hub::{Hub, Out};
 use bytes::Bytes;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -35,38 +36,46 @@ const FRAME: usize = 480;
 struct Encoder {
     enc: *mut c_void,
     /// Interleaved stereo samples waiting for a whole frame.
-    pending: Vec<i16>,
+    pending: VecDeque<i16>,
+    /// Reusable PCM frame buffer (avoids per-10 ms Vec allocation).
+    pcm: [i16; FRAME * 2],
+    /// `[0x02][Opus payload]` reusable output buffer.
     out: Vec<u8>,
 }
 unsafe impl Send for Encoder {}
 
+#[inline]
+fn to_i16(x: f32) -> i16 {
+    (x.clamp(-1.0, 1.0) * 32767.0) as i16
+}
+
 impl Encoder {
-    fn push(&mut self, hub: &Hub, l: &[f32], r: &[f32]) {
-        for (&a, &b) in l.iter().zip(r) {
-            self.pending.push((a.clamp(-1.0, 1.0) * 32767.0) as i16);
-            self.pending.push((b.clamp(-1.0, 1.0) * 32767.0) as i16);
-        }
+    fn drain_frames(&mut self, hub: &Hub) {
         while self.pending.len() >= FRAME * 2 {
-            let pcm: Vec<i16> = self.pending.drain(..FRAME * 2).collect();
-            if pcm.iter().all(|&s| s == 0) {
+            let mut silent = true;
+            for dst in &mut self.pcm {
+                let s = self.pending.pop_front().unwrap();
+                *dst = s;
+                if s != 0 {
+                    silent = false;
+                }
+            }
+            if silent {
                 continue;
             }
             let n = unsafe {
                 opus_encode(
                     self.enc,
-                    pcm.as_ptr(),
+                    self.pcm.as_ptr(),
                     FRAME as c_int,
-                    self.out.as_mut_ptr(),
-                    self.out.len() as i32,
+                    self.out[1..].as_mut_ptr(),
+                    (self.out.len() - 1) as i32,
                 )
             };
             if n <= 0 {
                 continue;
             }
-            let mut m = Vec::with_capacity(n as usize + 1);
-            m.push(0x02);
-            m.extend_from_slice(&self.out[..n as usize]);
-            let b = Bytes::from(m);
+            let b = Bytes::copy_from_slice(&self.out[..n as usize + 1]);
             for c in hub.clients.lock().iter() {
                 if c.audio.load(Ordering::Relaxed) {
                     c.send(Out::Bin(b.clone()));
@@ -74,69 +83,75 @@ impl Encoder {
             }
         }
     }
-}
 
-/// Planar or interleaved float samples of one audio sample buffer as (left, right).
-unsafe fn samples(sb: CMSampleBufferRef) -> Option<(Vec<f32>, Vec<f32>)> {
-    let asbd =
-        CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sb))
-            .as_ref()?;
-    if asbd.mFormatFlags & kAudioFormatFlagIsFloat == 0 || asbd.mBitsPerChannel != 32 {
-        return None;
-    }
-    // Ask how big the buffer list must be, then fill one that size.
-    let mut need = 0usize;
-    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-        sb,
-        &mut need,
-        std::ptr::null_mut(),
-        0,
-        std::ptr::null(),
-        std::ptr::null(),
-        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-        std::ptr::null_mut(),
-    );
-    if need == 0 || need > std::mem::size_of::<AudioBufferList8>() {
-        return None;
-    }
-    let mut list: AudioBufferList8 = std::mem::zeroed();
-    let mut block: CFTypeRef = std::ptr::null();
-    let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-        sb,
-        std::ptr::null_mut(),
-        &mut list,
-        need,
-        std::ptr::null(),
-        std::ptr::null(),
-        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-        &mut block,
-    );
-    if st != 0 {
-        return None;
-    }
-    let buf = |i: usize| {
-        let b = list.mBuffers[i];
-        std::slice::from_raw_parts(b.mData as *const f32, b.mDataByteSize as usize / 4)
-    };
-    let r = if list.mNumberBuffers >= 2 {
-        Some((buf(0).to_vec(), buf(1).to_vec()))
-    } else if list.mNumberBuffers == 1 {
-        let ch = asbd.mChannelsPerFrame.max(1) as usize;
-        let s = buf(0);
-        let l: Vec<f32> = s.iter().step_by(ch).copied().collect();
-        let r: Vec<f32> = if ch > 1 {
-            s.iter().skip(1).step_by(ch).copied().collect()
-        } else {
-            l.clone()
+    /// Reads planar or interleaved float samples directly from CoreMedia into `pending`
+    /// without intermediate Vec<f32> allocations, then encodes any full 10 ms frames.
+    unsafe fn push_sample_buffer(&mut self, hub: &Hub, sb: CMSampleBufferRef) {
+        let Some(asbd) = CMAudioFormatDescriptionGetStreamBasicDescription(
+            CMSampleBufferGetFormatDescription(sb),
+        )
+        .as_ref() else {
+            return;
         };
-        Some((l, r))
-    } else {
-        None
-    };
-    if !block.is_null() {
-        CFRelease(block);
+        if asbd.mFormatFlags & kAudioFormatFlagIsFloat == 0 || asbd.mBitsPerChannel != 32 {
+            return;
+        }
+        let mut need = 0usize;
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb,
+            &mut need,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            std::ptr::null_mut(),
+        );
+        if need == 0 || need > std::mem::size_of::<AudioBufferList8>() {
+            return;
+        }
+        let mut list: AudioBufferList8 = std::mem::zeroed();
+        let mut block: CFTypeRef = std::ptr::null();
+        let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb,
+            std::ptr::null_mut(),
+            &mut list,
+            need,
+            std::ptr::null(),
+            std::ptr::null(),
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            &mut block,
+        );
+        if st != 0 {
+            return;
+        }
+        let buf = |i: usize| {
+            let b = list.mBuffers[i];
+            std::slice::from_raw_parts(b.mData as *const f32, b.mDataByteSize as usize / 4)
+        };
+        if list.mNumberBuffers >= 2 {
+            let (l, r) = (buf(0), buf(1));
+            self.pending.reserve(l.len().min(r.len()) * 2);
+            for (&a, &b) in l.iter().zip(r) {
+                self.pending.push_back(to_i16(a));
+                self.pending.push_back(to_i16(b));
+            }
+        } else if list.mNumberBuffers == 1 {
+            let ch = asbd.mChannelsPerFrame.max(1) as usize;
+            let s = buf(0);
+            self.pending.reserve((s.len() / ch) * 2);
+            for frame in s.chunks_exact(ch) {
+                let l = to_i16(frame[0]);
+                let r = if ch > 1 { to_i16(frame[1]) } else { l };
+                self.pending.push_back(l);
+                self.pending.push_back(r);
+            }
+        }
+        if !block.is_null() {
+            CFRelease(block);
+        }
+        self.drain_frames(hub);
     }
-    r
 }
 
 pub fn spawn(_device: String, bitrate: i32, hub: Arc<Hub>) {
@@ -150,10 +165,13 @@ pub fn spawn(_device: String, bitrate: i32, hub: Arc<Hub>) {
                 return;
             }
             unsafe { opus_encoder_ctl(enc, 4002, bitrate as c_int) };
+            let mut out = vec![0u8; 4001];
+            out[0] = 0x02;
             let encoder = Arc::new(Mutex::new(Encoder {
                 enc,
-                pending: Vec::with_capacity(FRAME * 4),
-                out: vec![0u8; 4000],
+                pending: VecDeque::with_capacity(FRAME * 4),
+                pcm: [0i16; FRAME * 2],
+                out,
             }));
             let want = || {
                 hub.clients
@@ -163,7 +181,7 @@ pub fn spawn(_device: String, bitrate: i32, hub: Arc<Hub>) {
             };
             loop {
                 if !want() {
-                    std::thread::sleep(Duration::from_millis(200));
+                    hub.wait_audio_clients();
                     continue;
                 }
                 let (e, h) = (encoder.clone(), hub.clone());
@@ -171,9 +189,7 @@ pub fn spawn(_device: String, bitrate: i32, hub: Arc<Hub>) {
                     if ty != OutputType::Audio {
                         return;
                     }
-                    if let Some((l, r)) = unsafe { samples(sb) } {
-                        e.lock().push(&h, &l, &r);
-                    }
+                    unsafe { e.lock().push_sample_buffer(&h, sb) };
                 };
                 // Audio rides on a display stream; keep its video as small and rare as possible.
                 let s = stream::start(

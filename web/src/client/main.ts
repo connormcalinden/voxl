@@ -80,6 +80,18 @@ function main() {
 				[msg.buffer]
 			);
 		},
+		sendMedia: (buf, head) => {
+			if (app.readOnly || !app.desk.w) return;
+			post(
+				{
+					t: 'sendBin',
+					d: buf,
+					head,
+					at: performance.timeOrigin + performance.now(),
+				},
+				[buf]
+			);
+		},
 		surface: el('surface'),
 		kbd: el<HTMLTextAreaElement>('kbd'),
 		tools: el('tools'),
@@ -92,13 +104,15 @@ function main() {
 	};
 
 	const cursor = createCursor(app);
-	const zoom = createZoom(app);
+	let invalidatePointer: (() => void) | undefined;
+	const zoom = createZoom(app, () => invalidatePointer?.());
 	const useVideo =
 		params.get('present') !== 'canvas' &&
 		typeof MediaStreamTrackGenerator !== 'undefined';
 	const video = createVideo(app, canvas, useVideo, () => {
 		cursor.apply();
 		zoom.fit();
+		invalidatePointer?.();
 	});
 	const clipboard = createClipboard(app);
 	const audio = createAudio(app);
@@ -109,6 +123,7 @@ function main() {
 	};
 	const keyboard = setupKeyboard(app, clipboard, onInteract);
 	const pointer = setupPointer(app, zoom, onInteract, keyboard.releaseAll);
+	invalidatePointer = pointer.invalidateRect;
 	function release() {
 		pointer.reset();
 		keyboard.releaseAll();
@@ -186,6 +201,7 @@ function main() {
 					reconnecting = true;
 					app.desk.w = app.desk.h = 0;
 					release();
+					cursor.reset();
 					settings.disconnected();
 					mic.setup(false);
 					camera.setup(null);

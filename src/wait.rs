@@ -23,7 +23,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-#[cfg(all(target_os = "linux", feature = "portal"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,14 +41,15 @@ pub struct Activity {
     map: Mutex<Map>,
     /// The latest change's sequence number; wakes waiting requests.
     seq: watch::Sender<u64>,
-    #[cfg(all(target_os = "linux", feature = "portal"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
     stream: Stream,
 }
 
-/// What `/wait` and the portal backend's capture (portal/capture.rs) tell each other. The
-/// capture pauses its stream while nothing needs frames, and a waiting request does;
-/// while the stream is paused, or resumed with no frame in yet, changes may be missing.
-#[cfg(all(target_os = "linux", feature = "portal"))]
+/// What `/wait` and pausable captures (portal/capture.rs, mac/capture.rs) tell each
+/// other. The capture pauses its stream while nothing needs frames, and a waiting
+/// request does; while the stream is paused, or resumed with no frame in yet, changes
+/// may be missing.
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
 #[derive(Default)]
 struct Stream {
     /// Requests waiting now.
@@ -106,7 +107,7 @@ impl Default for Activity {
                 reset: start,
             }),
             seq: watch::channel(0).0,
-            #[cfg(all(target_os = "linux", feature = "portal"))]
+            #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
             stream: Stream::default(),
         }
     }
@@ -211,11 +212,11 @@ fn parse_region(v: &str) -> Option<Rect> {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "portal"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
 impl Activity {
     /// Whether a `/wait` is waiting.
     pub fn watched(&self) -> bool {
-        self.stream.waiting.load(Ordering::Relaxed) > 0
+        self.stream.waiting.load(Ordering::SeqCst) > 0
     }
 
     /// The capture is (or is no longer) behind the screen. The capture thread notes the
@@ -232,18 +233,16 @@ impl Activity {
     }
 
     /// Counts a waiting request until the guard is dropped, and wakes the capture thread
-    /// (`hub`'s) if the stream is paused, so it resumes.
+    /// (`hub`'s) so a paused or pausing stream resumes promptly.
     fn waiting<'a>(&'a self, hub: &Hub) -> impl Drop + 'a {
         struct Waiting<'a>(&'a AtomicUsize);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
+                self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        self.stream.waiting.fetch_add(1, Ordering::Relaxed);
-        if self.stale() {
-            hub.wake();
-        }
+        self.stream.waiting.fetch_add(1, Ordering::SeqCst);
+        hub.wake();
         Waiting(&self.stream.waiting)
     }
 }
@@ -279,8 +278,8 @@ pub async fn wait(
         },
     };
     let deadline = start + timeout;
-    // The portal backend keeps its stream running for a waiting request.
-    #[cfg(all(target_os = "linux", feature = "portal"))]
+    // Pausable capture backends keep their stream running for a waiting request.
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
     let _waiting = a.waiting(&hub);
     let mut rx = a.seq.subscribe();
     let timed_out = loop {
@@ -293,8 +292,8 @@ pub async fn wait(
         } else {
             Some(at.max(start) + idle)
         };
-        // Not idle while the portal's capture may be missing changes (set_stale wakes us).
-        #[cfg(all(target_os = "linux", feature = "portal"))]
+        // Not idle while a paused capture may be missing changes (set_stale wakes us).
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
         let done_at = done_at.filter(|_| change || !a.stale());
         if done_at.is_some_and(|t| t <= now) {
             break false;
@@ -358,5 +357,22 @@ mod tests {
         let r = body(wait(State(hub.clone()), Query(q)).await).await;
         assert_eq!(r["timed_out"], false);
         assert!(r["waited_ms"].as_u64().unwrap() < 1000);
+    }
+
+    #[test]
+    fn waiting_wakes_hub_even_before_stale_is_published() {
+        let hub = Hub::new();
+        hub.drain_wake();
+        assert!(!hub.activity.stale());
+        // Simulate `/wait` arriving in the window after watched() was read as false
+        // and before set_stale(true) ran: waiting() must wake the capture loop anyway.
+        let _guard = hub.activity.waiting(&hub);
+        assert!(hub.activity.watched());
+        let mut pfd = [nix::poll::PollFd::new(
+            hub.waker.waitable(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        let ready = nix::poll::poll(&mut pfd, nix::poll::PollTimeout::ZERO).unwrap();
+        assert_eq!(ready, 1, "waiting() did not wake hub when stale was false");
     }
 }

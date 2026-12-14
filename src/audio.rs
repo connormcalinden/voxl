@@ -105,7 +105,8 @@ fn start(source: Source, bitrate: i32, hub: Arc<Hub>) {
                 fragsize: frag,
             };
             let mut pcm = vec![0i16; FRAME * 2];
-            let mut out = vec![0u8; 4000];
+            let mut out = vec![0u8; 4001];
+            out[0] = 0x02;
             loop {
                 let want = || {
                     hub.clients
@@ -114,7 +115,7 @@ fn start(source: Source, bitrate: i32, hub: Arc<Hub>) {
                         .any(|c| c.audio.load(Ordering::Relaxed))
                 };
                 if !want() {
-                    std::thread::sleep(Duration::from_millis(200));
+                    hub.wait_audio_clients();
                     continue;
                 }
                 #[cfg(feature = "portal")]
@@ -166,16 +167,13 @@ fn start(source: Source, bitrate: i32, hub: Arc<Hub>) {
                         enc,
                         pcm.as_ptr(),
                         FRAME as c_int,
-                        out.as_mut_ptr(),
-                        out.len() as i32,
+                        out[1..].as_mut_ptr(),
+                        (out.len() - 1) as i32,
                     );
                     if n <= 0 {
                         continue;
                     }
-                    let mut m = Vec::with_capacity(n as usize + 1);
-                    m.push(0x02);
-                    m.extend_from_slice(&out[..n as usize]);
-                    let b = Bytes::from(m);
+                    let b = Bytes::copy_from_slice(&out[..n as usize + 1]);
                     for c in hub.clients.lock().iter() {
                         if c.audio.load(Ordering::Relaxed) {
                             c.send(Out::Bin(b.clone()));

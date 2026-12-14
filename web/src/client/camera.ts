@@ -2,14 +2,14 @@
 // the desktop as a camera (src/camera/). Off until the viewer turns it on, each session.
 // While no app on the desktop reads the camera the server says so (`want`), and frames
 // are captured but not encoded or sent.
-import { Bin } from '../protocol';
+import { Bin, MEDIA_HEAD } from '../protocol';
 import type { CameraConfig } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
 import { createDevice, preference, remember } from './device';
 
-/** A keyframe at least this often (frames), besides the ones the server asks for. */
-const KEYFRAME_EVERY = 90;
+/** A keyframe at least this often (frames) as a safety net; explicit `camkf` handles joins/drops. */
+const KEYFRAME_EVERY = 900;
 
 class Unsupported extends Error {}
 
@@ -70,11 +70,12 @@ function parseAvcC(d: Uint8Array): AvcC | null {
 	return { params, lengthSize: (d[4] & 3) + 1 };
 }
 
-/** Length-prefixed NAL units -> Annex B, with the SPS and PPS before a keyframe. */
+/** Length-prefixed NAL units -> Annex B, with `prefix` leading bytes reserved for headers. */
 function toAnnexB(
 	d: Uint8Array,
 	avc: AvcC,
-	key: boolean
+	key: boolean,
+	prefix: number
 ): Uint8Array<ArrayBuffer> {
 	const units: Uint8Array[] = key ? [...avc.params] : [];
 	for (let i = 0; i + avc.lengthSize <= d.length;) {
@@ -84,8 +85,10 @@ function toAnnexB(
 		units.push(d.subarray(i, Math.min(i + len, d.length)));
 		i += len;
 	}
-	const out = new Uint8Array(units.reduce((n, u) => n + 4 + u.length, 0));
-	let o = 0;
+	const out = new Uint8Array(
+		prefix + units.reduce((n, u) => n + 4 + u.length, 0)
+	);
+	let o = prefix;
 	for (const u of units) {
 		out.set([0, 0, 0, 1], o);
 		out.set(u, o + 4);
@@ -144,16 +147,22 @@ export function createCamera(app: App) {
 					: new Uint8Array(desc)
 			);
 		if (!on || !want) return;
-		let data = new Uint8Array(chunk.byteLength);
-		chunk.copyTo(data);
 		const key = chunk.type === 'key';
-		if (avc) data = toAnnexB(data, avc, key);
-		const msg = new Uint8Array(5 + data.length);
-		msg[0] = key ? 1 : 0;
-		new DataView(msg.buffer).setUint32(1, seq >>> 0);
+		const prefix = MEDIA_HEAD + 6;
+		let msg: Uint8Array<ArrayBuffer>;
+		if (avc) {
+			const raw = new Uint8Array(chunk.byteLength);
+			chunk.copyTo(raw);
+			msg = toAnnexB(raw, avc, key, prefix);
+		} else {
+			msg = new Uint8Array(prefix + chunk.byteLength);
+			chunk.copyTo(msg.subarray(prefix));
+		}
+		msg[MEDIA_HEAD] = Bin.Camera;
+		msg[MEDIA_HEAD + 1] = key ? 1 : 0;
+		new DataView(msg.buffer).setUint32(MEDIA_HEAD + 2, seq >>> 0);
 		seq = (seq + 1) >>> 0;
-		msg.set(data, 5);
-		app.sendBin(Bin.Camera, msg);
+		app.sendMedia(msg.buffer, MEDIA_HEAD);
 	}
 
 	/** Encodes one picture (a camera frame or the hidden video element) if wanted. */

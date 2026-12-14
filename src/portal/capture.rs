@@ -47,14 +47,16 @@ pub struct Rect {
     pub h: u32,
 }
 
-/// One frame of the stream.
+/// One frame of the stream (either the whole picture or a horizontal band `[y0, y1)`).
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     /// Bytes per row, at least `width * 4` (PipeWire buffers may pad rows).
     pub stride: usize,
-    /// BGRx (or BGRA, alpha ignored) pixels: `stride * height` bytes, B first.
+    /// BGRx (or BGRA, alpha ignored) pixels: `stride * rows` bytes, B first.
     pub data: Vec<u8>,
+    /// `Some((y0, y1))` if `data` holds only rows `[y0, y1)` to patch into the current frame.
+    pub band: Option<(u32, u32)>,
     /// What changed since the previous frame; None: everything.
     pub damage: Option<Vec<Rect>>,
     /// The first frame after the stream was resumed: its damage doesn't count what
@@ -62,12 +64,25 @@ pub struct Frame {
     pub resumed: bool,
 }
 
+/// What the unconsumed frame slot holds for a given stream size, so the producer can
+/// decide whether a partial-band copy is sufficient without holding the queue lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingBand {
+    None,
+    Band(u32, u32),
+    Full,
+}
+
 #[derive(Default)]
 struct Slot {
     /// The newest frame the video thread hasn't taken yet.
     next: Option<Frame>,
-    /// Buffers of frames the video thread is done with, for the producer to reuse.
+    /// Consumer needs a full frame before partial-band updates are usable again.
+    need_full: bool,
+    /// Full-frame buffers the video thread is done with, for the producer to reuse.
     spare: Vec<Vec<u8>>,
+    /// Partial-band buffers for reuse.
+    spare_band: Vec<Vec<u8>>,
     /// Why the stream ended, if it did.
     ended: Option<String>,
 }
@@ -88,19 +103,57 @@ impl FrameQueue {
             return Err(format!("eventfd: {}", std::io::Error::last_os_error()));
         }
         Ok(FrameQueue {
-            slot: Mutex::new(Slot::default()),
+            slot: Mutex::new(Slot {
+                need_full: true,
+                ..Slot::default()
+            }),
             // A new descriptor that nothing else owns.
             event: unsafe { OwnedFd::from_raw_fd(fd) },
             closing: Default::default(),
         })
     }
 
-    /// Producer: a buffer of `len` bytes to copy the next frame into (contents
+    /// Producer: a buffer of `len` bytes to copy the next full frame into (contents
     /// undefined), reusing one the video thread is done with when it can.
     pub fn buffer(&self, len: usize) -> Vec<u8> {
         let mut b = self.slot.lock().spare.pop().unwrap_or_default();
         b.resize(len, 0);
         b
+    }
+
+    /// Producer: a buffer of `len` bytes to copy a partial damaged band into.
+    pub fn band_buffer(&self, len: usize) -> Vec<u8> {
+        let mut b = self.slot.lock().spare_band.pop().unwrap_or_default();
+        b.resize(len, 0);
+        b
+    }
+
+    /// Producer: inspect any unconsumed frame of `(width, height)` so a band copy
+    /// covers both the replaced frame's rows and the new frame's rows.
+    pub fn pending_band(&self, width: u32, height: u32) -> PendingBand {
+        let s = self.slot.lock();
+        if s.need_full {
+            return PendingBand::Full;
+        }
+        let Some(old) = &s.next else {
+            return PendingBand::None;
+        };
+        if (old.width, old.height) != (width, height) {
+            return PendingBand::Full;
+        }
+        if old.resumed || old.damage.is_none() {
+            return PendingBand::Full;
+        }
+        match old.band {
+            Some((y0, y1)) => PendingBand::Band(y0, y1),
+            None => PendingBand::Full,
+        }
+    }
+
+    /// Ask the producer to copy a full frame next (e.g. after a consumer reset,
+    /// dropped pending frame, or mismatched partial band).
+    pub fn request_full(&self) {
+        self.slot.lock().need_full = true;
     }
 
     /// Producer: hands a frame to the video thread, replacing (and merging the damage
@@ -118,7 +171,16 @@ impl FrameQueue {
                     _ => None,
                 };
             }
-            s.spare.push(old.data);
+            if old.band.is_some() {
+                if s.spare_band.len() < 2 {
+                    s.spare_band.push(old.data);
+                }
+            } else if s.spare.len() < 2 {
+                s.spare.push(old.data);
+            }
+        }
+        if f.band.is_none() {
+            s.need_full = false;
         }
         s.next = Some(f);
         drop(s);
@@ -157,11 +219,26 @@ impl FrameQueue {
         }
     }
 
-    /// Drops the frame waiting, if any (one of the old size, after a resize request).
+    fn recycle_band(&self, data: Vec<u8>) {
+        let mut s = self.slot.lock();
+        if s.spare_band.len() < 2 {
+            s.spare_band.push(data);
+        }
+    }
+
+    /// Drops the frame waiting, if any (one of the old size, after a resize request),
+    /// and forces the next frame from the producer to be a full frame.
     pub(crate) fn drop_pending(&self) {
-        let f = self.slot.lock().next.take();
-        if let Some(f) = f {
-            self.recycle(f.data);
+        let mut s = self.slot.lock();
+        s.need_full = true;
+        if let Some(f) = s.next.take() {
+            if f.band.is_some() {
+                if s.spare_band.len() < 2 {
+                    s.spare_band.push(f.data);
+                }
+            } else if s.spare.len() < 2 {
+                s.spare.push(f.data);
+            }
         }
     }
 
@@ -170,8 +247,8 @@ impl FrameQueue {
         self.slot.lock().next.as_ref().map(|f| (f.width, f.height))
     }
 
-    /// Waits up to `timeout` for a frame.
-    fn wait_frame(&self, timeout: Duration) -> Result<Frame, String> {
+    /// Waits up to `timeout` for a full frame, skipping any in-flight partial bands.
+    fn wait_full_frame(&self, timeout: Duration) -> Result<Frame, String> {
         let until = Instant::now() + timeout;
         loop {
             {
@@ -179,8 +256,20 @@ impl FrameQueue {
                 if let Some(why) = &s.ended {
                     return Err(why.clone());
                 }
-                if let Some(f) = s.next.take() {
-                    return Ok(f);
+                match s.next.take() {
+                    Some(f) if f.band.is_none() => {
+                        s.need_full = false;
+                        return Ok(f);
+                    }
+                    Some(f) => {
+                        if s.spare_band.len() < 2 {
+                            s.spare_band.push(f.data);
+                        }
+                        s.need_full = true;
+                    }
+                    None => {
+                        s.need_full = true;
+                    }
                 }
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -288,7 +377,7 @@ impl Capturer {
     /// after each resize: the session and its stream outlive capturers.
     pub fn new(session: &Arc<Session>) -> Result<Self, String> {
         session.resume();
-        let mut frame = session.frames.wait_frame(Duration::from_secs(10))?;
+        let mut frame = session.frames.wait_full_frame(Duration::from_secs(10))?;
         if frame.stride < frame.width as usize * 4
             || frame.data.len() < frame.stride * frame.height as usize
         {
@@ -342,10 +431,15 @@ impl Capturer {
             if self.session.resume() {
                 self.stale = Some(Some(Instant::now()));
             }
-        } else if self.last_wanted.elapsed() >= PAUSE_AFTER && self.session.pause() {
-            // From now on the desktop can change without frames saying so.
-            self.stale = Some(None);
+        } else if self.stale.is_none() && self.last_wanted.elapsed() >= PAUSE_AFTER {
+            // Mark stale before asking PipeWire to pause so a concurrent `/wait`
+            // never reports idle while the stream is shutting down.
             self.session.hub.activity.set_stale(true);
+            if self.session.pause() {
+                self.stale = Some(None);
+            } else {
+                self.session.hub.activity.set_stale(false);
+            }
         }
     }
 
@@ -359,6 +453,11 @@ impl Capturer {
     /// (After that it goes ahead: an out-of-date picture beats none.)
     pub fn catching_up(&self) -> bool {
         matches!(self.stale, Some(Some(t)) if t.elapsed() < RESUME_WAIT)
+    }
+
+    /// Paused waiting for demand.
+    pub fn paused(&self) -> bool {
+        matches!(self.stale, Some(None))
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -376,6 +475,9 @@ impl Capturer {
             }
             match &s.next {
                 Some(f) if (f.width, f.height) != self.stream_size() => {
+                    if f.band.is_some() {
+                        s.need_full = true;
+                    }
                     // Left for the next capturer, built at the new size.
                     self.resize_pending = true;
                     return Ok(());
@@ -387,7 +489,21 @@ impl Capturer {
         let Some(mut f) = f else {
             return Ok(());
         };
-        if f.resumed {
+        if let Some((y0, y1)) = f.band {
+            let valid = f.width == self.frame.width
+                && f.height == self.frame.height
+                && f.stride == self.frame.stride
+                && y0 <= y1
+                && y1 <= self.frame.height
+                && (y1 - y0) as usize * f.stride <= f.data.len()
+                && y1 as usize * self.frame.stride <= self.frame.data.len();
+            if !valid {
+                q.recycle_band(f.data);
+                q.request_full();
+                return Ok(());
+            }
+        }
+        if f.resumed && f.band.is_none() {
             // What changed while the stream was paused, against the last frame kept.
             f.damage = Some(diff(&self.frame, &f));
         }
@@ -401,9 +517,21 @@ impl Capturer {
             self.damage.add(&mut self.state, r.x, r.y, r.w, r.h);
         }
         f.damage = None;
-        let old = std::mem::replace(&mut self.frame, f);
-        q.recycle(old.data);
-        if self.frame.resumed && self.stale.is_some() {
+        let resumed = f.resumed;
+        if let Some((y0, y1)) = f.band {
+            let y0 = y0 as usize;
+            let y1 = y1 as usize;
+            let bytes = (y1 - y0) * f.stride;
+            if bytes > 0 {
+                let dst_off = y0 * self.frame.stride;
+                self.frame.data[dst_off..dst_off + bytes].copy_from_slice(&f.data[..bytes]);
+            }
+            q.recycle_band(f.data);
+        } else {
+            let old = std::mem::replace(&mut self.frame, f);
+            q.recycle(old.data);
+        }
+        if resumed && self.stale.is_some() {
             self.stale = None;
             // `/wait` hears of what changed during the pause before it may call the
             // screen idle again (video.rs notes `changes` too, later; this can't wait).
@@ -541,6 +669,7 @@ mod tests {
             height: 4,
             stride: w as usize * 4 + 8,
             data: vec![0; (w as usize * 4 + 8) * 4],
+            band: None,
             damage,
             resumed: false,
         }
@@ -553,6 +682,7 @@ mod tests {
             height: h,
             stride,
             data: vec![0; stride * h as usize],
+            band: None,
             damage: None,
             resumed: true,
         };
@@ -616,27 +746,29 @@ mod tests {
         let q = FrameQueue::new().unwrap();
         q.push(frame(8, Some(vec![r(1)])));
         q.push(frame(8, Some(vec![r(2)])));
-        let f = q.wait_frame(Duration::from_millis(10)).unwrap();
+        let f = q.wait_full_frame(Duration::from_millis(10)).unwrap();
         assert_eq!(f.damage, Some(vec![r(1), r(2)]));
         // A full-damage frame in between makes the merged one full.
         q.push(frame(8, Some(vec![r(1)])));
         q.push(frame(8, None));
         q.push(frame(8, Some(vec![r(3)])));
         assert_eq!(
-            q.wait_frame(Duration::from_millis(10)).unwrap().damage,
+            q.wait_full_frame(Duration::from_millis(10)).unwrap().damage,
             None
         );
         // A new size doesn't inherit the old size's damage.
         q.push(frame(8, None));
         q.push(frame(16, Some(vec![r(3)])));
         assert_eq!(
-            q.wait_frame(Duration::from_millis(10)).unwrap().damage,
+            q.wait_full_frame(Duration::from_millis(10)).unwrap().damage,
             Some(vec![r(3)])
         );
-        assert!(q.wait_frame(Duration::from_millis(10)).is_err());
+        assert!(q.wait_full_frame(Duration::from_millis(10)).is_err());
         q.end("gone".into());
         assert_eq!(
-            q.wait_frame(Duration::from_millis(10)).err().as_deref(),
+            q.wait_full_frame(Duration::from_millis(10))
+                .err()
+                .as_deref(),
             Some("gone")
         );
     }
@@ -648,6 +780,7 @@ mod tests {
             height: h,
             stride,
             data: vec![fill; stride * h as usize],
+            band: None,
             damage: None,
             resumed,
         }
@@ -723,5 +856,103 @@ mod tests {
             c.take_damage().unwrap().map(|b| (b.y0, b.y1)),
             Some((16, 32))
         );
+    }
+
+    #[test]
+    fn partial_band_patches_only_damaged_rows_and_tracks_pending_union() {
+        let hub = crate::hub::Hub::new();
+        let s = Session::for_test(hub.clone());
+        s.frames.push(full(64, 64, 1, false));
+        let mut c = Capturer::new(&s).unwrap();
+        assert_eq!(s.frames.pending_band(64, 64), PendingBand::None);
+
+        let stride = c.frame.stride;
+        let band_frame = |y0: u32, y1: u32, fill: u8| Frame {
+            width: 64,
+            height: 64,
+            stride,
+            data: vec![fill; (y1 - y0) as usize * stride],
+            band: Some((y0, y1)),
+            damage: Some(vec![Rect {
+                x: 0,
+                y: y0 as i32,
+                w: 64,
+                h: y1 - y0,
+            }]),
+            resumed: false,
+        };
+        s.frames.push(band_frame(16, 24, 9));
+        assert_eq!(s.frames.pending_band(64, 64), PendingBand::Band(16, 24));
+        c.pump().unwrap();
+        assert!(c.frame.data[..16 * stride].iter().all(|&b| b == 1));
+        assert!(c.frame.data[16 * stride..24 * stride]
+            .iter()
+            .all(|&b| b == 9));
+        assert!(c.frame.data[24 * stride..].iter().all(|&b| b == 1));
+        assert_eq!(
+            c.take_damage().unwrap().map(|b| (b.y0, b.y1)),
+            Some((16, 24))
+        );
+    }
+
+    #[test]
+    fn rebuild_with_pending_band_and_drop_pending_force_a_full_frame() {
+        let hub = crate::hub::Hub::new();
+        let s = Session::for_test(hub.clone());
+        let stride = 64 * 4;
+        let band = |y0: u32, y1: u32, fill: u8, st: usize| Frame {
+            width: 64,
+            height: 64,
+            stride: st,
+            data: vec![fill; (y1 - y0) as usize * st],
+            band: Some((y0, y1)),
+            damage: Some(vec![Rect {
+                x: 0,
+                y: y0 as i32,
+                w: 64,
+                h: y1 - y0,
+            }]),
+            resumed: false,
+        };
+
+        // Start from a valid full frame, then queue a band and call drop_pending (as
+        // Screen::resize does). pending_band must report Full so the producer sends a
+        // full frame instead of leaving the dropped band's rows stale.
+        s.frames.push(full(64, 64, 1, false));
+        let mut c = Capturer::new(&s).unwrap();
+        s.frames.push(band(8, 16, 7, stride));
+        assert_eq!(s.frames.pending_band(64, 64), PendingBand::Band(8, 16));
+        s.frames.drop_pending();
+        assert_eq!(s.frames.pending_band(64, 64), PendingBand::Full);
+
+        // A band with a mismatched stride in pump() must be rejected without mutating
+        // the current frame or emitting damage, and must request a full frame.
+        s.frames.push(full(64, 64, 2, false));
+        c.pump().unwrap();
+        let _ = c.take_damage().unwrap();
+        assert_eq!(s.frames.pending_band(64, 64), PendingBand::None);
+        s.frames.push(band(16, 24, 9, stride + 16));
+        c.pump().unwrap();
+        assert!(c.frame.data.iter().all(|&b| b == 2));
+        assert!(c.take_damage().unwrap().is_none());
+        assert_eq!(s.frames.pending_band(64, 64), PendingBand::Full);
+
+        // Rebuild (Capturer::new) while a band is queued AND while another in-flight band
+        // arrives must skip both bands without failing and start from the next full frame.
+        drop(c);
+        s.frames.push(band(0, 8, 5, stride));
+        let frames = s.frames.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(frames.pending_band(64, 64), PendingBand::Full);
+            frames.push(band(8, 16, 6, stride));
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(frames.pending_band(64, 64), PendingBand::Full);
+            frames.push(full(64, 64, 4, false));
+        });
+        let c2 = Capturer::new(&s).unwrap();
+        producer.join().unwrap();
+        assert_eq!(c2.frame.data[0], 4);
+        assert_eq!(s.frames.pending_band(64, 64), PendingBand::None);
     }
 }

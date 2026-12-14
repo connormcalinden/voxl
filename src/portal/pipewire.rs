@@ -23,7 +23,7 @@
 //! pipewire-rs can't read the damage array or the cursor bitmap (`find_meta` returns
 //! the fixed-size part only), so buffers are read through pipewire-sys.
 
-use super::capture::{Frame, FrameQueue, Rect};
+use super::capture::{Frame, FrameQueue, PendingBand, Rect};
 use super::{Control, StreamStatus};
 use crate::hub::Hub;
 use pipewire as pw;
@@ -84,6 +84,8 @@ struct State {
     resumed: Rc<Cell<bool>>,
     /// A picture was dropped since the last one pushed.
     lost: bool,
+    /// Layout `(width, height, stride)` of the last full frame pushed; bands require a match.
+    sent_layout: Option<(u32, u32, usize)>,
 }
 
 fn serialize(obj: Object) -> Vec<u8> {
@@ -294,6 +296,7 @@ fn run(
         last_cursor: None,
         streaming: false,
         lost: false,
+        sent_layout: None,
     };
     let _listener = stream
         .add_local_listener_with_user_data(state)
@@ -612,16 +615,67 @@ unsafe fn copy_frame(
             }
         };
     let src = std::slice::from_raw_parts((d.data as *const u8).add(offset), n);
-    let mut data = st.frames.buffer(stride * h as usize);
-    data[..n].copy_from_slice(src);
+    let lost = std::mem::take(&mut st.lost);
+    let resumed = st.resumed.replace(false);
+    let damage = damage.filter(|_| !lost);
+    // Copy only the damaged row band when damage is localized, avoiding a full-screen
+    // 16-33 MB memcpy for small desktop updates (typing, cursor blink, small animations).
+    let band_range = if st.sent_layout == Some((w, h, stride)) && !resumed {
+        damage.as_deref().and_then(|rects| {
+            let mut range: Option<(u32, u32)> = None;
+            for r in rects {
+                let top = r.y.clamp(0, h as i32) as u32;
+                let bot = (r.y as i64 + r.h as i64).clamp(0, h as i64) as u32;
+                if bot > top {
+                    range = Some(match range {
+                        Some((a, b)) => (a.min(top), b.max(bot)),
+                        None => (top, bot),
+                    });
+                }
+            }
+            let (mut y0, mut y1) = range.unwrap_or((0, 0));
+            match st.frames.pending_band(w, h) {
+                PendingBand::None => {}
+                PendingBand::Band(oy0, oy1) => {
+                    if y1 <= y0 {
+                        (y0, y1) = (oy0, oy1);
+                    } else if oy1 > oy0 {
+                        y0 = y0.min(oy0);
+                        y1 = y1.max(oy1);
+                    }
+                }
+                PendingBand::Full => return None,
+            }
+            ((y1 - y0) * 2 < h).then_some((y0, y1))
+        })
+    } else {
+        None
+    };
+    let (data, band) = if let Some((y0, y1)) = band_range {
+        let rows = (y1 - y0) as usize;
+        let mut data = st.frames.band_buffer(rows * stride);
+        if rows > 0 {
+            let start = y0 as usize * stride;
+            let end = (y1 as usize * stride).min(n);
+            if end > start {
+                data[..end - start].copy_from_slice(&src[start..end]);
+            }
+        }
+        (data, Some((y0, y1)))
+    } else {
+        let mut data = st.frames.buffer(stride * h as usize);
+        data[..n].copy_from_slice(src);
+        st.sent_layout = Some((w, h, stride));
+        (data, None)
+    };
     st.frames.push(Frame {
         width: w,
         height: h,
         stride,
         data,
-        // After a dropped frame, its damage is lost: everything counts as changed.
-        damage: damage.filter(|_| !std::mem::take(&mut st.lost)),
-        resumed: st.resumed.replace(false),
+        band,
+        damage,
+        resumed,
     });
     true
 }

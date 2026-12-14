@@ -28,6 +28,9 @@ export const Bin = {
 	TimedMedia: 0x16,
 } as const;
 
+/** Leading bytes reserved before media payloads for zero-copy timestamp/fallback framing. */
+export const MEDIA_HEAD = 5;
+
 /** A horizontal band of the screen encoded as its own H.264 stream: [y, height]. */
 export type Stripe = [y: number, h: number];
 
@@ -176,7 +179,7 @@ export type ToWorker =
 	| { t: 'init'; canvas: OffscreenCanvas; url: string; presentToMain: boolean }
 	| { t: 'retry' }
 	| { t: 'send'; d: string }
-	| { t: 'sendBin'; d: ArrayBuffer; at?: number }
+	| { t: 'sendBin'; d: ArrayBuffer; at?: number; head?: number }
 	| { t: 'video'; on: boolean }
 	| { t: 'audioPort'; port: MessagePort };
 

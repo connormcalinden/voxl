@@ -7,6 +7,8 @@ export interface App {
 	send(command: string): void;
 	/** Send a binary message: `type` byte, then `bytes`. */
 	sendBin(type: number, bytes: Uint8Array): void;
+	/** Transfer a pre-framed binary buffer whose message type byte starts at `head`. */
+	sendMedia(buf: ArrayBuffer, head: number): void;
 	post(m: ToWorker, transfer?: Transferable[]): void;
 	surface: HTMLElement;
 	/** Hidden textarea that receives keyboard, IME and paste input. */

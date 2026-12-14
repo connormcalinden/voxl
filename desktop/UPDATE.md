@@ -1,14 +1,14 @@
-# Voxl desktop build 5
+# Voxl desktop build 6
 
 For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep the previous executable until you have tested remote control and a call. This build was compiled on Linux for macOS 14+ (Apple Silicon and Intel) and CachyOS x86-64. The Mac executable uses ad-hoc signing and Homebrew x264 and Opus.
 
-## Upgrading from build 3 or 4
+## Upgrading from builds 3–5
 
 The Mac host serves the updated viewer. Keep the existing pairing key, password and LaunchAgent settings. No new driver or browser permission is required by the extension.
 
-1. **Update while disconnected.** If automatic updates are enabled, the next scheduled check can install build 5 once it is published as a stable release. To check and apply from a local Mac session, run `python3 ~/.local/share/voxl-updates/voxl-update apply`. Confirm the installed build in the output or updater log.
+1. **Update while disconnected.** If automatic updates are enabled, the next scheduled check can install build 6. To check and apply from a local Mac session, run `python3 ~/.local/share/voxl-updates/voxl-update apply`. Confirm the installed build in the output or updater log.
 2. **For a manual upgrade**, extract the Mac ZIP and run `./check-mac` before stopping the host. Back up the executable, replace it in place and restart the same service with both `--microphone-extension` and `--camera-extension`. Run `./setup-camera files` in the new folder. macOS may ask for Screen Recording and Accessibility again. Restore the backup and restart the original service if the new host fails.
-3. **Reload the Meet extension** in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.4.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
+3. **Reload the Meet extension** in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.5.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
 4. **Refresh the Voxl viewer** on CachyOS with **Ctrl+Shift+R**. Share both devices and select **Voxl Camera** and **Voxl Microphone** in Meet. Confirm video, speech and keyboard input.
 
 ### Check the media connections
@@ -29,13 +29,13 @@ Share your microphone in Voxl, select **Voxl Microphone** in Meet on the Mac and
 
 1. Extract the archive in a new folder. On Mac, run `./check-mac` as your desktop user. On Linux run `./voxl --version`. Stop if this fails. The CLI version is still 0.4.1.
 2. When you are off calls, have a local agent back up the old executable, replace it at its existing path, then restart the existing service. Keep the password, port, autostart and both `--camera-extension` and `--microphone-extension`. This briefly disconnects you. Leave the previous executable intact for rollback.
-3. On the host, run `./setup-camera files` from the new folder. Reload Voxl in `brave://extensions` or `chrome://extensions`, confirm **1.4.0** and refresh Meet. Keep the existing pairing key.
+3. On the host, run `./setup-camera files` from the new folder. Reload Voxl in `brave://extensions` or `chrome://extensions`, confirm **1.5.0** and refresh Meet. Keep the existing pairing key.
 4. Hard-refresh the Voxl tab on CachyOS with **Ctrl+Shift+R**. Test keyboard and video, then share your devices and select **Voxl Microphone** and **Voxl Camera** in Meet. Check **Session settings** for voice round-trip time, skipped frames and camera bitrate. Voice RTT measures the trip to Voxl and back, excluding Meet's processing and the other participants' networks. If it says “shared connection”, check that your reverse proxy forwards WebSocket upgrades for `/voice` and `/camera` as well as `/ws`.
 5. If the update fails, restore the old executable and restart the original service. Run the restored executable with `--install-camera-extension=files` and reload the extension.
 
 ## Automatic updates
 
-Enable once on the host after verifying build 5. Use Python 3.10 or newer and a user-owned standalone executable. On Mac, replace both placeholders with the actual executable path and the existing LaunchAgent's Label. The service must already be running.
+Enable once on the host after verifying build 6. Use Python 3.10 or newer and a user-owned standalone executable. On Mac, replace both placeholders with the actual executable path and the existing LaunchAgent's Label. The service must already be running.
 
 ```sh
 python3 ./voxl-update enable --binary "/path/to/voxl" --service "your.launchagent.label"

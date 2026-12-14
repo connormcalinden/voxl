@@ -478,7 +478,7 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			break;
 		case 'sendBin':
 			if (!ws || ws.readyState !== WebSocket.OPEN) break;
-			if (media.media(ws, m.d, m.at)) break;
+			if (media.media(ws, m.d, m.at, m.head)) break;
 			if (
 				clipChunks &&
 				m.d.byteLength > CLIP_PART + 1 &&

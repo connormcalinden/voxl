@@ -1,5 +1,5 @@
 // Microphone: capture -> Opus (WebCodecs) -> server, which feeds the VM's microphone.
-import { Bin } from '../protocol';
+import { Bin, MEDIA_HEAD } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
 import { createDevice } from './device';
@@ -35,9 +35,10 @@ export function createMic(app: App) {
 				const e = new AudioEncoder({
 					output: (chunk) => {
 						if (!current() || ts - chunk.timestamp > 140000) return;
-						const b = new Uint8Array(chunk.byteLength);
-						chunk.copyTo(b);
-						app.sendBin(Bin.MicOpus, b);
+						const b = new Uint8Array(MEDIA_HEAD + 1 + chunk.byteLength);
+						b[MEDIA_HEAD] = Bin.MicOpus;
+						chunk.copyTo(b.subarray(MEDIA_HEAD + 1));
+						app.sendMedia(b.buffer, MEDIA_HEAD);
 					},
 					error: (err) => console.warn('[voxl] microphone encoder', err),
 				});
@@ -73,10 +74,13 @@ export function createMic(app: App) {
 			data.close();
 		} else {
 			// No WebCodecs audio encoder (older Safari/Firefox): send 16-bit PCM.
-			const pcm = new Int16Array(f.length);
+			// MEDIA_HEAD + 1 (6) must stay even for Int16Array byte-offset alignment.
+			const b = new Uint8Array(MEDIA_HEAD + 1 + f.length * 2);
+			b[MEDIA_HEAD] = Bin.MicPcm;
+			const pcm = new Int16Array(b.buffer, MEDIA_HEAD + 1, f.length);
 			for (let i = 0; i < f.length; i++)
 				pcm[i] = Math.max(-1, Math.min(1, f[i])) * 32767;
-			app.sendBin(Bin.MicPcm, new Uint8Array(pcm.buffer));
+			app.sendMedia(b.buffer, MEDIA_HEAD);
 		}
 	}
 

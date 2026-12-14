@@ -1,11 +1,13 @@
 // Main world, before Meet caches the media APIs. Only explicitly
 // selected Voxl devices get synthetic tracks. All other inputs stay native.
 (() => {
+	const canGenerateVideo =
+		!!window.MediaStreamTrackGenerator && !!window.VideoFrame;
 	const devices = navigator.mediaDevices;
 	if (
 		!devices ||
 		!window.VideoDecoder ||
-		!HTMLCanvasElement.prototype.captureStream
+		(!canGenerateVideo && !HTMLCanvasElement.prototype.captureStream)
 	)
 		return;
 
@@ -35,14 +37,80 @@
 	const enumerate = devices.enumerateDevices.bind(devices);
 	const capture = devices.getUserMedia.bind(devices);
 	const tracks = new Set();
-	const canvas = document.createElement('canvas');
-	canvas.width = width;
-	canvas.height = height;
-	const context = canvas.getContext('2d', { alpha: false });
+	let videoGen;
+	let videoWriter;
+	let videoWriting = false;
+	let videoNext;
+	let canvas;
+	let context;
+	let blackCanvas;
 	let decoder;
 	let next;
 	let idle;
 	let lastRequest = -Infinity;
+
+	function ensureCanvas() {
+		if (!canvas) {
+			canvas = document.createElement('canvas');
+			canvas.width = width;
+			canvas.height = height;
+			context = canvas.getContext('2d', { alpha: false });
+		}
+	}
+
+	function writeVideo(frame) {
+		if (!videoWriter) {
+			frame.close();
+			return;
+		}
+		if (videoWriting) {
+			videoNext?.close();
+			videoNext = frame;
+			return;
+		}
+		videoWriting = true;
+		const active = videoWriter;
+		active
+			.write(frame)
+			.catch(() => {})
+			.finally(() => {
+				frame.close();
+				if (videoWriter !== active) return;
+				videoWriting = false;
+				const pending = videoNext;
+				if (pending) {
+					videoNext = undefined;
+					writeVideo(pending);
+				}
+			});
+	}
+
+	function writeBlack() {
+		if (canGenerateVideo) {
+			if (!videoWriter) return;
+			if (!blackCanvas) blackCanvas = document.createElement('canvas');
+			if (
+				blackCanvas.width !== settings.width ||
+				blackCanvas.height !== settings.height
+			) {
+				blackCanvas.width = settings.width;
+				blackCanvas.height = settings.height;
+			}
+			const bc = blackCanvas.getContext('2d', { alpha: false });
+			bc.fillStyle = 'black';
+			bc.fillRect(0, 0, blackCanvas.width, blackCanvas.height);
+			writeVideo(
+				new VideoFrame(blackCanvas, {
+					timestamp: Math.round(performance.now() * 1000),
+				})
+			);
+			return;
+		}
+		if (!context) return;
+		context.fillStyle = 'black';
+		context.fillRect(0, 0, canvas.width, canvas.height);
+		for (const track of tracks) track.requestFrame?.();
+	}
 
 	function request(action) {
 		window.postMessage({ voxlCameraRequest: action }, location.origin);
@@ -52,10 +120,22 @@
 		if (decoder && decoder.state !== 'closed') decoder.close();
 		decoder = undefined;
 		next = undefined;
+		videoNext?.close();
+		videoNext = undefined;
 		clearTimeout(idle);
-		context.fillStyle = 'black';
-		context.fillRect(0, 0, canvas.width, canvas.height);
-		for (const track of tracks) track.requestFrame?.();
+		writeBlack();
+	}
+
+	function closeVideo() {
+		const activeWriter = videoWriter;
+		const activeGen = videoGen;
+		videoGen = undefined;
+		videoWriter = undefined;
+		videoWriting = false;
+		reset();
+		activeWriter?.close().catch(() => {});
+		activeGen?.stop();
+		request('stop');
 	}
 
 	function recover() {
@@ -86,23 +166,29 @@
 		if (!decoder) {
 			decoder = new VideoDecoder({
 				output(frame) {
+					const w = frame.displayWidth;
+					const h = frame.displayHeight;
+					if (w >= 16 && w <= 1920 && h >= 16 && h <= 1080) {
+						settings.width = w;
+						settings.height = h;
+						settings.aspectRatio = w / h;
+					}
+					clearTimeout(idle);
+					idle = setTimeout(recover, 2500);
+					if (canGenerateVideo) {
+						writeVideo(frame);
+						return;
+					}
 					try {
-						const w = frame.displayWidth;
-						const h = frame.displayHeight;
+						ensureCanvas();
 						if (
-							(w === 854 && h === 480) ||
-							(w === 1280 && h === 720) ||
-							(w === 1920 && h === 1080)
+							canvas.width !== settings.width ||
+							canvas.height !== settings.height
 						) {
-							if (canvas.width !== w || canvas.height !== h) {
-								canvas.width = settings.width = w;
-								canvas.height = settings.height = h;
-								settings.aspectRatio = w / h;
-							}
+							canvas.width = settings.width;
+							canvas.height = settings.height;
 						}
 						context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-						clearTimeout(idle);
-						idle = setTimeout(recover, 2500);
 					} finally {
 						frame.close();
 					}
@@ -160,10 +246,7 @@
 		const stop = track.stop.bind(track);
 		const clone = track.clone.bind(track);
 		const release = () => {
-			if (tracks.delete(track) && !tracks.size) {
-				reset();
-				request('stop');
-			}
+			if (tracks.delete(track) && !tracks.size) closeVideo();
 		};
 		Object.defineProperty(track, 'label', { value: label });
 		track.getSettings = () => ({ ...settings });
@@ -337,6 +420,19 @@
 		return Array.isArray(value) ? value.includes(id) : value === id;
 	}
 
+	function cameraTrack() {
+		if (canGenerateVideo) {
+			if (!videoGen) {
+				videoGen = new MediaStreamTrackGenerator({ kind: 'video' });
+				videoWriter = videoGen.writable.getWriter();
+				videoWriting = false;
+			}
+			return register(videoGen.clone());
+		}
+		ensureCanvas();
+		return register(canvas.captureStream(frameRate).getVideoTracks()[0]);
+	}
+
 	devices.getUserMedia = async (constraints) => {
 		const video = selects(constraints?.video, deviceId);
 		const audio =
@@ -348,10 +444,7 @@
 		const stream =
 			native.audio || native.video ? await capture(native) : new MediaStream();
 		try {
-			if (video)
-				stream.addTrack(
-					register(canvas.captureStream(frameRate).getVideoTracks()[0])
-				);
+			if (video) stream.addTrack(cameraTrack());
 			if (audio) stream.addTrack(microphone());
 			return stream;
 		} catch (err) {

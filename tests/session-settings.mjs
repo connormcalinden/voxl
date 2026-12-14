@@ -76,7 +76,7 @@ try {
 			postMessage(m, ...args) {
 				if (m.t === 'send') window.sent.push(m.d);
 				if (m.t === 'sendBin') {
-					const type = new Uint8Array(m.d)[0];
+					const type = new Uint8Array(m.d)[m.head ?? 0];
 					if ([0x12, 0x13, 0x14].includes(type)) window.mediaPackets.push(type);
 				}
 				super.postMessage(m, ...args);

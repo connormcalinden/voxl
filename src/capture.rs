@@ -175,6 +175,15 @@ impl Capturer {
         }
     }
 
+    /// Whether the portal stream is paused while idle.
+    #[cfg(feature = "portal")]
+    pub fn paused(&self) -> bool {
+        match self {
+            Capturer::X11(_) => false,
+            Capturer::Portal(c) => c.paused(),
+        }
+    }
+
     /// The desktop changed size: end the capture loop so the pipeline is rebuilt.
     pub fn needs_rebuild(&self) -> bool {
         delegate!(self, needs_rebuild)

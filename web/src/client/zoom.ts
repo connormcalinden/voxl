@@ -15,7 +15,7 @@ function place(t: number, at: number, size: number, view: number) {
 	return Math.min(-at, Math.max(view - size - at, t));
 }
 
-export function createZoom(app: App) {
+export function createZoom(app: App, onChange?: () => void) {
 	const { surface } = app;
 	let z = 1,
 		tx = 0,
@@ -43,11 +43,13 @@ export function createZoom(app: App) {
 		if (z === 1) {
 			tx = ty = 0;
 			surface.style.transform = '';
+			onChange?.();
 			return;
 		}
 		tx = place(ntx, box.x, box.w * z, window.innerWidth);
 		ty = place(nty, box.y, box.h * z, window.innerHeight);
 		surface.style.transform = `translate(${tx}px, ${ty}px) scale(${z})`;
+		onChange?.();
 	}
 
 	return {

@@ -93,6 +93,7 @@ pub struct Capturer {
     /// Macroblocks (16x16) touched since the last take, row-major.
     mb_dirty: Vec<u8>,
     pub mb_cols: usize,
+    debug_damage: bool,
 }
 
 impl Capturer {
@@ -180,6 +181,7 @@ impl Capturer {
             acc: None,
             mb_dirty: vec![0; (width as usize).div_ceil(16) * (height as usize).div_ceil(16)],
             mb_cols: (width as usize).div_ceil(16),
+            debug_damage: std::env::var("VOXL_DEBUG_DAMAGE").is_ok(),
         })
     }
 
@@ -200,7 +202,7 @@ impl Capturer {
             }
             if let Event::DamageNotify(e) = ev {
                 DAMAGE_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if std::env::var("VOXL_DEBUG_DAMAGE").is_ok() {
+                if self.debug_damage {
                     log::info!(
                         "dmg {:?} x{} y{} {}x{}",
                         std::time::SystemTime::now()

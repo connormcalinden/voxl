@@ -1,7 +1,7 @@
 {
 	"manifest_version": 3,
 	"name": "Voxl Camera and Microphone for Google Meet",
-	"version": "1.4.0",
+	"version": "1.5.0",
 	"description": "Use the webcam and microphone shared by a Voxl viewer in Google Meet.",
 	"minimum_chrome_version": "116",
 	"background": { "service_worker": "worker.js" },

@@ -111,22 +111,41 @@ fn keysym_to_char(keysym: u32) -> Option<char> {
 const UC_SHIFT: u32 = 0x02;
 const UC_OPTION: u32 = 0x08;
 
+type LayoutMap = HashMap<char, (u16, bool, bool)>;
+
 /// Character -> (virtual key, needs Shift, needs Option) for the current layout.
-fn layout_map() -> HashMap<char, (u16, bool, bool)> {
-    let mut map = HashMap::new();
+/// Returns `None` when the active `'uchr'` layout table matches `prev_hash`, skipping
+/// 512 `UCKeyTranslate` calls and a full `HashMap` rebuild on the typing hot path.
+fn layout_map(prev_hash: Option<u64>) -> Option<(LayoutMap, Option<u64>)> {
     // Keyboard layout APIs must be called on the main thread.
-    let ok = dispatch2::run_on_main(|_| unsafe {
+    let res = dispatch2::run_on_main(|_| unsafe {
         let src = TISCopyCurrentKeyboardLayoutInputSource();
         if src.is_null() {
-            return false;
+            return None;
         }
         let data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
         if data.is_null() {
             CFRelease(src);
-            return false;
+            return None;
         }
         let layout = CFDataGetBytePtr(data);
+        // CFDataRef is toll-free bridged to NSData; query length via ObjC to avoid extra CF symbols.
+        let len: usize = objc2::msg_send![data as *const objc2::runtime::AnyObject, length];
         let kbd = LMGetKbdType() as u32;
+        let hash = if !layout.is_null() && len > 0 {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            kbd.hash(&mut h);
+            std::slice::from_raw_parts(layout, len).hash(&mut h);
+            Some(h.finish())
+        } else {
+            None
+        };
+        if prev_hash.is_some() && hash == prev_hash {
+            CFRelease(src);
+            return Some(None);
+        }
+        let mut map = HashMap::new();
         // Plain keys first, then Shift, Option, Shift+Option; the main block before
         // the keypad, so digits come from the number row.
         let keys: Vec<u16> = (0..65).chain(93..128).chain(65..93).collect();
@@ -161,17 +180,24 @@ fn layout_map() -> HashMap<char, (u16, bool, bool)> {
             }
         }
         CFRelease(src);
-        true
+        Some(Some((map, hash)))
     });
-    if !ok {
-        log::warn!("keyboard layout unavailable; typing characters as text");
+    match res {
+        Some(Some(updated)) => Some(updated),
+        Some(None) => None, // Layout unchanged.
+        None => {
+            if prev_hash.is_none() {
+                log::warn!("keyboard layout unavailable; typing characters as text");
+            }
+            Some((HashMap::new(), None))
+        }
     }
-    map
 }
 
 struct Injector {
     src: CGEventSourceRef,
-    chars: HashMap<char, (u16, bool, bool)>,
+    chars: LayoutMap,
+    chars_hash: Option<u64>,
     chars_at: Instant,
     /// keysym -> (virtual key, extra flags it was pressed with).
     pressed: HashMap<u32, (u16, u64)>,
@@ -404,8 +430,11 @@ impl Injector {
             return;
         };
         if self.chars_at.elapsed() > Duration::from_secs(3) {
-            // Pick up layout switches.
-            self.chars = layout_map();
+            // Pick up layout switches without rebuilding when the layout table is unchanged.
+            if let Some((chars, hash)) = layout_map(self.chars_hash) {
+                self.chars = chars;
+                self.chars_hash = hash;
+            }
             self.chars_at = Instant::now();
         }
         match self.chars.get(&c).copied() {
@@ -464,11 +493,12 @@ pub fn spawn(
     if src.is_null() {
         return Err("CGEventSourceCreate failed".into());
     }
-    let chars = layout_map();
+    let (chars, chars_hash) = layout_map(None).unwrap_or_default();
     log::info!("keyboard layout: {} characters", chars.len());
     let mut inj = Injector {
         src,
         chars,
+        chars_hash,
         chars_at: Instant::now(),
         pressed: HashMap::new(),
         mods: HashMap::new(),

@@ -499,7 +499,10 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
             s.hub.wake();
         }
-        "au" => c.audio.store(rest == "1" && s.audio, Ordering::Relaxed),
+        "au" => {
+            c.audio.store(rest == "1" && s.audio, Ordering::Relaxed);
+            s.hub.notify_clients();
+        }
         "mi" | "ca" => {
             let device = if cmd == "mi" {
                 Device::Mic

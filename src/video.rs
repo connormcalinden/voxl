@@ -1,8 +1,9 @@
 //! Video pipeline: damage-driven capture -> I420 -> x264 -> clients, with ack-based flow control.
 
 use crate::capture::{Band, Capturer};
+#[cfg(not(target_os = "macos"))]
 use crate::convert::I420;
-use crate::encoder::{Encoded, Encoder, EncoderConfig, Planes};
+use crate::encoder::{Csp, Encoded, Encoder, EncoderConfig, Planes};
 use crate::hub::wait_any;
 use crate::hub::{Hub, Inflight, Out};
 use bytes::Bytes;
@@ -10,6 +11,40 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+type FrameBuf = crate::mac::capture::Nv12Frame;
+#[cfg(not(target_os = "macos"))]
+type FrameBuf = Box<I420>;
+
+fn frame_width(buf: &FrameBuf) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        buf.width()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        buf.width
+    }
+}
+
+fn frame_planes(buf: &FrameBuf, y: usize) -> Planes<'_> {
+    #[cfg(target_os = "macos")]
+    {
+        buf.planes_at(y)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let suv = buf.stride_uv();
+        Planes::I420 {
+            y: &buf.y[y * buf.width..],
+            u: &buf.u[(y / 2) * suv..],
+            v: &buf.v[(y / 2) * suv..],
+            stride_y: buf.width,
+            stride_uv: suv,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct VideoConfig {
@@ -23,6 +58,7 @@ pub struct VideoConfig {
     pub fps: u32,
     pub preset: String,
     pub threads: u32,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub convert_threads: usize,
     pub crf: f32,
     pub max_kbps: u32,
@@ -36,7 +72,7 @@ pub struct VideoConfig {
 }
 
 struct Job {
-    buf: Box<I420>,
+    buf: FrameBuf,
     idx: usize,
     force_idr: bool,
     paintover: bool,
@@ -64,7 +100,7 @@ fn union(a: Option<Band>, b: Band) -> Band {
 struct Pipeline {
     cap: Capturer,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    ret_rx: mpsc::Receiver<(usize, Option<FrameBuf>)>,
     encode: std::thread::JoinHandle<()>,
 }
 
@@ -177,7 +213,9 @@ fn switch_display(
 fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     #[cfg(target_os = "linux")]
     let cap = Capturer::new(&cfg.backend)?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let cap = Capturer::new(cfg.display.as_deref(), hub.clone())?;
+    #[cfg(windows)]
     let cap = Capturer::new(cfg.display.as_deref())?;
     let (w, h) = (cap.width, cap.height);
     hub.width.store(w, Ordering::Relaxed);
@@ -193,8 +231,13 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     );
 
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
-    let (ret_tx, ret_rx) = mpsc::channel::<(usize, Box<I420>)>();
+    let (ret_tx, ret_rx) = mpsc::channel::<(usize, Option<FrameBuf>)>();
     let layout = stripe_layout(h, cfg.stripes);
+    let csp = if cfg!(target_os = "macos") {
+        Csp::Nv12
+    } else {
+        Csp::I420
+    };
     let mut stripes = Vec::new();
     for &(y, sh) in &layout {
         let fixed = if cfg.adaptive_threads {
@@ -210,6 +253,7 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
             threads: fixed,
             crf: cfg.crf,
             max_kbps: cfg.max_kbps,
+            csp,
         };
         let max_threads = if cfg.adaptive_threads {
             (cfg.threads / layout.len() as u32).max(1)
@@ -498,8 +542,17 @@ impl Refiner {
             return None;
         }
         let now = self.now();
+        // Avoid allocating a full macroblock map when no block is ready to sharpen.
+        if !self
+            .pending
+            .iter()
+            .zip(&self.changed_ms)
+            .any(|(&p, &t)| p && now.saturating_sub(t) >= REFINE_STILL_MS)
+        {
+            return None;
+        }
         let mut map = vec![0u8; self.pending.len()];
-        let (mut r0, mut r1, mut any) = (usize::MAX, 0, false);
+        let (mut r0, mut r1) = (usize::MAX, 0);
         for (i, m) in map.iter_mut().enumerate() {
             if self.pending[i] && now.saturating_sub(self.changed_ms[i]) >= REFINE_STILL_MS {
                 *m = 1;
@@ -507,11 +560,7 @@ impl Refiner {
                 let row = i / self.cols;
                 r0 = r0.min(row);
                 r1 = r1.max(row + 1);
-                any = true;
             }
-        }
-        if !any {
-            return None;
         }
         self.last_refine = Instant::now();
         Some((
@@ -532,19 +581,78 @@ fn note_changes(cap: &mut Capturer, hub: &Hub) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn mark_dirty_rows(rows: &mut [bool], mb_dirty: Option<&[u8]>, mb_cols: usize, band: Band) {
+    if let Some(m) = mb_dirty {
+        for (r, slot) in rows.iter_mut().enumerate() {
+            if !*slot {
+                let start = r * mb_cols;
+                let end = (start + mb_cols).min(m.len());
+                if m[start..end].iter().any(|&x| x != 0) {
+                    *slot = true;
+                }
+            }
+        }
+    } else {
+        let r0 = band.y0 as usize / 16;
+        let r1 = (band.y1 as usize).div_ceil(16).min(rows.len());
+        if r0 < r1 {
+            rows[r0..r1].fill(true);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn take_dirty_spans(rows: &mut [bool], h: usize, mut f: impl FnMut(usize, usize)) {
+    let mut r = 0;
+    while r < rows.len() {
+        if !rows[r] {
+            r += 1;
+            continue;
+        }
+        let start = r;
+        while r < rows.len() && rows[r] {
+            rows[r] = false;
+            r += 1;
+        }
+        let y0 = (start * 16) & !1;
+        let y1 = (((r * 16).min(h) + 1) & !1).min(h);
+        if y1 > y0 {
+            f(y0, y1);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn convert_dirty_spans(
+    cap: &Capturer,
+    buf: &mut I420,
+    rows: &mut [bool],
+    h: usize,
+    threads: usize,
+) {
+    take_dirty_spans(rows, h, |y0, y1| cap.convert(buf, y0, y1, threads));
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
     hub: Arc<Hub>,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    ret_rx: mpsc::Receiver<(usize, Option<FrameBuf>)>,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
-    let mut pool: Vec<Option<Box<I420>>> = vec![
+    let mb_cols = w.div_ceil(16);
+    let mb_rows = h.div_ceil(16);
+    #[cfg(not(target_os = "macos"))]
+    let mut pool: [Option<Box<I420>>; 2] = [
         Some(Box::new(I420::new(w, h))),
         Some(Box::new(I420::new(w, h))),
     ];
-    let mut pending: [Option<Band>; 2] = [Some(cap.full()), Some(cap.full())];
+    #[cfg(not(target_os = "macos"))]
+    let mut pending_rows: [Vec<bool>; 2] = [vec![true; mb_rows], vec![true; mb_rows]];
+    #[cfg(target_os = "macos")]
+    let mut slot_free = [true, true];
     let mut next_idx = 0usize;
     let interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
     // Allow slight early capture so source jitter doesn't alias into dropped frames.
@@ -557,7 +665,7 @@ fn capture_loop(
     hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
     let mut had_clients = false;
     let mut full_next = true;
-    let mut refiner = Refiner::new(w.div_ceil(16) * h.div_ceil(16), w.div_ceil(16));
+    let mut refiner = Refiner::new(mb_cols * mb_rows, mb_cols);
     let debug_marker = std::env::var("VOXL_DEBUG_MARKER").is_ok();
 
     loop {
@@ -575,11 +683,11 @@ fn capture_loop(
         note_changes(cap, &hub);
         hub.drain_wake();
         let snaps = std::mem::take(&mut *hub.snapshots.lock());
-        // The portal pauses its stream while nothing has needed frames for a while.
-        #[cfg(all(target_os = "linux", feature = "portal"))]
-        cap.set_wanted(
-            !snaps.is_empty() || hub.activity.watched() || !hub.video_clients().is_empty(),
-        );
+        // Pausable backends stop capturing while nothing has needed frames for a while.
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+        let wanted = !snaps.is_empty() || hub.activity.watched() || !hub.video_clients().is_empty();
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+        cap.set_wanted(wanted);
         if !snaps.is_empty() {
             // The whole current screen, whether or not anyone is watching. Damage
             // stays pending, so the stream still sends what changed. Only the pixels
@@ -588,9 +696,9 @@ fn capture_loop(
             // screenshot's seq covers what it shows and nothing drawn after it.
             let bgrx = cap.snapshot()?;
             note_changes(cap, &hub);
-            // The portal's stream sent nothing since it was resumed: the picture kept is
+            // The stream sent nothing since it was resumed: the picture kept is
             // from before the pause, so the requests fail (503) rather than get it.
-            #[cfg(all(target_os = "linux", feature = "portal"))]
+            #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
             let snaps = if cap.current() {
                 snaps
             } else {
@@ -608,7 +716,15 @@ fn capture_loop(
             }
         }
         while let Ok((i, b)) = ret_rx.try_recv() {
-            pool[i] = Some(b);
+            #[cfg(not(target_os = "macos"))]
+            {
+                pool[i] = b;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = b;
+                slot_free[i] = true;
+            }
         }
         let clients = hub.video_clients();
         if clients.is_empty() {
@@ -617,12 +733,21 @@ fn capture_loop(
                 hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
             }
             had_clients = false;
-            wait_any(&[cap.fd(), hub.waker.waitable()], 500);
+            #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+            let idle_timeout = if cap.paused() && !wanted { -1 } else { 500 };
+            #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "portal"))))]
+            let idle_timeout = 500;
+            wait_any(&[cap.fd(), hub.waker.waitable()], idle_timeout);
             continue;
         }
-        // The portal's stream was just resumed: a new viewer's keyframe waits (briefly)
+        // If a viewer connected while snaps ran or right after we paused, resume now.
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+        if cap.paused() {
+            cap.set_wanted(true);
+        }
+        // The stream was just resumed: a new viewer's keyframe waits (briefly)
         // for a current frame rather than show the picture from before the pause.
-        #[cfg(all(target_os = "linux", feature = "portal"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
         if cap.catching_up() {
             wait_any(&[cap.fd(), hub.waker.waitable()], 20);
             continue;
@@ -635,7 +760,11 @@ fn capture_loop(
             had_clients = true;
             // Our shm copy may be stale: re-grab everything once.
             cap.grab(cap.full())?;
-            pending = [Some(cap.full()), Some(cap.full())];
+            #[cfg(not(target_os = "macos"))]
+            {
+                pending_rows[0].fill(true);
+                pending_rows[1].fill(true);
+            }
             cap.damaged = true;
             full_next = true;
         }
@@ -676,13 +805,32 @@ fn capture_loop(
             wait_any(&[cap.fd(), hub.waker.waitable()], 4);
             continue;
         }
-        // Need a free buffer (the encoder may still hold the other).
-        if pool[next_idx].is_none() {
+        // Need a free slot (the encoder may still hold the other).
+        #[cfg(not(target_os = "macos"))]
+        let slot_busy = pool[next_idx].is_none();
+        #[cfg(target_os = "macos")]
+        let slot_busy = !slot_free[next_idx];
+        if slot_busy {
             match ret_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok((i, b)) => pool[i] = Some(b),
+                Ok((i, b)) => {
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        pool[i] = b;
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = b;
+                        slot_free[i] = true;
+                    }
+                }
                 Err(_) => continue,
             }
+            #[cfg(not(target_os = "macos"))]
             if pool[next_idx].is_none() {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if !slot_free[next_idx] {
                 continue;
             }
         }
@@ -739,18 +887,27 @@ fn capture_loop(
             None
         };
         let idx = next_idx;
-        let mut buf = pool[idx].take().unwrap();
-        let todo = match (pending[idx], band) {
-            (p, Some(b)) => Some(union(p, b)),
-            (p, None) => p,
+        #[cfg(not(target_os = "macos"))]
+        let buf = {
+            let mut buf = pool[idx].take().unwrap();
+            if let Some(b) = band {
+                mark_dirty_rows(&mut pending_rows[idx], mb_dirty.as_deref(), mb_cols, b);
+                mark_dirty_rows(&mut pending_rows[1 - idx], mb_dirty.as_deref(), mb_cols, b);
+            }
+            convert_dirty_spans(
+                cap,
+                &mut buf,
+                &mut pending_rows[idx],
+                h,
+                cfg.convert_threads,
+            );
+            buf
         };
-        if let Some(b) = band {
-            pending[1 - idx] = Some(union(pending[1 - idx], b));
-        }
-        pending[idx] = None;
-        if let Some(t) = todo {
-            cap.convert(&mut buf, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
-        }
+        #[cfg(target_os = "macos")]
+        let buf = {
+            slot_free[idx] = false;
+            cap.nv12_frame()
+        };
         let t2 = Instant::now();
         hub.stats
             .grab_us
@@ -872,7 +1029,7 @@ impl<T> Copy for SendPtr<T> {}
 
 struct StripeJob {
     /// Valid until the worker replies: the encode loop waits for every stripe.
-    buf: SendPtr<I420>,
+    buf: SendPtr<FrameBuf>,
     ts: i64,
     force_idr: bool,
     /// A paint-over or refinement pass (`crf` is the paint-over CRF).
@@ -1079,6 +1236,7 @@ fn stripe_worker(
         predicted_ms: 0.0,
     };
     let mut motion = MotionQuality::default();
+    let mut info_buf: Vec<u8> = Vec::new();
     while let Ok(job) = rx.recv() {
         let buf = unsafe { &*job.buf.0 };
         let is_motion = !job.force_idr && !job.paintover;
@@ -1103,39 +1261,32 @@ fn stripe_worker(
                 s.applied_kbps = job.cap;
             }
         }
-        let suv = buf.stride_uv();
-        let planes = Planes {
-            y: &buf.y[s.y * buf.width..],
-            u: &buf.u[(s.y / 2) * suv..],
-            v: &buf.v[(s.y / 2) * suv..],
-            stride_y: buf.width,
-            stride_uv: suv,
-        };
-        let mut out = Vec::with_capacity(64 << 10);
-        out.resize(HDR, 0);
+        let planes = frame_planes(buf, s.y);
+        let mut out = Vec::new();
         // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
-        let mut info = job.mb_dirty.as_ref().map(|d| {
-            let rows = s.h.div_ceil(16);
-            let start = (s.y / 16) * job.mb_cols;
-            d[start..start + rows * job.mb_cols]
-                .iter()
-                .map(|&x| (x == 0) as u8)
-                .collect::<Vec<u8>>()
-        });
-        // Changed macroblocks in this stripe (all of them without a damage map).
         let stripe_mbs = s.h.div_ceil(16) * job.mb_cols;
-        let changed = info
-            .as_ref()
-            .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
+        let (info, changed) = if let Some(d) = job.mb_dirty.as_ref() {
+            let start = (s.y / 16) * job.mb_cols;
+            let slice = &d[start..start + stripe_mbs];
+            info_buf.clear();
+            info_buf.reserve(stripe_mbs);
+            let mut changed = 0usize;
+            for &x in slice {
+                if x == 0 {
+                    info_buf.push(1);
+                } else {
+                    info_buf.push(0);
+                    changed += 1;
+                }
+            }
+            (Some(info_buf.as_mut_slice()), changed)
+        } else {
+            (None, stripe_mbs)
+        };
         let te = Instant::now();
-        let r = s.enc.encode(
-            &planes,
-            job.ts,
-            job.force_idr,
-            None,
-            info.as_deref_mut(),
-            &mut out,
-        );
+        let r = s
+            .enc
+            .encode(&planes, job.ts, job.force_idr, None, info, HDR, &mut out);
         if debug {
             let cpu_now = thread_cpu_us();
             log::info!(
@@ -1176,14 +1327,15 @@ fn stripe_worker(
         }
         let res = match r {
             Ok(e) => {
+                let payload = out.len().saturating_sub(HDR);
                 let size = is_motion.then(|| MotionSize {
-                    bits: (out.len() - HDR) * 8,
+                    bits: payload * 8,
                     changed,
                     mbs: stripe_mbs,
                     crf: job.crf,
                 });
                 motion.note(&e, crf, size);
-                (out.len() > HDR).then_some((e.keyframe, out))
+                (payload > 0).then_some((e.keyframe, out))
             }
             Err(e) => {
                 log::error!("{e}");
@@ -1196,10 +1348,28 @@ fn stripe_worker(
     }
 }
 
+fn stripe_has_dirty(y: usize, h: usize, mb_cols: usize, mb_dirty: &[u8]) -> bool {
+    let start = (y / 16) * mb_cols;
+    let end = (start + h.div_ceil(16) * mb_cols).min(mb_dirty.len());
+    start < end && mb_dirty[start..end].iter().any(|&x| x != 0)
+}
+
+fn return_buf(ret: &mpsc::Sender<(usize, Option<FrameBuf>)>, idx: usize, buf: FrameBuf) {
+    #[cfg(target_os = "macos")]
+    {
+        drop(buf);
+        let _ = ret.send((idx, None));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ret.send((idx, Some(buf)));
+    }
+}
+
 fn encode_loop(
     stripes_in: Vec<Stripe>,
     rx: mpsc::Receiver<Job>,
-    ret: mpsc::Sender<(usize, Box<I420>)>,
+    ret: mpsc::Sender<(usize, Option<FrameBuf>)>,
     hub: Arc<Hub>,
     crf: f32,
     po_crf: f32,
@@ -1227,18 +1397,23 @@ fn encode_loop(
         .collect();
     while let Ok(job) = rx.recv() {
         let t0 = Instant::now();
+        let mb_cols = frame_width(&job.buf).div_ceil(16);
+        let stripe_dirty = |y: usize, h: usize| -> bool {
+            if let Some(d) = job.mb_dirty.as_deref() {
+                stripe_has_dirty(y, h, mb_cols, d)
+            } else {
+                job.band
+                    .is_some_and(|b| (b.y0 as usize) < y + h && (b.y1 as usize) > y)
+            }
+        };
         let selected: Vec<bool> = stripes
             .iter()
             .map(|&(y, h, touched)| {
-                job.force_idr
-                    || (job.paintover && touched)
-                    || job
-                        .band
-                        .is_some_and(|b| (b.y0 as usize) < y + h && (b.y1 as usize) > y)
+                job.force_idr || (job.paintover && touched) || stripe_dirty(y, h)
             })
             .collect();
         if !selected.iter().any(|&x| x) {
-            let _ = ret.send((job.idx, job.buf));
+            return_buf(&ret, job.idx, job.buf);
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
@@ -1248,7 +1423,7 @@ fn encode_loop(
         let share = ((target as u64 * 2) / n as u64).max(target as u64 / n as u64 + 1) as u32;
         let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
-        let buf_ptr = SendPtr(&*job.buf as *const I420);
+        let buf_ptr = SendPtr(&job.buf as *const FrameBuf);
         let mut pending = 0;
         for (i, &on) in selected.iter().enumerate() {
             if on {
@@ -1265,7 +1440,7 @@ fn encode_loop(
                     crf: want_crf,
                     cap,
                     mb_dirty: job.mb_dirty.clone(),
-                    mb_cols: job.buf.width.div_ceil(16),
+                    mb_cols,
                 });
                 pending += 1;
             }
@@ -1276,15 +1451,12 @@ fn encode_loop(
                 results[i] = r;
             }
         }
-        let _ = ret.send((job.idx, job.buf));
+        return_buf(&ret, job.idx, job.buf);
         for (y, h, touched) in stripes.iter_mut() {
             if job.paintover_final {
                 *touched = false;
             }
-            if job
-                .band
-                .is_some_and(|b| (b.y0 as usize) < *y + *h && (b.y1 as usize) > *y)
-            {
+            if stripe_dirty(*y, *h) {
                 *touched = true;
             }
         }
@@ -1511,6 +1683,7 @@ mod tests {
                     threads: 1,
                     crf,
                     max_kbps,
+                    csp: Csp::I420,
                 })
                 .unwrap(),
                 motion: MotionQuality::default(),
@@ -1540,7 +1713,7 @@ mod tests {
                 self.applied = c;
             }
             let (u, v) = (vec![128u8; W * H / 4], vec![128u8; W * H / 4]);
-            let planes = Planes {
+            let planes = Planes::I420 {
                 y: &self.y,
                 u: &u,
                 v: &v,
@@ -1556,6 +1729,7 @@ mod tests {
                     self.n == 0,
                     None,
                     None,
+                    0,
                     &mut out,
                 )
                 .unwrap();
@@ -1663,5 +1837,44 @@ mod tests {
             after <= during / 2.0,
             "correction {after} after the paint-overs, {during} during the drag"
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn dirty_row_spans_preserve_updates_across_alternating_slots() {
+        let mb_cols = 4usize;
+        let mb_rows = 8usize;
+        let h = 120usize; // not a multiple of 16: tests tail clamping
+        let mut pending = [vec![false; mb_rows], vec![false; mb_rows]];
+
+        // Frame 1 (slot 0): rows 1 and 7 dirty -> both slots marked, slot 0 drains both.
+        let mut mb1 = vec![0u8; mb_cols * mb_rows];
+        mb1[mb_cols + 2] = 1;
+        mb1[7 * mb_cols] = 1;
+        let b1 = Band { y0: 16, y1: 120 };
+        mark_dirty_rows(&mut pending[0], Some(&mb1), mb_cols, b1);
+        mark_dirty_rows(&mut pending[1], Some(&mb1), mb_cols, b1);
+        let mut s0 = Vec::new();
+        take_dirty_spans(&mut pending[0], h, |y0, y1| s0.push((y0, y1)));
+        assert_eq!(s0, vec![(16, 32), (112, 120)]);
+
+        // Frame 2 (slot 1): row 2 dirty -> slot 1 must convert contiguous [1..=2] + [7],
+        // and slot 0 must remember row 2 for frame 3.
+        let mut mb2 = vec![0u8; mb_cols * mb_rows];
+        mb2[2 * mb_cols + 1] = 1;
+        let b2 = Band { y0: 32, y1: 48 };
+        mark_dirty_rows(&mut pending[1], Some(&mb2), mb_cols, b2);
+        mark_dirty_rows(&mut pending[0], Some(&mb2), mb_cols, b2);
+        let mut s1 = Vec::new();
+        take_dirty_spans(&mut pending[1], h, |y0, y1| s1.push((y0, y1)));
+        assert_eq!(s1, vec![(16, 48), (112, 120)]);
+
+        // Frame 3 (slot 0): band-only damage on row 4 -> slot 0 converts both row 2 and row 4.
+        let b3 = Band { y0: 64, y1: 80 };
+        mark_dirty_rows(&mut pending[0], None, mb_cols, b3);
+        mark_dirty_rows(&mut pending[1], None, mb_cols, b3);
+        let mut s0_next = Vec::new();
+        take_dirty_spans(&mut pending[0], h, |y0, y1| s0_next.push((y0, y1)));
+        assert_eq!(s0_next, vec![(32, 48), (64, 80)]);
     }
 }

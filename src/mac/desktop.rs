@@ -119,6 +119,11 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
     let pb = NSPasteboard::generalPasteboard();
     let mut seen = pb.changeCount();
     loop {
+        if hub.clients.lock().is_empty() {
+            hub.wait_clients();
+            seen = pb.changeCount();
+            continue;
+        }
         std::thread::sleep(Duration::from_millis(250));
         let n = pb.changeCount();
         if n == seen {
@@ -176,14 +181,49 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
     }
 }
 
+/// Fast fingerprint of an NSImage's backing bitmap representation before creating a
+/// CoreGraphics context and rasterizing/unpremultiplying it.
+fn raw_image_hash(
+    image: &objc2_app_kit::NSImage,
+    w: usize,
+    h: usize,
+    hot_x: u16,
+    hot_y: u16,
+) -> Option<u64> {
+    let reps = image.representations();
+    if reps.len() != 1 {
+        return None;
+    }
+    let rep = reps.objectAtIndex(0).downcast::<NSBitmapImageRep>().ok()?;
+    let bpr = rep.bytesPerRow();
+    let rows = rep.pixelsHigh();
+    if bpr <= 0 || rows <= 0 {
+        return None;
+    }
+    let len = (bpr as usize).checked_mul(rows as usize)?;
+    if len > 4 * 1024 * 1024 {
+        return None;
+    }
+    let ptr = rep.bitmapData();
+    if ptr.is_null() {
+        return None;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (w, h, bpr, rows, hot_x, hot_y).hash(&mut hasher);
+    unsafe { std::slice::from_raw_parts(ptr, len) }.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// Polls the system cursor and sends its image whenever the shape changes.
 #[allow(deprecated)]
 fn cursor_loop(hub: Arc<Hub>) {
+    let mut last_raw: Option<u64> = None;
     let mut last: Option<u64> = None;
     let mut serial = 0u32;
     loop {
-        std::thread::sleep(Duration::from_millis(33));
         if hub.clients.lock().is_empty() {
+            hub.wait_clients();
             continue;
         }
         let scale = super::GEOMETRY.lock().map(|g| g.scale()).unwrap_or(1.0);
@@ -193,46 +233,61 @@ fn cursor_loop(hub: Arc<Hub>) {
             };
             let image = cursor.image();
             let hot = cursor.hotSpot();
-            let Some((w, h, rgba)) = render(&image, scale) else {
+            let size: NSSize = image.size();
+            let (w, h) = (
+                (size.width * scale).round().max(1.0) as usize,
+                (size.height * scale).round().max(1.0) as usize,
+            );
+            if w > 256 || h > 256 {
+                return;
+            }
+            let hot_x = (hot.x * scale).round() as u16;
+            let hot_y = (hot.y * scale).round() as u16;
+            // Short-circuit unchanged bitmap cursors without creating a CGBitmapContext.
+            let raw_key = raw_image_hash(&image, w, h, hot_x, hot_y);
+            if raw_key.is_some() && last_raw == raw_key {
+                return;
+            }
+            let mut rect = NSRect::new(
+                objc2_foundation::NSPoint::new(0.0, 0.0),
+                NSSize::new(w as f64, h as f64),
+            );
+            let Some(cg) =
+                (unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) })
+            else {
                 return;
             };
-            let key = hash(&rgba) ^ ((hot.x * scale) as u64) << 32 ^ (hot.y * scale) as u64;
+            let cg_ref = Retained::as_ptr(&cg) as CGImageRef;
+            let Some(rgba) = render_cg(cg_ref, w, h) else {
+                return;
+            };
+            let key = hash(&rgba) ^ ((hot_x as u64) << 32) ^ (hot_y as u64);
             if last == Some(key) {
+                last_raw = raw_key;
                 return;
             }
             last = Some(key);
+            last_raw = raw_key;
             serial = serial.wrapping_add(1);
             let mut msg = Vec::with_capacity(14 + rgba.len());
             msg.push(0x03);
             msg.push(0);
             msg.extend_from_slice(&(w as u16).to_be_bytes());
             msg.extend_from_slice(&(h as u16).to_be_bytes());
-            msg.extend_from_slice(&((hot.x * scale).round() as u16).to_be_bytes());
-            msg.extend_from_slice(&((hot.y * scale).round() as u16).to_be_bytes());
+            msg.extend_from_slice(&hot_x.to_be_bytes());
+            msg.extend_from_slice(&hot_y.to_be_bytes());
             msg.extend_from_slice(&serial.to_be_bytes());
             msg.extend_from_slice(&rgba);
             let b = Bytes::from(msg);
             *hub.cursor.lock() = Some(b.clone());
             hub.broadcast(|| Out::Bin(b.clone()));
         });
+        std::thread::sleep(Duration::from_millis(33));
     }
 }
 
-/// The image at `scale` pixels per point, as straight (not premultiplied) RGBA.
-fn render(image: &objc2_app_kit::NSImage, scale: f64) -> Option<(usize, usize, Vec<u8>)> {
-    let size: NSSize = image.size();
-    let (w, h) = (
-        (size.width * scale).round().max(1.0) as usize,
-        (size.height * scale).round().max(1.0) as usize,
-    );
-    if w > 256 || h > 256 {
-        return None;
-    }
-    let mut rect = NSRect::new(
-        objc2_foundation::NSPoint::new(0.0, 0.0),
-        NSSize::new(w as f64, h as f64),
-    );
-    let cg = unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
+/// Rasterize `cg` at `w`x`h` pixels, as straight (not premultiplied) RGBA.
+fn render_cg(cg: CGImageRef, w: usize, h: usize) -> Option<Vec<u8>> {
     let mut px = vec![0u8; w * h * 4];
     unsafe {
         let cs = CGColorSpaceCreateDeviceRGB();
@@ -258,7 +313,7 @@ fn render(image: &objc2_app_kit::NSImage, scale: f64) -> Option<(usize, usize, V
                     height: h as f64,
                 },
             },
-            Retained::as_ptr(&cg) as CGImageRef,
+            cg,
         );
         CGContextRelease(ctx);
     }
@@ -270,5 +325,5 @@ fn render(image: &objc2_app_kit::NSImage, scale: f64) -> Option<(usize, usize, V
             }
         }
     }
-    Some((w, h, px))
+    Some(px)
 }

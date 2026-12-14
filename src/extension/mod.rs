@@ -22,7 +22,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use ring::hmac;
 use std::{
     io,
@@ -48,6 +48,8 @@ pub struct Relay {
     feed: Mutex<Feed>,
     output: broadcast::Sender<Message>,
     audio: broadcast::Sender<Message>,
+    /// Wakes `mic-out` when `audio.receiver_count()` transitions from 0.
+    audio_wait: Arc<(Mutex<()>, Condvar)>,
 }
 
 const PERIOD: Duration = Duration::from_millis(20);
@@ -67,13 +69,22 @@ impl Relay {
             feed: Mutex::default(),
             output: broadcast::channel(4).0,
             audio: broadcast::channel(5).0,
+            audio_wait: Arc::new((Mutex::new(()), Condvar::new())),
         })
+    }
+
+    fn subscribe_audio(&self) -> broadcast::Receiver<Message> {
+        let _guard = self.audio_wait.0.lock();
+        let rx = self.audio.subscribe();
+        self.audio_wait.1.notify_all();
+        rx
     }
 
     /// Reuse the native microphone decoder, ownership rules and jitter queue.
     /// Send 20 ms of mono 48 kHz signed PCM at a time, including silence on mute.
     pub fn microphone(&self) -> std::sync::mpsc::Sender<crate::mic::MicMsg> {
         let audio = self.audio.clone();
+        let audio_wait = self.audio_wait.clone();
         crate::mic::start(
             move |queue| {
                 let mut frame = [0i16; crate::mic::FRAME];
@@ -82,17 +93,30 @@ impl Relay {
                 #[cfg(target_os = "macos")]
                 let mut clock = None;
                 loop {
+                    if audio.receiver_count() == 0 {
+                        #[cfg(target_os = "macos")]
+                        {
+                            clock = None;
+                        }
+                        let (lock, cv) = &*audio_wait;
+                        let mut g = lock.lock();
+                        while audio.receiver_count() == 0 {
+                            cv.wait(&mut g);
+                        }
+                        drop(g);
+                        crate::mic::clear(&queue);
+                        due = Instant::now();
+                        continue;
+                    }
                     #[cfg(target_os = "macos")]
                     {
-                        let listening = audio.receiver_count() > 0;
-                        if queue.lock().needs_precise_timer(listening, Instant::now()) {
+                        if queue.lock().needs_precise_timer(true, Instant::now()) {
                             clock
                                 .get_or_insert_with(mac_clock::Clock::new)
                                 .tick(&mut due);
                         } else {
                             clock = None;
-                            if listening && crate::mic::Queue::wait_for_audio(&queue, due + PERIOD)
-                            {
+                            if crate::mic::Queue::wait_for_audio(&queue, due + PERIOD) {
                                 // Recheck demand and start the precise timer immediately.
                                 due = Instant::now();
                                 continue;
@@ -315,7 +339,7 @@ async fn stream(mut ws: WebSocket, (relay, key): Channel, audio: bool) {
         return;
     }
     let mut rx = if audio {
-        relay.audio.subscribe()
+        relay.subscribe_audio()
     } else {
         relay.subscribe()
     };
@@ -398,5 +422,49 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), reset());
         relay.unsubscribe(rx);
         assert_eq!(relay.output.receiver_count(), 0);
+    }
+
+    #[test]
+    fn microphone_writer_parks_when_idle_and_wakes_on_subscriber() {
+        let relay = Relay::new(Hub::new());
+        let mic = relay.microphone();
+        // Briefly let mic-out park with zero subscribers.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!relay.microphone_in_use());
+
+        // Fill the jitter queue while mic-out is parked (no Meet listener).
+        mic.send(crate::mic::MicMsg::Start(1)).unwrap();
+        let stale_pcm: Vec<u8> = [1234i16; crate::mic::FRAME]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        for _ in 0..8 {
+            mic.send(crate::mic::MicMsg::Pcm(1, Bytes::from(stale_pcm.clone())))
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Subscribing wakes mic-out and clears the stale pre-subscription backlog so
+        // the first frame emitted is silence rather than 120 ms old audio.
+        let mut rx = relay.subscribe_audio();
+        assert!(relay.microphone_in_use());
+        let start = Instant::now();
+        let mut first = None;
+        while start.elapsed() < Duration::from_millis(300) {
+            if let Ok(Message::Text(txt)) = rx.try_recv() {
+                first = Some(txt);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = first.expect("mic-out did not wake on subscriber");
+        let decoded = STANDARD.decode(first.as_bytes()).unwrap();
+        assert_eq!(decoded.len(), crate::mic::FRAME * 2);
+        assert!(
+            decoded.iter().all(|&b| b == 0),
+            "stale audio from before subscription leaked after wake"
+        );
+        drop(rx);
+        assert!(!relay.microphone_in_use());
     }
 }

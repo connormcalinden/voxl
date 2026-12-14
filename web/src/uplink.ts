@@ -1,6 +1,6 @@
 // Each device can use an authenticated socket. The desktop remains the owner
 // of the share and the fallback path if a reverse proxy blocks either route.
-import { Bin, cmd } from './protocol';
+import { Bin, MEDIA_HEAD, cmd } from './protocol';
 import type { FromWorker } from './protocol';
 
 export function uplink(
@@ -251,8 +251,10 @@ export function uplink(
 		post({ t: 'cameraRate', factor: q });
 	}
 
-	function media(ws: WebSocket, data: ArrayBuffer, at?: number) {
-		const [type, key] = new Uint8Array(data, 0, Math.min(data.byteLength, 2));
+	function media(ws: WebSocket, data: ArrayBuffer, at?: number, head = 0) {
+		const payloadLen = data.byteLength - head;
+		if (payloadLen <= 0) return false;
+		const [type, key] = new Uint8Array(data, head, Math.min(payloadLen, 2));
 		const video = type === Bin.Camera;
 		if (!video && type !== Bin.MicOpus && type !== Bin.MicPcm) return false;
 		const link = video ? camera : voice;
@@ -276,7 +278,7 @@ export function uplink(
 			if (target.bufferedAmount < 4096 && voice.healthy) adapt('clear');
 		} else if (
 			age > 120 ||
-			target.bufferedAmount > (dedicated ? data.byteLength * 3 : 8192)
+			target.bufferedAmount > (dedicated ? payloadLen * 3 : 8192)
 		) {
 			skipped++;
 			adapt('backlog');
@@ -284,12 +286,25 @@ export function uplink(
 		}
 		// Original in-band format for older hosts. New hosts also check
 		// timestamps on fallback packets to reject reordering across sockets.
-		if (!dedicated && !supported) return false;
+		if (!dedicated && !supported) {
+			if (head === 0) return false;
+			ws.send(new Uint8Array(data, head));
+			return true;
+		}
 		const offset = dedicated ? 0 : 1;
-		const frame = new Uint8Array(data.byteLength + offset + 4);
-		if (!dedicated) frame[0] = Bin.TimedMedia;
-		new DataView(frame.buffer).setUint32(offset, Math.floor(now));
-		frame.set(new Uint8Array(data), offset + 4);
+		let frame: Uint8Array;
+		if (head >= MEDIA_HEAD) {
+			// Write the transport header directly into reserved leading bytes (zero copy).
+			const start = head - (4 + offset);
+			frame = new Uint8Array(data, start);
+			if (!dedicated) frame[0] = Bin.TimedMedia;
+			new DataView(data, head - 4, 4).setUint32(0, Math.floor(now));
+		} else {
+			frame = new Uint8Array(payloadLen + offset + 4);
+			if (!dedicated) frame[0] = Bin.TimedMedia;
+			new DataView(frame.buffer).setUint32(offset, Math.floor(now));
+			frame.set(new Uint8Array(data, head), offset + 4);
+		}
 		if (dedicated) link.sent(now);
 		target.send(frame);
 		return true;

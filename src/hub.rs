@@ -1,7 +1,7 @@
 //! Shared state between media producers (video/audio/cursor/clipboard) and websocket clients.
 
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -191,14 +191,29 @@ pub fn wait_any(w: &[Waitable], timeout_ms: i32) {
     #[cfg(unix)]
     {
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-        let mut p: Vec<PollFd> = w
-            .iter()
-            .map(|&fd| PollFd::new(fd, PollFlags::POLLIN))
-            .collect();
-        let _ = poll(
-            &mut p,
-            PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::NONE),
-        );
+        let timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::NONE);
+        let mk = |fd| PollFd::new(fd, PollFlags::POLLIN);
+        match w {
+            [] => {
+                let _ = poll(&mut [], timeout);
+            }
+            [a] => {
+                let _ = poll(&mut [mk(*a)], timeout);
+            }
+            [a, b] => {
+                let _ = poll(&mut [mk(*a), mk(*b)], timeout);
+            }
+            [a, b, c] => {
+                let _ = poll(&mut [mk(*a), mk(*b), mk(*c)], timeout);
+            }
+            [a, b, c, d] => {
+                let _ = poll(&mut [mk(*a), mk(*b), mk(*c), mk(*d)], timeout);
+            }
+            _ => {
+                let mut p: Vec<PollFd> = w.iter().map(|&fd| mk(fd)).collect();
+                let _ = poll(&mut p, timeout);
+            }
+        }
     }
     #[cfg(windows)]
     {
@@ -243,6 +258,8 @@ pub struct Hub {
     #[cfg(target_os = "macos")]
     pub input_floor: AtomicU64,
     pub clients: Mutex<Vec<Arc<Client>>>,
+    /// Signalled whenever clients connect, disconnect or toggle audio.
+    pub clients_cv: Condvar,
     pub next_id: AtomicU64,
     pub stats: Stats,
     pub width: AtomicU32,
@@ -279,6 +296,7 @@ impl Hub {
             #[cfg(target_os = "macos")]
             input_floor: AtomicU64::new(0),
             clients: Mutex::new(Vec::new()),
+            clients_cv: Condvar::new(),
             next_id: AtomicU64::new(1),
             stats: Stats::default(),
             width: AtomicU32::new(0),
@@ -335,12 +353,38 @@ impl Hub {
             }),
         });
         self.clients.lock().push(c.clone());
+        self.clients_cv.notify_all();
         c
     }
 
     pub fn remove_client(&self, id: u64) {
         self.clients.lock().retain(|c| c.id != id);
+        self.clients_cv.notify_all();
         self.wake();
+    }
+
+    /// Wake threads parked on client/audio state changes (e.g. `au,1` / `au,0`).
+    pub fn notify_clients(&self) {
+        let _g = self.clients.lock();
+        self.clients_cv.notify_all();
+    }
+
+    /// Park until at least one client is connected.
+    #[cfg(target_os = "macos")]
+    pub fn wait_clients(&self) {
+        let mut clients = self.clients.lock();
+        while clients.is_empty() {
+            self.clients_cv.wait(&mut clients);
+        }
+    }
+
+    /// Park until at least one client has desktop audio enabled.
+    #[cfg(any(not(target_os = "linux"), feature = "pulseaudio"))]
+    pub fn wait_audio_clients(&self) {
+        let mut clients = self.clients.lock();
+        while !clients.iter().any(|c| c.audio.load(Ordering::Relaxed)) {
+            self.clients_cv.wait(&mut clients);
+        }
     }
 
     pub fn video_clients(&self) -> Vec<Arc<Client>> {
@@ -406,6 +450,7 @@ impl Hub {
         for client in self.clients.lock().drain(..) {
             client.send(Out::Text("{\"t\":\"close\"}".into()));
         }
+        self.clients_cv.notify_all();
         Some(crate::mac::DisplayRequest { id, sender, ready })
     }
 }

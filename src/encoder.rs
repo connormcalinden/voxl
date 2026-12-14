@@ -13,6 +13,12 @@ mod ffi {
 use std::ffi::CString;
 use std::ptr;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Csp {
+    I420,
+    Nv12,
+}
+
 #[derive(Clone)]
 pub struct EncoderConfig {
     pub width: u32,
@@ -23,6 +29,7 @@ pub struct EncoderConfig {
     pub crf: f32,
     /// VBV cap in kbit/s (0 = uncapped).
     pub max_kbps: u32,
+    pub csp: Csp,
 }
 
 pub struct Encoder {
@@ -30,18 +37,27 @@ pub struct Encoder {
     param: ffi::x264_param_t,
     pic: ffi::x264_picture_t,
     pts: i64,
+    debug_marker: bool,
     pub width: u32,
     pub height: u32,
 }
 
 unsafe impl Send for Encoder {}
 
-pub struct Planes<'a> {
-    pub y: &'a [u8],
-    pub u: &'a [u8],
-    pub v: &'a [u8],
-    pub stride_y: usize,
-    pub stride_uv: usize,
+pub enum Planes<'a> {
+    I420 {
+        y: &'a [u8],
+        u: &'a [u8],
+        v: &'a [u8],
+        stride_y: usize,
+        stride_uv: usize,
+    },
+    Nv12 {
+        y: &'a [u8],
+        uv: &'a [u8],
+        stride_y: usize,
+        stride_uv: usize,
+    },
 }
 
 impl Encoder {
@@ -53,9 +69,13 @@ impl Encoder {
             if ffi::x264_param_default_preset(&mut param, preset.as_ptr(), tune.as_ptr()) < 0 {
                 return Err(format!("bad x264 preset {}", cfg.preset));
             }
+            let x264_csp = match cfg.csp {
+                Csp::I420 => ffi::X264_CSP_I420 as i32,
+                Csp::Nv12 => ffi::X264_CSP_NV12 as i32,
+            };
             param.i_width = cfg.width as i32;
             param.i_height = cfg.height as i32;
-            param.i_csp = ffi::X264_CSP_I420 as i32;
+            param.i_csp = x264_csp;
             param.i_fps_num = cfg.fps;
             param.i_fps_den = 1;
             param.i_timebase_num = 1;
@@ -113,13 +133,17 @@ impl Encoder {
             }
             let mut pic: ffi::x264_picture_t = std::mem::zeroed();
             ffi::x264_picture_init(&mut pic);
-            pic.img.i_csp = ffi::X264_CSP_I420 as i32;
-            pic.img.i_plane = 3;
+            pic.img.i_csp = x264_csp;
+            pic.img.i_plane = match cfg.csp {
+                Csp::I420 => 3,
+                Csp::Nv12 => 2,
+            };
             Ok(Encoder {
                 h,
                 param,
                 pic,
                 pts: 0,
+                debug_marker: std::env::var("VOXL_DEBUG_MARKER").is_ok(),
                 width: cfg.width,
                 height: cfg.height,
             })
@@ -148,9 +172,11 @@ impl Encoder {
     }
 
     /// Encode one picture. `force_idr` requests a keyframe, `qp` (if set) forces the frame QP.
-    /// Appends Annex-B output to `out`.
+    /// Appends Annex-B output to `out` (reserving `header` leading zero bytes first when `out` is
+    /// empty and output is produced, so callers avoid over-allocating before x264 reports `size`).
     /// `mb_info` (one byte per macroblock, X264_MBINFO_CONSTANT for unchanged ones) lets
     /// x264 skip analysis of static areas; it is consumed before this returns.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
         p: &Planes,
@@ -158,15 +184,39 @@ impl Encoder {
         force_idr: bool,
         qp: Option<i32>,
         mb_info: Option<&mut [u8]>,
+        header: usize,
         out: &mut Vec<u8>,
     ) -> Result<Encoded, String> {
         unsafe {
-            self.pic.img.plane[0] = p.y.as_ptr() as *mut u8;
-            self.pic.img.plane[1] = p.u.as_ptr() as *mut u8;
-            self.pic.img.plane[2] = p.v.as_ptr() as *mut u8;
-            self.pic.img.i_stride[0] = p.stride_y as i32;
-            self.pic.img.i_stride[1] = p.stride_uv as i32;
-            self.pic.img.i_stride[2] = p.stride_uv as i32;
+            match p {
+                Planes::I420 {
+                    y,
+                    u,
+                    v,
+                    stride_y,
+                    stride_uv,
+                } => {
+                    self.pic.img.plane[0] = y.as_ptr() as *mut u8;
+                    self.pic.img.plane[1] = u.as_ptr() as *mut u8;
+                    self.pic.img.plane[2] = v.as_ptr() as *mut u8;
+                    self.pic.img.i_stride[0] = *stride_y as i32;
+                    self.pic.img.i_stride[1] = *stride_uv as i32;
+                    self.pic.img.i_stride[2] = *stride_uv as i32;
+                }
+                Planes::Nv12 {
+                    y,
+                    uv,
+                    stride_y,
+                    stride_uv,
+                } => {
+                    self.pic.img.plane[0] = y.as_ptr() as *mut u8;
+                    self.pic.img.plane[1] = uv.as_ptr() as *mut u8;
+                    self.pic.img.plane[2] = ptr::null_mut();
+                    self.pic.img.i_stride[0] = *stride_y as i32;
+                    self.pic.img.i_stride[1] = *stride_uv as i32;
+                    self.pic.img.i_stride[2] = 0;
+                }
+            }
             self.pic.i_type = if force_idr {
                 ffi::X264_TYPE_IDR as i32
             } else {
@@ -187,11 +237,19 @@ impl Encoder {
                 return Err("x264_encoder_encode failed".into());
             }
             if size > 0 && !nals.is_null() {
-                // NAL payloads are contiguous in memory.
-                let first = &*nals;
-                out.extend_from_slice(std::slice::from_raw_parts(first.p_payload, size as usize));
+                // NAL payloads are contiguous in memory. Size the output buffer once we
+                // know the exact payload length rather than over-allocating 64 KiB for
+                // small delta frames.
+                let payload = std::slice::from_raw_parts((*nals).p_payload, size as usize);
+                if out.is_empty() && header > 0 {
+                    out.reserve_exact(header + payload.len());
+                    out.resize(header, 0);
+                } else {
+                    out.reserve(payload.len());
+                }
+                out.extend_from_slice(payload);
             }
-            if std::env::var("VOXL_DEBUG_MARKER").is_ok() {
+            if self.debug_marker {
                 log::info!(
                     "x264 out {} bytes, delayed {}, pts in {} out {}",
                     size,
@@ -239,6 +297,74 @@ impl Drop for Encoder {
 mod bench {
     use super::*;
 
+    #[test]
+    fn nv12_encodes_with_padded_strides_and_exact_header_buffer() {
+        let (w, h) = (64usize, 48usize);
+        let (sy, suv) = (96usize, 96usize);
+        let mut y = vec![16u8; sy * h];
+        let mut uv = vec![128u8; suv * (h / 2)];
+        for r in 0..h {
+            for x in 0..w {
+                y[r * sy + x] = ((x * 3 + r * 5) & 0xff) as u8;
+            }
+        }
+        for r in 0..h / 2 {
+            for x in 0..w / 2 {
+                uv[r * suv + x * 2] = 100;
+                uv[r * suv + x * 2 + 1] = 160;
+            }
+        }
+        let mut enc = Encoder::new(&EncoderConfig {
+            width: w as u32,
+            height: h as u32,
+            fps: 30,
+            preset: "ultrafast".into(),
+            threads: 1,
+            crf: 24.0,
+            max_kbps: 2000,
+            csp: Csp::Nv12,
+        })
+        .unwrap();
+        let planes = Planes::Nv12 {
+            y: &y,
+            uv: &uv,
+            stride_y: sy,
+            stride_uv: suv,
+        };
+        let mut out = Vec::new();
+        let e = enc
+            .encode(&planes, 0, true, None, None, 16, &mut out)
+            .unwrap();
+        assert!(e.keyframe);
+        assert!(out.len() > 16);
+        assert!(out[..16].iter().all(|&b| b == 0));
+        // Exact-sized buffer avoids pinning 64 KiB for small frames.
+        assert!(out.capacity() < 64 << 10);
+        // Delta frame with stripe offset at even row 16.
+        let stripe_planes = Planes::Nv12 {
+            y: &y[16 * sy..],
+            uv: &uv[8 * suv..],
+            stride_y: sy,
+            stride_uv: suv,
+        };
+        let mut enc_stripe = Encoder::new(&EncoderConfig {
+            width: w as u32,
+            height: 32,
+            fps: 30,
+            preset: "ultrafast".into(),
+            threads: 1,
+            crf: 24.0,
+            max_kbps: 2000,
+            csp: Csp::Nv12,
+        })
+        .unwrap();
+        let mut out2 = Vec::new();
+        let e2 = enc_stripe
+            .encode(&stripe_planes, 33, true, None, None, 16, &mut out2)
+            .unwrap();
+        assert!(e2.keyframe && out2.len() > 16);
+    }
+
     /// cargo test --release encode_cost -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -268,6 +394,7 @@ mod bench {
                 threads,
                 crf: 24.0,
                 max_kbps: 30000,
+                csp: Csp::I420,
             })
             .unwrap();
             let mut y = vec![0u8; w * h];
@@ -288,7 +415,7 @@ mod bench {
                 let mut info: Vec<u8> = (0..mbs)
                     .map(|i| ((i % (w / 16)) >= 40 || (i / (w / 16)) >= 23) as u8)
                     .collect();
-                let planes = Planes {
+                let planes = Planes::I420 {
                     y: &y,
                     u: &u,
                     v: &v,
@@ -304,6 +431,7 @@ mod bench {
                     f == 0,
                     None,
                     if hint { Some(&mut info) } else { None },
+                    0,
                     &mut out,
                 )
                 .unwrap();
