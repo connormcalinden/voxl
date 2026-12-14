@@ -161,7 +161,7 @@ pub fn spawn_desktop(fifo: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
 }
 
 /// Runs `run` (the writer) with the jitter queue on its own thread, and the decoder.
-fn start(
+pub(crate) fn start(
     run: impl FnOnce(Arc<Mutex<Queue>>) + Send + 'static,
     hub: Arc<Hub>,
 ) -> mpsc::Sender<MicMsg> {

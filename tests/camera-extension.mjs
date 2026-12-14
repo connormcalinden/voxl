@@ -27,6 +27,7 @@ try {
 		binary,
 		[
 			'--camera-extension',
+			'--microphone-extension',
 			'--backend=x11',
 			'--addr=127.0.0.1',
 			'--port=16872',
@@ -87,21 +88,49 @@ try {
 				(d) => d.label === 'Voxl Camera'
 			);
 			if (!cam) throw new Error('Voxl Camera missing');
-			const physical = await devices.getUserMedia({ video: true });
+			const mic = (await devices.enumerateDevices()).find(
+				(d) => d.label === 'Voxl Microphone'
+			);
+			if (!mic) throw new Error('Voxl Microphone missing');
+			const physical = await devices.getUserMedia({ video: true, audio: true });
+			if (physical.getAudioTracks()[0].label === mic.label)
+				throw new Error('default mic replaced');
 			if (physical.getVideoTracks()[0].label === cam.label)
 				throw new Error('default camera replaced');
 			physical.getTracks().forEach((t) => t.stop());
 			const stream = await devices.getUserMedia({
 				video: { deviceId: { exact: cam.deviceId } },
-				audio: true,
+				audio: { deviceId: { exact: mic.deviceId } },
 			});
 			if (
 				stream.getAudioTracks().length !== 1 ||
+				stream.getAudioTracks()[0].getSettings().deviceId !== mic.deviceId ||
 				stream.getVideoTracks()[0].getSettings().deviceId !== cam.deviceId
 			)
 				throw new Error('wrong tracks');
 			const video = document.querySelector('video');
 			video.srcObject = stream;
+			const reader = new MediaStreamTrackProcessor({
+				track: stream.getAudioTracks()[0],
+			}).readable.getReader();
+			window.silent = 0;
+			window.audible = 0;
+			async function listen() {
+				for (;;) {
+					// oxlint-disable-next-line no-await-in-loop
+					const { value, done } = await reader.read();
+					if (done) return;
+					const samples = new Float32Array(value.numberOfFrames);
+					value.copyTo(samples, { planeIndex: 0, format: 'f32-planar' });
+					value.close();
+					if (samples.some((x) => Math.abs(x) > 0.003)) {
+						window.silent = 0;
+						window.audible++;
+					} else window.silent++;
+				}
+			}
+			void listen();
+
 			const canvas = document.createElement('canvas');
 			canvas.width = 80;
 			canvas.height = 45;
@@ -123,8 +152,17 @@ try {
 	const live = () => meet.waitForFunction(() => window.brightness() > 20000);
 	const black = () =>
 		meet.waitForFunction(() => Math.abs(window.brightness()) < 100);
+	const toggleMic = () =>
+		viewer.evaluate(() => document.getElementById('mic-btn').click());
 	await start();
 	await live();
+	await meet.waitForFunction(() => window.silent > 5);
+	await toggleMic();
+	await meet.waitForFunction(() => window.audible > 3);
+	await toggleMic();
+	await meet.waitForFunction(() => window.silent > 8);
+	await live();
+	await toggleMic();
 	await click();
 	await black();
 	await click();
@@ -143,8 +181,11 @@ try {
 	);
 	await start();
 	await live();
+	await meet.waitForFunction(() => window.audible > 3);
 	await viewer.close();
 	await black();
+	await meet.waitForFunction(() => window.silent > 8);
+	console.log('Voxl Microphone signal, mute, resume and disconnect passed');
 	console.log('Voxl Camera smoke test passed');
 } finally {
 	await context?.close();

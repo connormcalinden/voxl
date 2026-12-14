@@ -168,7 +168,7 @@ pub fn install(choice: &str) -> io::Result<()> {
         _ => "chrome",
     });
     let url = format!("{scheme}://extensions/");
-    println!("Open {url} and turn on Developer mode. Choose Load unpacked and select the folder above.\nIf already installed, click Reload. Refresh Google Meet.\nStart Voxl as this user with --camera-extension.");
+    println!("Open {url} and turn on Developer mode. Choose Load unpacked and select the folder above.\nIf already installed, click Reload. Refresh Google Meet.\nStart Voxl as this user with --camera-extension --microphone-extension.");
     if choice != "files" {
         if let Some((_, mut cmd)) = selected {
             if let Err(e) = cmd.arg(url).spawn() {

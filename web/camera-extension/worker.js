@@ -1,5 +1,5 @@
 // Only the extension worker sees the pairing key. The page can request a
-// camera or a keyframe, never a URL, a credential or a desktop command.
+// camera, microphone or keyframe, never a URL, a credential or a desktop command.
 async function proof(client, response) {
 	if (!/^[a-f0-9]{32}:[A-Za-z0-9+/]{43}=$/.test(response))
 		throw new Error('Bad camera challenge');
@@ -36,14 +36,17 @@ async function proof(client, response) {
 
 chrome.runtime.onConnect.addListener((port) => {
 	if (
-		port.name !== 'voxl-camera' ||
+		(port.name !== 'voxl-camera' && port.name !== 'voxl-microphone') ||
 		port.sender?.frameId !== 0 ||
 		port.sender?.origin !== 'https://meet.google.com'
 	) {
 		port.disconnect();
 		return;
 	}
-	const socket = new WebSocket('ws://127.0.0.1:16902/camera');
+	const mic = port.name === 'voxl-microphone';
+	const socket = new WebSocket(
+		mic ? 'ws://127.0.0.1:16902/microphone' : 'ws://127.0.0.1:16902/camera'
+	);
 	// Keep the MV3 worker alive even while the viewer has its camera off.
 	const ping = setInterval(() => {
 		if (socket.readyState === WebSocket.OPEN) socket.send('ping');
@@ -59,7 +62,7 @@ chrome.runtime.onConnect.addListener((port) => {
 		port.disconnect();
 	});
 	port.onMessage.addListener((msg) => {
-		if (paired && msg === 'kf' && socket.readyState === WebSocket.OPEN)
+		if (!mic && paired && msg === 'kf' && socket.readyState === WebSocket.OPEN)
 			socket.send('kf');
 	});
 	socket.addEventListener('message', async ({ data }) => {

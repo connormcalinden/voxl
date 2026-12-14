@@ -190,6 +190,7 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--enable-resize`, `--resize-scale`                            | `false`, `1.5`                     | desktop follows the viewer's window; desktop pixels per CSS pixel                                                 |
 | `--microphone-enabled`, `--microphone-fifo`                    | `false`, `/tmp/voxl-mic.fifo`      | browser microphone into the FIFO a PulseAudio pipe source reads                                                   |
 | `--install-camera-extension`                                   | off                                | unpack the bundled Google Meet extension and open setup, then exit                                                |
+| `--microphone-extension`                                       | `false`                            | relay the viewer's microphone to Google Meet via the same extension                                               |
 | `--camera-extension`                                           | `false`                            | make the viewer's webcam available to the Meet extension on macOS, Windows or Linux                               |
 | `--camera-enabled`, `--camera-device`                          | `false`, none                      | browser camera as a "Voxl Camera" for desktop apps (Linux, `camera` builds): PipeWire or a v4l2loopback device    |
 | `--round-corners`                                              | `0` (off)                          | corner radius in pixels for top-level windows                                                                     |
@@ -209,14 +210,13 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--max-record-seconds`                                         | `300`                              | longest recording (`/record`)                                                                                     |
 | `--convert-threads`, `--coalesce-us`                           | `4`, `0`                           | tuning                                                                                                            |
 
-### Using a viewer's webcam in Google Meet
+### Using a viewer's webcam and microphone in Google Meet
 
 The default build includes an experimental Chrome, Brave and Edge extension
 for the computer **running Meet**. For example, if you control a Mac from a
-Linux laptop, install the extension on the Mac. No camera driver, Apple
-developer account or separate camera app is needed. It only adds a video
-input on `https://meet.google.com`. Other sites, native apps and microphone
-selection are unaffected.
+Linux laptop, install the extension on the Mac. Meet gets video and audio inputs without a camera driver, BlackHole or an
+Apple developer account. The extension is limited to `https://meet.google.com`.
+Other sites, native apps and ordinary device requests are unaffected.
 
 1. Run `voxl --install-camera-extension` on the remote desktop. It prints a
    permanent folder and tries to open the file manager and browser. To pick
@@ -226,27 +226,28 @@ selection are unaffected.
    if it didn't open automatically. Turn on **Developer mode**, choose
    **Load unpacked**, and select the printed folder. Keep it in place.
    Refresh any open Meet tabs. Repeat for each browser profile you use.
-3. Start Voxl as the same desktop user with `--camera-extension` added to
+3. Start Voxl as the same desktop user with `--camera-extension --microphone-extension` added to
    your usual flags. Keep your existing authentication and network settings.
    The relay is disabled in read-only mode. On Linux it takes precedence over
-   the optional native `--camera-enabled` output.
+   the optional native `--camera-enabled` output. The extension microphone
+   takes precedence over `--microphone-enabled`. Enable either extension input
+   independently by specifying just its flag.
 4. On the laptop, open the Voxl viewer over HTTPS or localhost in a browser
-   with H.264 WebCodecs support. Turn on the camera in the toolbar and allow
-   webcam access. In Meet on the remote desktop, select **Settings → Video →
-   Camera → Voxl Camera**. The viewer sends up to 720p at 30 fps while the
+   with H.264 WebCodecs support. Enable the camera and microphone in the toolbar and allow access. In Meet on the remote desktop, select **Settings → Video →
+   Camera → Voxl Camera** and **Settings → Audio → Microphone → Voxl Microphone**. The viewer sends up to 720p at 30 fps while the
    camera is in use.
 
-The picture goes black when the viewer stops sharing or disconnects. Any
-Meet tab using this extension can read the shared picture. Only share with a
+The respective track goes black or silent when the viewer stops sharing or disconnects. Any
+Meet tab using this extension can access the shared media. Only share with a
 trusted desktop. A second viewer turning on their camera takes over. Turn off
-the toolbar camera to release the laptop webcam when done.
+the toolbar camera and microphone to release the devices when done.
 
 The relay binds only to `127.0.0.1:16902`, so only one Voxl instance per
 machine can serve the extension at once. It pairs with the extension using
 a private key in the printed folder. Keep the folder private. To update,
 rerun the installer, click **Reload** on the extensions page, and refresh Meet.
 To remove it, remove the extension from the browser and omit
-`--camera-extension` when starting Voxl.
+`--camera-extension` and `--microphone-extension` when starting Voxl.
 
 ### Dropping files into the desktop
 
@@ -346,7 +347,7 @@ cargo build --release
 
 Open the link it prints. On a Mac voxl listens on `127.0.0.1` unless `--addr` says
 otherwise, since the stream is your whole screen. macOS asks voxl (or the terminal that
-starts it) for Screen Recording and Accessibility permissions. For the microphone,
+starts it) for Screen Recording and Accessibility permissions. For Google Meet, use `--microphone-extension` with the bundled extension. For a system-wide microphone,
 install a loopback device (`brew install blackhole-2ch`) and pick it as the input in the
 apps that should hear you.
 

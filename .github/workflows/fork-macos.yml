@@ -3,7 +3,6 @@ name: Fork macOS binaries
 on:
   push:
     branches: [build/macos]
-    paths: [.github/workflows/fork-macos.yml]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
           - runner: macos-15-intel
             arch: x86_64
@@ -31,19 +30,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build and check Voxl
+      - name: Prepare build dependencies
         shell: bash
         run: |
           set -euo pipefail
           test "$(uname -m)" = "${{ matrix.arch }}"
           brew install x264 opus pkgconf esbuild
           rustup toolchain install stable --profile minimal
-          cargo +stable build --locked --release
+      - name: Compile Voxl
+        run: cargo +stable build --locked --release
+      - name: Check the microphone, camera and extension installer
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir dist
           cp target/release/voxl dist/
           otool -L dist/voxl
           dist/voxl --version
-          dist/voxl --help | grep -F -- --microphone-enabled
+          dist/voxl --help | grep -F -- --microphone-extension
           HOME="$RUNNER_TEMP/voxl-test" dist/voxl --install-camera-extension=files
           test -s "$RUNNER_TEMP/voxl-test/Library/Application Support/voxl/camera-extension/manifest.json"
           shasum -a 256 dist/voxl

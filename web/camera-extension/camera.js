@@ -1,5 +1,5 @@
-// Main world, before Meet caches the media APIs. Only a request selecting
-// Voxl Camera gets a synthetic track. Leave other cameras and audio alone.
+// Main world, before Meet caches the media APIs. Only explicitly
+// selected Voxl devices get synthetic tracks. All other inputs stay native.
 (() => {
 	const devices = navigator.mediaDevices;
 	if (
@@ -144,31 +144,148 @@
 		return track;
 	}
 
-	window.addEventListener('pagehide', () => {
-		for (const track of tracks) track.stop();
+	// An audio generator feeds Meet directly, without an output device,
+	// microphone driver, playback on the speakers or AudioContext autoplay.
+	const audioInfo = {
+		deviceId: 'voxl-microphone-v1',
+		groupId: 'voxl-audio',
+		kind: 'audioinput',
+		label: 'Voxl Microphone',
+	};
+	const rate = 48000;
+	const samples = 960;
+	const audioSettings = {
+		deviceId: audioInfo.deviceId,
+		groupId: audioInfo.groupId,
+		channelCount: 1,
+		sampleRate: rate,
+		sampleSize: 16,
+	};
+	const audioCaps = () => ({
+		deviceId: audioInfo.deviceId,
+		groupId: audioInfo.groupId,
+		channelCount: { min: 1, max: 1 },
+		sampleRate: { min: rate, max: rate },
+		sampleSize: { min: 16, max: 16 },
+	});
+	const canGenerate = !!window.MediaStreamTrackGenerator && !!window.AudioData;
+	const mics = new Set();
+	let generator;
+	let writer;
+	let timestamp = 0;
+
+	function closeMic() {
+		window.postMessage({ voxlMicRequest: 'stop' }, location.origin);
+		writer?.close().catch(() => {});
+		generator?.stop();
+		generator = undefined;
+		writer = undefined;
+	}
+
+	function registerMic(track) {
+		const stop = track.stop.bind(track);
+		const clone = track.clone.bind(track);
+		const release = () => {
+			if (mics.delete(track) && !mics.size) closeMic();
+		};
+		Object.defineProperty(track, 'label', { value: audioInfo.label });
+		track.getSettings = () => ({ ...audioSettings });
+		track.getCapabilities = audioCaps;
+		track.clone = () => registerMic(clone());
+		track.stop = () => {
+			stop();
+			release();
+		};
+		track.addEventListener('ended', release, { once: true });
+		if (track.readyState === 'live') mics.add(track);
+		return track;
+	}
+
+	function microphone() {
+		if (!generator) {
+			generator = new MediaStreamTrackGenerator({ kind: 'audio' });
+			writer = generator.writable.getWriter();
+			timestamp = 0;
+			window.postMessage({ voxlMicRequest: 'start' }, location.origin);
+		}
+		return registerMic(generator.clone());
+	}
+
+	window.addEventListener('message', (event) => {
+		if (!writer || event.source !== window || event.origin !== location.origin)
+			return;
+		const frame = event.data?.voxlMicFrame;
+		if (
+			typeof frame !== 'string' ||
+			frame.length !== (samples * 8) / 3 ||
+			writer.desiredSize <= 0
+		)
+			return;
+		let bytes;
+		try {
+			bytes = Uint8Array.from(atob(frame), (c) => c.charCodeAt(0));
+		} catch {
+			return;
+		}
+		if (bytes.length !== samples * 2) return;
+		const audio = new AudioData({
+			format: 's16',
+			sampleRate: rate,
+			numberOfFrames: samples,
+			numberOfChannels: 1,
+			timestamp,
+			data: bytes,
+		});
+		timestamp += 20000;
+		writer
+			.write(audio)
+			.catch(() => {})
+			.finally(() => audio.close());
 	});
 
-	devices.enumerateDevices = async () => [
-		...(await enumerate()),
-		{ ...info, toJSON: () => ({ ...info }), getCapabilities: capabilities },
-	];
+	window.addEventListener('pagehide', () => {
+		for (const track of tracks) track.stop();
+		for (const track of mics) track.stop();
+	});
+
+	devices.enumerateDevices = async () => {
+		const list = await enumerate();
+		list.push({
+			...info,
+			toJSON: () => ({ ...info }),
+			getCapabilities: capabilities,
+		});
+		if (canGenerate)
+			list.push({
+				...audioInfo,
+				toJSON: () => ({ ...audioInfo }),
+				getCapabilities: audioCaps,
+			});
+		return list;
+	};
+
+	function selects(input, id) {
+		const constraint = input?.deviceId;
+		const value = constraint?.exact ?? constraint?.ideal ?? constraint;
+		return Array.isArray(value) ? value.includes(id) : value === id;
+	}
 
 	devices.getUserMedia = async (constraints) => {
-		const id = constraints?.video?.deviceId;
-		const selected = id?.exact ?? id?.ideal ?? id;
-		if (
-			!(Array.isArray(selected)
-				? selected.includes(deviceId)
-				: selected === deviceId)
-		)
-			return capture(constraints);
-		const stream = constraints.audio
-			? await capture({ audio: constraints.audio })
-			: new MediaStream();
+		const video = selects(constraints?.video, deviceId);
+		const audio =
+			canGenerate && selects(constraints?.audio, audioInfo.deviceId);
+		if (!video && !audio) return capture(constraints);
+		const native = { ...constraints };
+		if (video) delete native.video;
+		if (audio) delete native.audio;
+		const stream =
+			native.audio || native.video ? await capture(native) : new MediaStream();
 		try {
-			stream.addTrack(
-				register(canvas.captureStream(frameRate).getVideoTracks()[0])
-			);
+			if (video)
+				stream.addTrack(
+					register(canvas.captureStream(frameRate).getVideoTracks()[0])
+				);
+			if (audio) stream.addTrack(microphone());
 			return stream;
 		} catch (err) {
 			stream.getTracks().forEach((t) => t.stop());
