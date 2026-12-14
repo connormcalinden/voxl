@@ -1,34 +1,21 @@
 // Microphone: capture -> Opus (WebCodecs) -> server, which feeds the VM's microphone.
-import { Bin, cmd } from '../protocol';
+import { Bin } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
+import { createDevice } from './device';
 
 const RATE = 48000;
 
 export function createMic(app: App) {
-	const btn = el<HTMLButtonElement>('mic-btn');
-	let on = false;
-	let stream: MediaStream | null = null;
+	const meter = el<HTMLMeterElement>('mic-level');
+	const dialog = el<HTMLDialogElement>('settings');
 	let ctx: AudioContext | null = null;
 	let enc: AudioEncoder | null = null;
 	let ts = 0;
 
-	function show() {
-		btn.classList.toggle('on', on);
-		btn.setAttribute('aria-pressed', String(on));
-		if (!btn.classList.contains('err'))
-			btn.title = on ? 'Turn microphone off' : 'Turn microphone on';
-		// While the mic is live the toolbar stays up as a recording indicator.
-		app.tools.classList.toggle('mic-on', on);
-	}
-
-	function setup(enabled: boolean) {
-		const available = enabled && !!navigator.mediaDevices?.getUserMedia;
-		app.tools.classList.toggle('mic', available);
-		if (!available) stop();
-	}
-
-	async function opusEncoder(): Promise<AudioEncoder | null> {
+	async function opusEncoder(
+		current: () => boolean
+	): Promise<AudioEncoder | null> {
 		if (typeof AudioEncoder === 'undefined') return null;
 		const base: AudioEncoderConfig = {
 			codec: 'opus',
@@ -47,6 +34,7 @@ export function createMic(app: App) {
 				if (!(await AudioEncoder.isConfigSupported(config)).supported) continue;
 				const e = new AudioEncoder({
 					output: (chunk) => {
+						if (!current()) return;
 						const b = new Uint8Array(chunk.byteLength);
 						chunk.copyTo(b);
 						app.sendBin(Bin.MicOpus, b);
@@ -61,7 +49,15 @@ export function createMic(app: App) {
 	}
 
 	function onChunk(f: Float32Array<ArrayBuffer>) {
-		if (!on) return;
+		if (dialog.open) {
+			let sum = 0;
+			for (const sample of f) sum += sample * sample;
+			meter.value = Math.max(
+				meter.value * 0.9,
+				Math.min(1, Math.sqrt(sum / f.length) * 5)
+			);
+		}
+		if (!device.live) return;
 		if (enc && enc.state === 'configured') {
 			const data = new AudioData({
 				format: 'f32-planar',
@@ -83,21 +79,29 @@ export function createMic(app: App) {
 		}
 	}
 
-	async function start() {
-		btn.classList.remove('err');
-		try {
-			stream = await navigator.mediaDevices.getUserMedia({
-				audio: {
-					channelCount: 1,
-					echoCancellation: true,
-					noiseSuppression: true,
-					autoGainControl: true,
-				},
+	const device = createDevice(app, 'mic', {
+		constraints: () => ({
+			channelCount: 1,
+			echoCancellation: true,
+			noiseSuppression: true,
+			autoGainControl: true,
+		}),
+		async prepare(media, current, test) {
+			const context = new AudioContext({
+				sampleRate: RATE,
+				latencyHint: 'interactive',
 			});
-			ctx = new AudioContext({ sampleRate: RATE, latencyHint: 'interactive' });
-			await ctx.audioWorklet.addModule('mic.js');
-			enc = await opusEncoder();
-			const node = new AudioWorkletNode(ctx, 'mic-capture', {
+			ctx = context;
+			await context.audioWorklet.addModule('mic.js');
+			if (!current()) return;
+			const encoder = test ? null : await opusEncoder(current);
+			if (!current()) {
+				encoder?.close();
+				return;
+			}
+			enc = encoder;
+			ts = 0;
+			const node = new AudioWorkletNode(context, 'mic-capture', {
 				numberOfInputs: 1,
 				numberOfOutputs: 0,
 				channelCount: 1,
@@ -105,41 +109,23 @@ export function createMic(app: App) {
 			});
 			node.port.addEventListener(
 				'message',
-				(e: MessageEvent<Float32Array<ArrayBuffer>>) => onChunk(e.data)
+				(e: MessageEvent<Float32Array<ArrayBuffer>>) => {
+					if (current()) onChunk(e.data);
+				}
 			);
 			node.port.start();
-			ctx.createMediaStreamSource(stream).connect(node);
-			if (ctx.state !== 'running') await ctx.resume();
-			on = true;
-			app.send(cmd.mic(true));
-		} catch (err) {
-			console.warn('[voxl] microphone unavailable', err);
-			stop();
-			btn.classList.add('err');
-			btn.title =
-				err instanceof DOMException && err.name === 'NotAllowedError'
-					? 'Microphone access was blocked'
-					: 'No microphone available';
-		}
-		show();
-	}
-
-	function stop() {
-		if (on) app.send(cmd.mic(false));
-		on = false;
-		stream?.getTracks().forEach((t) => t.stop());
-		ctx?.close().catch(() => {});
-		if (enc && enc.state !== 'closed') {
-			try {
-				enc.close();
-			} catch {}
-		}
-		stream = null;
-		ctx = null;
-		enc = null;
-		show();
-	}
-
-	btn.addEventListener('click', () => (on ? stop() : start()));
-	return { setup, stop };
+			context.createMediaStreamSource(media).connect(node);
+			meter.hidden = false;
+			if (context.state !== 'running') await context.resume();
+		},
+		dispose() {
+			meter.hidden = true;
+			meter.value = 0;
+			ctx?.close().catch(() => {});
+			if (enc && enc.state !== 'closed') enc.close();
+			ctx = null;
+			enc = null;
+		},
+	});
+	return device;
 }

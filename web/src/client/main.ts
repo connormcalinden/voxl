@@ -1,6 +1,5 @@
 // Main thread: layout, input capture, cursor, clipboard, files, microphone and audio.
 // Video decode/paint and the socket live in the worker (worker.ts).
-import { cmd } from '../protocol';
 import type { FromWorker, ToWorker } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
@@ -13,6 +12,7 @@ import { setupKeyboard } from './keyboard';
 import { createMic } from './mic';
 import { setupPointer } from './pointer';
 import { createResize } from './resize';
+import { createSettings } from './settings';
 import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
 import { createZoom } from './zoom';
@@ -36,7 +36,6 @@ function blocksInput(app: App, command: string): boolean {
 function main() {
 	const canvas = el<HTMLCanvasElement>('screen');
 	const statusEl = el('status');
-	const statsEl = el('stats');
 	const params = new URLSearchParams(location.search);
 	window.fps = 0;
 	window.voxlStats = {};
@@ -101,13 +100,27 @@ function main() {
 		audio.start();
 		clipboard.flush();
 	};
-	const pointer = setupPointer(app, zoom, onInteract);
-	setupKeyboard(app, clipboard, onInteract);
+	const keyboard = setupKeyboard(app, clipboard, onInteract);
+	const pointer = setupPointer(app, zoom, onInteract, keyboard.releaseAll);
+	function release() {
+		pointer.reset();
+		keyboard.releaseAll();
+	}
+	window.addEventListener('blur', release);
 	const updateDisplays = setupToolbar(app, video.layout, pointer.setTrackpad);
 	const files = createFiles(app);
 	const mic = createMic(app);
 	const camera = createCamera(app);
 	const resize = createResize(app);
+	const settings = createSettings(app, camera.device, mic, release);
+	mic.setup(false);
+	camera.setup(null);
+	window.addEventListener('pagehide', () => {
+		release();
+		mic.stop();
+		camera.device.stop();
+	});
+	let reconnecting = false;
 
 	const offscreen = canvas.transferControlToOffscreen();
 	post(
@@ -127,7 +140,7 @@ function main() {
 	}
 	document.addEventListener('visibilitychange', () => {
 		updateVisibility();
-		if (document.hidden) app.send(cmd.releaseAll);
+		if (document.hidden) release();
 	});
 	window.addEventListener('resize', () => {
 		video.layout();
@@ -153,14 +166,23 @@ function main() {
 				mic.setup(!!m.mic && !app.readOnly);
 				camera.setup(m.camera && !app.readOnly ? m.camera : null);
 				updateDisplays(m.displays);
-				resize.setup(m.resize);
+				resize.setup(app.readOnly ? undefined : m.resize);
+				settings.connected(m);
+				if (reconnecting) {
+					release();
+					reconnecting = false;
+				}
 				statusEl.style.display = 'none';
 				break;
 			case 'status':
 				if (m.s === 'closed') {
-					app.desk.w = 0;
-					mic.stop();
-					camera.stop();
+					reconnecting = true;
+					app.desk.w = app.desk.h = 0;
+					release();
+					settings.disconnected();
+					mic.setup(false);
+					camera.setup(null);
+					resize.setup(undefined);
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';
 				}
@@ -176,7 +198,7 @@ function main() {
 				clipboard.onRemoteImage(m.buf);
 				break;
 			case 'mic':
-				if (!m.on) mic.stop();
+				if (!m.on && mic.live) mic.stop();
 				break;
 			case 'cam':
 				camera.onServer(m.on, !!m.want);
@@ -187,12 +209,7 @@ function main() {
 			case 'stats':
 				window.fps = Math.round(m.fps);
 				window.voxlStats = m;
-				if (params.has('stats')) {
-					statsEl.style.display = 'block';
-					statsEl.textContent =
-						`${m.fps.toFixed(1)} fps  ${(m.kbps / 1000).toFixed(2)} Mbps\n` +
-						`decode ${m.decodeMs.toFixed(1)} ms  server ${m.pipeMs.toFixed(1)} ms\n${m.codec || ''} q=${m.queue}`;
-				}
+				settings.stats(m);
 				break;
 			case 'log':
 				console.warn('[voxl]', m.s);

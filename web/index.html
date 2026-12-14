@@ -2,6 +2,7 @@
 <html lang="en">
 	<head>
 		<meta charset="utf-8" />
+		<meta name="voxl-viewer" content="{{viewer}}" />
 		<meta
 			name="viewport"
 			content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
@@ -175,6 +176,14 @@
 				backdrop-filter: blur(30px);
 				-webkit-backdrop-filter: blur(30px);
 			}
+			#tools {
+				max-width: calc(100vw - 22px);
+			}
+			#display-picker {
+				min-width: 0;
+			}
+			#tools:hover,
+			#tools:has(:focus-visible),
 			#tools.show,
 			#tools.menu-open {
 				opacity: 1;
@@ -449,6 +458,221 @@
 				z-index: 2;
 			}
 
+			/* Session settings */
+			#settings,
+			#session-notices {
+				color-scheme: dark;
+				color: var(--text-title);
+				font: 500 13px/18px var(--font);
+				letter-spacing: -0.15px;
+			}
+			#settings {
+				box-sizing: border-box;
+				position: fixed;
+				inset: 50px 8px auto auto;
+				width: min(354px, calc(100vw - 16px));
+				max-width: none;
+				max-height: calc(100dvh - 60px);
+				padding: 0;
+				margin: 0;
+				overscroll-behavior: contain;
+				scrollbar-width: thin;
+				background: var(--surface-raised);
+				border: 1px solid #ffffff20;
+				border-radius: 16px;
+				box-shadow: 0 12px 40px #0005;
+			}
+			#tools.touch ~ #settings {
+				inset: auto 8px 66px auto;
+				max-height: calc(100dvh - 76px);
+			}
+			#settings::backdrop {
+				background: #0002;
+			}
+			#settings [hidden],
+			#session-notices [hidden] {
+				display: none;
+			}
+			#settings header,
+			#settings section,
+			#settings footer {
+				padding: 13px 16px;
+			}
+			#settings header {
+				position: sticky;
+				top: 0;
+				background: var(--surface-raised);
+				z-index: 1;
+			}
+			#settings section,
+			#settings footer {
+				border-top: 1px solid #ffffff14;
+			}
+			#settings h2,
+			#settings h3 {
+				margin: 0;
+				font: inherit;
+				font-weight: 620;
+			}
+			#settings h2 {
+				font-size: 16px;
+			}
+			#settings .line,
+			#settings .actions,
+			#session-notices > div {
+				display: flex;
+				justify-content: space-between;
+				align-items: center;
+				gap: 8px;
+			}
+			#settings .actions {
+				justify-content: flex-end;
+				margin-top: 10px;
+			}
+			#settings span,
+			#settings dt,
+			#latency {
+				color: var(--text-default);
+				font-size: 12px;
+			}
+			#settings span.error {
+				color: #ff9595;
+			}
+			#settings #connection::before {
+				content: '';
+				display: inline-block;
+				width: 7px;
+				height: 7px;
+				border-radius: 50%;
+				margin-right: 6px;
+				background: #edb668;
+			}
+			#settings #connection.connected::before {
+				background: #52d087;
+			}
+			#latency {
+				margin: 10px 0;
+				background: #ffffff0a;
+				border-radius: 10px;
+				padding: 10px 12px;
+				font-variant-numeric: tabular-nums;
+			}
+			#latency strong {
+				display: block;
+				font-size: 19px;
+				line-height: 24px;
+				color: var(--text-title);
+				font-weight: 560;
+			}
+			#latency svg {
+				width: 60%;
+				color: #60b7ff;
+				overflow: visible;
+			}
+			#metrics {
+				display: grid;
+				grid-template-columns: repeat(3, 1fr);
+				gap: 10px 5px;
+				margin: 12px 0 15px;
+			}
+			#metrics dd {
+				font-weight: 560;
+				font-variant-numeric: tabular-nums;
+				margin: 1px 0 0;
+			}
+			#settings select,
+			#settings button:not(.ib),
+			#session-notices button {
+				font: inherit;
+				color: inherit;
+				background: var(--fill-tertiary);
+				padding: 6px 10px;
+				border: 1px solid var(--border-default);
+				border-radius: 8px;
+				cursor: pointer;
+			}
+			#settings button:not(.ib):hover,
+			#session-notices button:hover {
+				background: var(--fill-tertiary-pressed);
+			}
+			#settings button:disabled,
+			#settings select:disabled {
+				opacity: 0.5;
+				cursor: default;
+			}
+			#settings .actions button:last-child,
+			#session-notices button:first-of-type {
+				background: #116bc0;
+				color: white;
+			}
+			#settings .actions button.active {
+				background: #853f3f;
+			}
+			#settings select {
+				width: 100%;
+				min-width: 0;
+				margin-top: 8px;
+				text-overflow: ellipsis;
+			}
+			#settings select option {
+				background: var(--surface-raised);
+			}
+			#settings #cam-quality,
+			#settings #scale {
+				width: auto;
+				flex: none;
+			}
+			#settings input {
+				width: 16px;
+				height: 16px;
+				accent-color: var(--accent);
+			}
+			#cam-preview {
+				width: 100%;
+				max-height: 155px;
+				background: black;
+				object-fit: contain;
+				transform: scaleX(-1);
+				margin-top: 10px;
+				border-radius: 8px;
+			}
+			#mic-level {
+				width: 100%;
+				margin-top: 8px;
+				accent-color: var(--positive);
+			}
+			#session-notices {
+				position: fixed;
+				top: 8px;
+				left: 50%;
+				transform: translateX(-50%);
+				z-index: 5;
+				width: max-content;
+				max-width: calc(100vw - 20px);
+			}
+			#session-notices > div {
+				padding: 8px 10px;
+				background: var(--surface-raised);
+				box-shadow: var(--shadow-lg);
+				border-radius: 12px;
+				margin-bottom: 6px;
+			}
+			#session-notices button {
+				flex: none;
+			}
+			@media (max-width: 900px) {
+				#session-notices {
+					top: 62px;
+				}
+			}
+			@media (max-width: 400px) {
+				#metrics dd {
+					font-size: 12px;
+				}
+				#tools.touch .ib {
+					width: 34px;
+				}
+			}
 			/* Files panel: the app's dialog frame (secondary surface, 16px radius, 4px inset) around a raised body. */
 			#files {
 				position: fixed;
@@ -966,6 +1190,28 @@
 				</svg>
 			</button>
 			<button
+				id="settings-btn"
+				class="ib"
+				type="button"
+				aria-haspopup="dialog"
+				aria-controls="settings"
+				title="Session settings"
+				aria-label="Session settings">
+				<svg
+					class="i"
+					viewBox="0 0 24 24"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="2"
+					stroke-linecap="round"
+					stroke-linejoin="round">
+					<path d="M3 6h9m5 0h4M3 12h4m5 0h9M3 18h9m5 0h4" />
+					<circle cx="14.5" cy="6" r="2.5" />
+					<circle cx="9.5" cy="12" r="2.5" />
+					<circle cx="14.5" cy="18" r="2.5" />
+				</svg>
+			</button>
+			<button
 				id="fs-btn"
 				class="ib"
 				type="button"
@@ -980,6 +1226,146 @@
 						stroke-linejoin="round" />
 				</svg>
 			</button>
+		</div>
+		<dialog id="settings" aria-labelledby="settings-title">
+			<header class="line">
+				<h2 id="settings-title">Session settings</h2>
+				<button
+					id="settings-close"
+					class="ib"
+					aria-label="Close settings"
+					autofocus>
+					<svg
+						class="i"
+						viewBox="0 0 24 24"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round">
+						<path d="m6 6 12 12M18 6 6 18" />
+					</svg>
+				</button>
+			</header>
+			<section>
+				<div class="line">
+					<h3>Connection</h3>
+					<span id="connection" role="status">Connecting</span>
+				</div>
+				<div class="line" id="latency">
+					<div>Round trip<strong id="rtt">—</strong></div>
+					<svg
+						viewBox="0 0 180 36"
+						aria-label="Last 30 seconds of round-trip time"
+						role="img">
+						<polyline
+							id="history"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							stroke-linejoin="round"
+							stroke-linecap="round" />
+					</svg>
+				</div>
+				<dl id="metrics">
+					<div>
+						<dt>Frame rate</dt>
+						<dd id="fps">—</dd>
+					</div>
+					<div>
+						<dt>Bitrate</dt>
+						<dd id="bitrate">—</dd>
+					</div>
+					<div>
+						<dt>Resolution</dt>
+						<dd id="resolution">—</dd>
+					</div>
+					<div>
+						<dt>Decode</dt>
+						<dd id="decode">—</dd>
+					</div>
+					<div>
+						<dt>Server</dt>
+						<dd id="pipeline">—</dd>
+					</div>
+					<div>
+						<dt title="Stripe updates skipped while waiting for a keyframe">
+							Dropped
+						</dt>
+						<dd id="dropped">—</dd>
+					</div>
+				</dl>
+				<label class="line"
+					>Show stats on desktop<input type="checkbox" id="pin-stats"
+				/></label>
+				<label id="scale-row" class="line" hidden
+					>Desktop scale<select id="scale">
+						<option value="">Host default</option>
+						<option value="1">100%</option>
+						<option value="1.5">150%</option>
+						<option value="2">200%</option>
+					</select></label
+				>
+			</section>
+			<section>
+				<div class="line">
+					<label for="cam-device">Camera</label
+					><span role="status" id="cam-state">Off</span>
+				</div>
+				<div class="line">
+					<select id="cam-device">
+						<option value="">System default</option>
+					</select>
+					<select id="cam-quality" aria-label="Camera resolution" hidden>
+						<option value="480">480p</option>
+						<option value="720" selected>720p</option>
+						<option value="1080">1080p</option>
+					</select>
+				</div>
+				<video
+					id="cam-preview"
+					hidden
+					muted
+					autoplay
+					playsinline
+					aria-label="Local camera preview"></video>
+				<div class="actions">
+					<button id="cam-test">Test locally</button
+					><button id="cam-share">Share</button>
+				</div>
+			</section>
+			<section>
+				<div class="line">
+					<label for="mic-device">Microphone</label
+					><span role="status" id="mic-state">Off</span>
+				</div>
+				<select id="mic-device">
+					<option value="">System default</option>
+				</select>
+				<meter
+					id="mic-level"
+					hidden
+					aria-label="Microphone level"
+					min="0"
+					max="1"
+					value="0"></meter>
+				<div class="actions">
+					<button id="mic-test">Test locally</button
+					><button id="mic-share">Share</button>
+				</div>
+			</section>
+			<footer class="line">
+				<button id="release-input" hidden>Release keys and buttons</button
+				><button id="retry" hidden>Retry now</button>
+			</footer>
+		</dialog>
+		<div id="session-notices" aria-live="polite">
+			<div id="upgrade" hidden>
+				<span>Viewer update available</span><button id="refresh">Refresh</button
+				><button id="later">Later</button>
+			</div>
+			<div id="restore" hidden>
+				<span id="restore-label"></span><button id="resume">Resume</button
+				><button id="dismiss">Keep off</button>
+			</div>
 		</div>
 		<div id="files" role="dialog" aria-label="Files">
 			<header>

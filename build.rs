@@ -119,6 +119,15 @@ fn bundle_web(out: &std::path::Path) {
             )
         });
     assert!(status.success(), "esbuild failed to bundle web/src");
+    // A reconnected tab may still be running the previous server's viewer.
+    use std::hash::{DefaultHasher, Hasher};
+    let mut viewer = DefaultHasher::new();
+    viewer.write(&std::fs::read("web/index.html").unwrap());
+    for file in ["client.js", "worker.js", "audio.js", "mic.js"] {
+        viewer.write(&std::fs::read(out.join("web").join(file)).unwrap());
+    }
+    println!("cargo:rustc-env=VOXL_VIEWER={:016x}", viewer.finish());
+    println!("cargo:rerun-if-changed=web/index.html");
     println!("cargo:rerun-if-changed=web/src");
     println!("cargo:rerun-if-env-changed=ESBUILD");
 }

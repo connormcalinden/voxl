@@ -373,6 +373,17 @@ async fn serve(a: HashMap<String, String>) {
     let file_drop = backend.is_x11() && files.upload;
     #[cfg(not(target_os = "linux"))]
     let file_drop = false;
+    let meet_video = !read_only && truthy(a.get("camera-extension"), false);
+    let meet_audio = !read_only && truthy(a.get("microphone-extension"), false);
+    let relay = if meet_video || meet_audio {
+        extension::listen(hub.clone(), meet_video, meet_audio)
+            .await
+            .map_err(|e| log::warn!("Meet extension unavailable: {e}"))
+            .ok()
+    } else {
+        None
+    };
+    let native_mic = !read_only && !meet_audio && truthy(a.get("microphone-enabled"), false);
     // --microphone-enabled (as in selkies): browser microphone -> a FIFO that a
     // PulseAudio module-pipe-source reads as the VM's microphone, or on macOS an
     // output device that loops back to an input (BlackHole and the like).
@@ -383,12 +394,12 @@ async fn serve(a: HashMap<String, String>) {
             .unwrap_or_else(|| "/tmp/voxl-mic.fifo".into()),
     );
     #[cfg(target_os = "macos")]
-    let mic_sink = truthy(a.get("microphone-enabled"), false)
+    let mic_sink = native_mic
         .then(|| mac::mic::find_device(a.get("microphone-device").map(|s| s.as_str())))
         .flatten();
     // Windows: a virtual audio cable's playback side (VB-CABLE and the like).
     #[cfg(windows)]
-    let mic_sink = truthy(a.get("microphone-enabled"), false)
+    let mic_sink = native_mic
         .then(|| win::mic::find_device(a.get("microphone-device").map(|s| s.as_str())))
         .flatten();
     // A desktop through the portal may have no pipe source: voxl loads its own there
@@ -403,20 +414,20 @@ async fn serve(a: HashMap<String, String>) {
     };
     #[cfg(not(all(target_os = "linux", feature = "portal", feature = "pulseaudio")))]
     let spawn_mic = |sink| mic::spawn(sink, hub.clone());
-    let mic = truthy(a.get("microphone-enabled"), false)
-        .then_some(())
-        .and(mic_sink)
-        .map(spawn_mic);
-    let mut camera: Option<std::sync::Arc<dyn webcam::Camera>> = None;
-    if !read_only && truthy(a.get("camera-extension"), false) {
-        match extension::listen(hub.clone()).await {
-            Ok(relay) => camera = Some(relay),
-            Err(e) => log::warn!("camera extension unavailable: {e}"),
-        }
-    }
+    let mic = if meet_audio {
+        relay.as_ref().map(|r| r.microphone())
+    } else {
+        native_mic.then_some(()).and(mic_sink).map(spawn_mic)
+    };
+    let camera: Option<std::sync::Arc<dyn webcam::Camera>> = relay
+        .clone()
+        .filter(|_| meet_video)
+        .map(|r| r as std::sync::Arc<dyn webcam::Camera>);
+    #[cfg(all(target_os = "linux", feature = "camera"))]
+    let mut camera = camera;
     #[cfg(all(target_os = "linux", feature = "camera"))]
     if !read_only && truthy(a.get("camera-enabled"), false) {
-        if truthy(a.get("camera-extension"), false) {
+        if meet_video {
             log::warn!("--camera-extension takes precedence over --camera-enabled");
         } else {
             match camera::Camera::spawn(
@@ -436,7 +447,7 @@ async fn serve(a: HashMap<String, String>) {
         if camera.is_some() {
             extra.insert(
                 "camera".into(),
-                serde_json::json!({"w": webcam::WIDTH, "h": webcam::HEIGHT, "fps": webcam::FPS}),
+                serde_json::json!({"w": webcam::WIDTH, "h": webcam::HEIGHT, "fps": webcam::FPS, "flexible": meet_video}),
             );
         }
         if read_only {
@@ -472,6 +483,7 @@ async fn serve(a: HashMap<String, String>) {
         #[cfg(target_os = "linux")]
         backend,
         mic,
+        mic_relay: relay.filter(|_| meet_audio),
         camera,
         resize: enable_resize && !read_only,
         read_only,

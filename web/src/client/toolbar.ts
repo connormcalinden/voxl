@@ -1,5 +1,5 @@
 // Toolbar (top right on hover; bottom right and always visible on touch devices):
-// display picker, on-screen keyboard, trackpad mode, files, microphone, camera and
+// display picker, on-screen keyboard, trackpad mode, files, devices, settings and
 // fullscreen buttons.
 import { cmd } from '../protocol';
 import type { Hello } from '../protocol';
@@ -130,7 +130,7 @@ export function setupToolbar(
 			if (
 				e.pointerType === 'mouse' &&
 				e.clientY < 48 &&
-				e.clientX > window.innerWidth - 160
+				e.clientX > window.innerWidth - Math.max(160, tools.offsetWidth + 16)
 			)
 				show(2500);
 		});

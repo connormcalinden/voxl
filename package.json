@@ -7,11 +7,13 @@
 		"fmt:check": "oxfmt --check .",
 		"lint": "oxlint",
 		"typecheck": "tsc -p web && tsc -p web/tsconfig.worker.json && tsc -p web/tsconfig.worklet.json",
-		"check": "npm run fmt:check && npm run lint && npm run typecheck"
+		"check": "npm run fmt:check && npm run lint && npm run typecheck",
+		"test:browser": "node tests/viewer-transport.mjs && node tests/session-settings.mjs && node tests/camera-extension.mjs"
 	},
 	"devDependencies": {
 		"oxfmt": "0.59.0",
 		"oxlint": "1.80.0",
+		"playwright-core": "1.66.0",
 		"typescript": "5.8.2"
 	}
 }

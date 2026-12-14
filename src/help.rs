@@ -20,9 +20,10 @@ Server:
                                 ~/.config/voxl)
   --tls-cert, --tls-key         serve HTTPS with this PEM certificate chain and key
 
-Google Meet camera (Chrome, Brave or Edge on this desktop):
+Google Meet devices (Chrome, Brave or Edge on this desktop):
   --install-camera-extension    unpack and open setup, then exit (optional value
                                 chrome, brave, edge or files for extraction only)
+  --microphone-extension        relay a viewer's microphone to Meet (default false)
   --camera-extension            relay a viewer's webcam to the extension (default false)
 
 Login:

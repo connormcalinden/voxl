@@ -18,7 +18,12 @@ const inside = (at: number, size: number) =>
 const percent = (v: number | undefined, size: number) =>
 	v !== undefined && size ? `${(v * 100) / size}%` : '50%';
 
-export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
+export function setupPointer(
+	app: App,
+	zoom: Zoom,
+	onInteract: () => void,
+	releaseKeys: () => void
+) {
 	const { surface, send } = app;
 	/** Trackpad mode's cursor: touch screens show no pointer, so the page draws one. */
 	const pointer = el('pointer');
@@ -106,9 +111,26 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		zoom,
 	});
 
+	let pressed: number | null = null;
+	let button = 1;
+	function reset() {
+		pressed = null;
+		touch.reset();
+		sx = sy = 0;
+		lastMove = '';
+	}
+	function lost(e: PointerEvent) {
+		if (pressed !== e.pointerId) return;
+		reset();
+		releaseKeys();
+	}
+	surface.addEventListener('lostpointercapture', lost);
 	surface.addEventListener('pointermove', (e) => {
 		if (e.pointerType === 'touch') touch.move(e);
-		else move(e);
+		else {
+			if (!e.buttons) lost(e);
+			move(e);
+		}
 	});
 	surface.addEventListener('pointerdown', (e) => {
 		e.preventDefault();
@@ -119,10 +141,12 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		}
 		app.kbd.focus({ preventScroll: true });
 		move(e);
+		pressed = e.pointerId;
+		button = BUTTONS[e.button] || 1;
 		try {
 			surface.setPointerCapture(e.pointerId);
 		} catch {}
-		send(cmd.button(BUTTONS[e.button] || 1, true));
+		send(cmd.button(button, true));
 	});
 	surface.addEventListener('pointerup', (e) => {
 		e.preventDefault();
@@ -130,12 +154,14 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 			touch.up(e);
 			return;
 		}
+		if (pressed !== e.pointerId) return;
+		pressed = null;
 		move(e);
-		send(cmd.button(BUTTONS[e.button] || 1, false));
+		send(cmd.button(button, false));
 	});
 	surface.addEventListener('pointercancel', (e) => {
 		if (e.pointerType === 'touch') touch.cancel(e);
-		else send(cmd.releaseAll);
+		else lost(e);
 	});
 	// The touch captures the pointer to the surface, so its other events come there.
 	pad.addEventListener('pointerdown', (e) => {
@@ -159,6 +185,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 	);
 
 	return {
+		reset,
 		/** Touch moves a cursor like a laptop's trackpad (touch.ts) instead of pointing. */
 		setTrackpad(on: boolean) {
 			trackpad = on;

@@ -10,7 +10,7 @@ use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -25,6 +25,8 @@ pub struct AppState {
     pub epoch: Instant,
     pub files: Arc<crate::files::Files>,
     pub mic: Option<std::sync::mpsc::Sender<crate::mic::MicMsg>>,
+    /// For reporting whether a Meet tab is using the forwarded microphone.
+    pub mic_relay: Option<Arc<crate::extension::Relay>>,
     /// A browser relay or a native camera output.
     pub camera: Option<Arc<dyn crate::webcam::Camera>>,
     /// Resizing was enabled; hub.resize_max tracks the current display's capability.
@@ -53,7 +55,11 @@ pub fn index_html(title: &str) -> Bytes {
             c => escaped.push(c),
         }
     }
-    Bytes::from(include_str!("../web/index.html").replace("{{title}}", &escaped))
+    Bytes::from(
+        include_str!("../web/index.html")
+            .replace("{{viewer}}", env!("VOXL_VIEWER"))
+            .replace("{{title}}", &escaped),
+    )
 }
 
 /// The page's icon (--favicon): that file's bytes and content type, or voxl's own icon.
@@ -215,8 +221,13 @@ async fn stats(State(s): State<AppState>) -> Response {
         .into_response()
 }
 
+// Large clipboard transfers must make observable progress even on a link
+// too slow to deliver the entire PNG within a single heartbeat timeout.
+const CLIP_PART: usize = 64 * 1024;
+const MAX_MESSAGE: usize = 64 << 20;
+
 async fn ws_handler(ws: WebSocketUpgrade, State(s): State<AppState>) -> Response {
-    ws.max_message_size(64 << 20)
+    ws.max_message_size(MAX_MESSAGE)
         .on_upgrade(move |socket| handle_socket(socket, s))
 }
 
@@ -242,12 +253,34 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     if let Some(c) = s.hub.cursor.lock().clone() {
         client.send(Out::Bin(c));
     }
+    // Only switch formats after this viewer opts in. Older viewers receive
+    // whole PNGs and can still send them to a newer host.
+    let chunks = Arc::new(AtomicBool::new(false));
+    let split_images = chunks.clone();
     let writer = tokio::spawn(async move {
         let dbg = std::env::var("VOXL_DEBUG_MARKER").is_ok();
-        while let Some(m) = rx.recv().await {
+        'writer: while let Some(m) = rx.recv().await {
             let t = Instant::now();
             let big = matches!(&m, Out::Bin(b) if b.len() > 2000);
             let msg = match m {
+                Out::Bin(b)
+                    if b.first() == Some(&0x04)
+                        && b.len() > CLIP_PART + 1
+                        && split_images.load(Ordering::Relaxed) =>
+                {
+                    // Keep parts consecutive so a later clipboard update cannot
+                    // overtake the PNG. The original type marks its final part.
+                    let mut parts = b[1..].chunks(CLIP_PART).peekable();
+                    while let Some(part) = parts.next() {
+                        let mut packet = Vec::with_capacity(part.len() + 1);
+                        packet.push(if parts.peek().is_some() { 0x05 } else { 0x04 });
+                        packet.extend_from_slice(part);
+                        if sink.send(Message::Binary(packet.into())).await.is_err() {
+                            break 'writer;
+                        }
+                    }
+                    continue;
+                }
                 Out::Bin(b) => Message::Binary(b),
                 Out::Text(t) => Message::Text(t.into()),
             };
@@ -263,32 +296,58 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             }
         }
     });
-    let pinger = {
-        let c = client.clone();
-        let epoch = s.epoch;
-        tokio::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_millis(500));
-            loop {
-                iv.tick().await;
-                let t = epoch.elapsed().as_micros() as u64;
-                c.send(Out::Text(format!("{{\"t\":\"ping\",\"s\":{t}}}")));
-            }
-        })
-    };
+    let mut iv = tokio::time::interval(Duration::from_millis(500));
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut rtts: std::collections::VecDeque<u32> = Default::default();
-    while let Some(Ok(msg)) = stream.next().await {
+    let mut last_traffic = tokio::time::Instant::now();
+    let mut image = Vec::new();
+    loop {
+        let incoming = tokio::select! {
+            msg = stream.next() => msg,
+            _ = iv.tick() => {
+                // Release input and media on a half-open connection. Legacy clients
+                // which never answer pings may legitimately be idle.
+                let chunked = chunks.load(Ordering::Relaxed);
+                let timeout = if chunked { 12 } else { 60 };
+                if (chunked || !rtts.is_empty()) && last_traffic.elapsed() > Duration::from_secs(timeout) {
+                    break;
+                }
+                let t = s.epoch.elapsed().as_micros() as u64;
+                let rtt = rtts.back().copied().unwrap_or(0);
+                let mic = s.mic_relay.as_ref().map(|r| r.microphone_in_use());
+                client.send(Out::Text(serde_json::json!({
+                    "t": "ping", "s": t, "rtt": rtt, "micUsed": mic
+                }).to_string()));
+                continue;
+            }
+        };
+        let Some(Ok(msg)) = incoming else { break };
+        // Pongs can be queued behind a large clipboard paste. Every
+        // received message proves the other end is still making progress.
+        last_traffic = tokio::time::Instant::now();
         match msg {
+            // A viewer can opt into chunked downloads even in read-only mode.
+            // It repeats the acknowledgement as each download part arrives.
+            Message::Text(t) if t == "cc" => chunks.store(true, Ordering::Relaxed),
             Message::Text(t) => handle_text(&s, &client, t.as_str(), &mut rtts),
             // Every binary message from a viewer acts on the desktop (clipboard images,
             // microphone audio, camera frames), so a read-only viewer's are all dropped.
             Message::Binary(_) if s.read_only => {}
-            // 0x11: clipboard image (PNG) pasted on the client.
-            Message::Binary(b) if b.first() == Some(&0x11) && b.len() > 1 => {
-                send_input(
-                    &s.hub,
-                    &client,
-                    InputEvent::Clipboard(crate::desktop::ClipContent::Image(b[1..].to_vec())),
-                );
+            // A whole image or its last part is 0x11. Intermediate parts
+            // (0x15) stay local to this socket until the image is complete.
+            Message::Binary(b) if matches!(b.first(), Some(0x11 | 0x15)) && b.len() > 1 => {
+                if image.len() + b.len() > MAX_MESSAGE {
+                    break;
+                }
+                image.extend_from_slice(&b[1..]);
+                if b[0] == 0x11 {
+                    let png = std::mem::take(&mut image);
+                    send_input(
+                        &s.hub,
+                        &client,
+                        InputEvent::Clipboard(crate::desktop::ClipContent::Image(png)),
+                    );
+                }
             }
             // 0x12: microphone Opus packet, 0x13: microphone PCM (s16le mono 48 kHz).
             Message::Binary(b) if matches!(b.first(), Some(0x12 | 0x13)) && b.len() > 1 => {
@@ -311,7 +370,6 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             _ => {}
         }
     }
-    pinger.abort();
     writer.abort();
     send_input(&s.hub, &client, InputEvent::ReleaseAll);
     if let Some(tx) = &s.mic {
@@ -513,10 +571,14 @@ mod tests {
         "ds,4294967295",
     ];
 
-    /// Sends every command to a server that has input, a microphone, a camera
-    /// and resizing wired up, and returns (input events, microphone messages, a
-    /// resize was asked for, camera messages).
-    fn drive(read_only: bool) -> (usize, usize, bool, usize) {
+    struct Fixture {
+        state: AppState,
+        camera: Arc<crate::extension::Relay>,
+        input: std::sync::mpsc::Receiver<InputEvent>,
+        mic: std::sync::mpsc::Receiver<crate::mic::MicMsg>,
+    }
+
+    fn fixture(read_only: bool) -> Fixture {
         let hub = Hub::new();
         hub.width.store(1280, Ordering::Relaxed);
         hub.height.store(800, Ordering::Relaxed);
@@ -541,6 +603,7 @@ mod tests {
                 max_upload_bytes: 0,
             }),
             mic: Some(mic_tx),
+            mic_relay: None,
             camera: Some(camera.clone()),
             resize: true,
             read_only,
@@ -549,6 +612,25 @@ mod tests {
             favicon: Bytes::new(),
             favicon_type: "image/x-icon",
         };
+        Fixture {
+            state: s,
+            camera,
+            input: input_rx,
+            mic: mic_rx,
+        }
+    }
+
+    /// Sends every command to a server that has input, a microphone, a camera
+    /// and resizing wired up, and returns (input events, microphone messages, a
+    /// resize was asked for, camera messages).
+    fn drive(read_only: bool) -> (usize, usize, bool, usize) {
+        let Fixture {
+            state: s,
+            camera,
+            input: input_rx,
+            mic: mic_rx,
+        } = fixture(read_only);
+        let hub = &s.hub;
         let (tx, _rx) = mpsc::unbounded_channel();
         let client = hub.add_client(tx);
         let mut rtts = Default::default();
@@ -562,6 +644,116 @@ mod tests {
             resized,
             camera.owner().is_some() as usize,
         )
+    }
+
+    // Use the actual socket reader, writer and disconnect cleanup. Advance
+    // only the idle gaps, leaving the clock running for loopback I/O.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn slow_clipboard_then_stalled_viewer_releases_input_and_devices() {
+        use crate::mic::MicMsg;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Wire;
+        async fn gap(seconds: u64) {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::time::resume();
+        }
+        let Fixture {
+            state,
+            camera,
+            input,
+            mic,
+        } = fixture(false);
+        let hub = state.hub.clone();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(tcp, router(state)).await.unwrap();
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        for command in ["cc", "po,1", "k,65,1", "b,1,1", "mi,1", "ca,1"] {
+            ws.send(Wire::Text(command.into())).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while camera.owner().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let owner = camera.owner().unwrap();
+        assert!(matches!(mic.try_recv(), Ok(MicMsg::Start(id)) if id == owner));
+        assert!(matches!(
+            input.try_recv(),
+            Ok(InputEvent::Key { down: true, .. })
+        ));
+        assert!(matches!(
+            input.try_recv(),
+            Ok(InputEvent::Button { down: true, .. })
+        ));
+
+        // One transfer takes 14 seconds. Its two completed parts are the
+        // only messages the host receives during this interval.
+        gap(7).await;
+        let mut first = vec![41; CLIP_PART + 1];
+        first[0] = 0x15;
+        ws.send(Wire::Binary(first.into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(input.try_recv().is_err());
+        gap(7).await;
+        ws.send(Wire::Binary(vec![0x11, 42].into())).await.unwrap();
+        // Echo a multi-part download and verify the exact bytes and ordering.
+        let mut png = vec![41; CLIP_PART + 1];
+        png[0] = 0x04;
+        png.push(42);
+        hub.broadcast(|| Out::Bin(Bytes::copy_from_slice(&png)));
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Wire::Binary(part) = msg {
+                    downloaded.extend_from_slice(&part[1..]);
+                    if part[0] == 0x04 {
+                        break;
+                    }
+                    assert_eq!(part[0], 0x05);
+                    assert_eq!(part.len(), CLIP_PART + 1);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(downloaded, png[1..]);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(event) = input.try_recv() {
+                    let InputEvent::Clipboard(crate::desktop::ClipContent::Image(data)) = event
+                    else {
+                        panic!("expected one image")
+                    };
+                    assert_eq!(data, downloaded);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(camera.owner(), Some(owner));
+        gap(13).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while camera.owner().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(input.try_recv(), Ok(InputEvent::ReleaseAll)));
+        assert!(matches!(mic.try_recv(), Ok(MicMsg::Stop(id)) if id == owner));
+        assert!(hub.clients.lock().is_empty());
+        server.abort();
     }
 
     #[test]

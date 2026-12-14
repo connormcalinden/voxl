@@ -82,21 +82,54 @@ function post(m: FromWorker, transfer: Transferable[] = []) {
 	self.postMessage(m, transfer);
 }
 
+let retry: number | undefined;
+// Mac display switches reject new sockets briefly. Retry at one-second
+// intervals first, then back off during longer outages.
+let failures = 0;
+const CLIP_PART = 64 * 1024;
+let clipChunks = false;
+let imageParts: Uint8Array[] = [];
+let imageSize = 0;
+let lastTraffic = 0;
+let idleLimit = 10_000;
+let rtt: number | null = null;
+let micUsed: boolean | null = null;
+
+function disconnected(sock: WebSocket) {
+	if (ws !== sock) return;
+	ws = null;
+	sock.close();
+	post({ t: 'status', s: 'closed' });
+	resetDecoder();
+	if (audioDecoder && audioDecoder.state !== 'closed') audioDecoder.close();
+	audioDecoder = null;
+	rtt = null;
+	micUsed = null;
+	clipChunks = false;
+	imageParts = [];
+	imageSize = 0;
+	const delay = [1000, 1000, 1000, 1000, 2000, 4000][failures++] ?? 8000;
+	retry = setTimeout(connect, delay);
+}
+
 function connect() {
+	if (ws || !url) return;
+	clearTimeout(retry);
+	idleLimit = 10_000;
+	lastTraffic = performance.now();
 	const sock = new WebSocket(url);
 	ws = sock;
 	sock.binaryType = 'arraybuffer';
 	sock.addEventListener('open', () => {
+		if (sock !== ws) return;
 		post({ t: 'status', s: 'open' });
 		send(cmd.video(wantVideo));
 		send(cmd.audio(wantAudio));
 	});
-	sock.addEventListener('close', () => {
-		post({ t: 'status', s: 'closed' });
-		resetDecoder();
-		setTimeout(connect, 1000);
-	});
+	sock.addEventListener('close', () => disconnected(sock));
 	sock.addEventListener('message', (e: MessageEvent<string | ArrayBuffer>) => {
+		if (sock !== ws) return;
+		lastTraffic = performance.now();
 		if (typeof e.data === 'string') return onText(e.data);
 		const b = new Uint8Array(e.data);
 		switch (b[0]) {
@@ -109,9 +142,39 @@ function connect() {
 			case Bin.Cursor:
 				post({ t: 'cursor', buf: e.data }, [e.data]);
 				break;
-			case Bin.ClipImage:
-				post({ t: 'clipImage', buf: e.data }, [e.data]);
+			case Bin.ClipPart:
+			case Bin.ClipImage: {
+				if (b[0] === Bin.ClipImage && !imageSize) {
+					post({ t: 'clipImage', buf: e.data }, [e.data]);
+					break;
+				}
+				if (
+					!clipChunks ||
+					b.length < 2 ||
+					b.length > CLIP_PART + 1 ||
+					imageSize + b.length - 1 > 15 * 1024 * 1024 ||
+					(b[0] === Bin.ClipPart && b.length !== CLIP_PART + 1)
+				)
+					return disconnected(sock);
+				imageParts.push(b.subarray(1));
+				imageSize += b.length - 1;
+				if (b[0] === Bin.ClipPart) {
+					// During a long download pings may be queued behind the PNG.
+					send(cmd.clipChunks);
+					break;
+				}
+				const image = new Uint8Array(imageSize + 1);
+				image[0] = Bin.ClipImage;
+				let offset = 1;
+				for (const part of imageParts) {
+					image.set(part, offset);
+					offset += part.length;
+				}
+				imageParts = [];
+				imageSize = 0;
+				post({ t: 'clipImage', buf: image.buffer }, [image.buffer]);
 				break;
+			}
 		}
 	});
 }
@@ -124,16 +187,21 @@ function onText(s: string) {
 		return;
 	}
 	if (m.t === 'ping') {
+		rtt = m.rtt || null;
+		micUsed = m.micUsed ?? null;
 		send(cmd.pong(m.s));
 		return;
 	}
 	if (m.t === 'close') {
-		try {
-			ws?.close();
-		} catch {}
+		if (ws) disconnected(ws);
 		return;
 	}
 	if (m.t === 'hello' && canvas) {
+		failures = 0;
+		clipChunks = !!m.clipChunks;
+		// Older hosts send an entire clipboard image in a single message.
+		idleLimit = clipChunks ? 10_000 : 60_000;
+		if (clipChunks) send(cmd.clipChunks);
 		if (canvas.width !== m.w || canvas.height !== m.h) {
 			canvas.width = m.w;
 			canvas.height = m.h;
@@ -350,10 +418,14 @@ function onAudio(b: Uint8Array) {
 
 setInterval(() => {
 	const now = performance.now();
+	// The server pings even with video paused. Recover if TCP never reports a close.
+	if (ws && now - lastTraffic > idleLimit) disconnected(ws);
 	const dt = (now - st.lastReport) / 1000;
 	const n = st.frames;
 	const stats: Stats = {
 		t: 'stats',
+		rtt,
+		micUsed,
 		fps: n / dt,
 		kbps: (st.bytes * 8) / 1000 / dt,
 		decodeMs: n ? st.decodeMs / n : 0,
@@ -381,6 +453,9 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			ctx = get2dContext(canvas);
 			connect();
 			break;
+		case 'retry':
+			connect();
+			break;
 		case 'send':
 			send(m.d);
 			break;
@@ -393,7 +468,22 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 				ws.bufferedAmount > CAMERA_BACKLOG
 			)
 				break;
-			ws.send(m.d);
+			if (
+				clipChunks &&
+				m.d.byteLength > CLIP_PART + 1 &&
+				new Uint8Array(m.d)[0] === Bin.ClipImageUp
+			) {
+				// Queue every part synchronously so the paste shortcut follows
+				// the last part. WebSocket.send copies the bytes before returning.
+				for (let start = 1; start < m.d.byteLength; start += CLIP_PART) {
+					const part = new Uint8Array(m.d.slice(start - 1, start + CLIP_PART));
+					part[0] =
+						start + CLIP_PART < m.d.byteLength
+							? Bin.ClipPartUp
+							: Bin.ClipImageUp;
+					ws.send(part);
+				}
+			} else ws.send(m.d);
 			break;
 		case 'video':
 			if (wantVideo !== m.on) {

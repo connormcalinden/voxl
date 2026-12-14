@@ -175,6 +175,11 @@ windows = { version = "0.61", features = [
 ] }
 windows-core = "0.61"
 
+[dev-dependencies]
+# Exercise the real WebSocket endpoint with a controllable heartbeat clock.
+tokio = { version = "1", features = ["test-util"] }
+tokio-tungstenite = "0.29"
+
 [build-dependencies]
 bindgen = "0.72"
 pkg-config = "0.3"

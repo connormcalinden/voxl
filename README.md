@@ -190,6 +190,7 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--enable-resize`, `--resize-scale`                            | `false`, `1.5`                     | desktop follows the viewer's window; desktop pixels per CSS pixel                                                 |
 | `--microphone-enabled`, `--microphone-fifo`                    | `false`, `/tmp/voxl-mic.fifo`      | browser microphone into the FIFO a PulseAudio pipe source reads                                                   |
 | `--install-camera-extension`                                   | off                                | unpack the bundled Google Meet extension and open setup, then exit                                                |
+| `--microphone-extension`                                       | `false`                            | relay the viewer's microphone to Google Meet via the same extension                                               |
 | `--camera-extension`                                           | `false`                            | make the viewer's webcam available to the Meet extension on macOS, Windows or Linux                               |
 | `--camera-enabled`, `--camera-device`                          | `false`, none                      | browser camera as a "Voxl Camera" for desktop apps (Linux, `camera` builds): PipeWire or a v4l2loopback device    |
 | `--round-corners`                                              | `0` (off)                          | corner radius in pixels for top-level windows                                                                     |
@@ -209,14 +210,46 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--max-record-seconds`                                         | `300`                              | longest recording (`/record`)                                                                                     |
 | `--convert-threads`, `--coalesce-us`                           | `4`, `0`                           | tuning                                                                                                            |
 
-### Using a viewer's webcam in Google Meet
+### Session settings
+
+Move the pointer to the top right and click the sliders in the toolbar. On touch
+screens the toolbar is at the bottom.
+
+- **Connection** shows round-trip time over the last 30 seconds, frame rate,
+  video bitrate, desktop size, decode and server pipeline time, and dropped
+  stripe updates. A still desktop may use very few frames. **Show stats on desktop**
+  pins the numbers in the top left. Hosts with dynamic resizing also offer a
+  **Desktop scale** control, unless the URL already specifies a scale.
+- **Camera** and **Microphone** let you choose inputs and switch while sharing.
+  **Test locally** opens a mirrored preview or input meter without sending media
+  to the desktop. Use it if the browser needs permission before listing devices.
+  Closing the panel stops local tests. **Share** keeps sharing until stopped or
+  disconnected. The toolbar buttons still toggle sharing directly.
+- Device choices, camera quality, desktop scale and the stats preference stay
+  in this browser for this site. A missing saved device requires a new selection.
+  Voxl never saves permission to start sharing.
+- **Release keys and buttons** clears stuck input. Focus loss and reconnects
+  also reset input. If the stream stalls, Voxl retries automatically. While
+  reconnecting, **Retry now** skips the wait. After reconnecting, **Resume**
+  reopens the devices you were sharing, or choose **Keep off**. If a newer
+  viewer is available, **Refresh** reloads the tab and ends sharing.
+
+Large clipboard images travel in 64 KiB parts when both ends support it. Slow
+transfers count as connection activity. Older peers still use whole images.
+
+To run the Linux browser tests, build the debug binary with `cargo build --locked`,
+run `npm ci` and `npx playwright-core install --with-deps chromium`, then run
+`xvfb-run -a npm run test:browser` with esbuild on the path and the local relay
+port 16902 free. Set `VOXL_BIN` or `BROWSER_BIN` to test a different binary
+or browser. The tests use synthetic devices and intercept Meet locally.
+
+### Using a viewer's webcam and microphone in Google Meet
 
 The default build includes an experimental Chrome, Brave and Edge extension
 for the computer **running Meet**. For example, if you control a Mac from a
-Linux laptop, install the extension on the Mac. No camera driver, Apple
-developer account or separate camera app is needed. It only adds a video
-input on `https://meet.google.com`. Other sites, native apps and microphone
-selection are unaffected.
+Linux laptop, install the extension on the Mac. Meet gets video and audio inputs without a camera driver, BlackHole or an
+Apple developer account. The extension is limited to `https://meet.google.com`.
+Other sites, native apps and ordinary device requests are unaffected.
 
 1. Run `voxl --install-camera-extension` on the remote desktop. It prints a
    permanent folder and tries to open the file manager and browser. To pick
@@ -226,27 +259,31 @@ selection are unaffected.
    if it didn't open automatically. Turn on **Developer mode**, choose
    **Load unpacked**, and select the printed folder. Keep it in place.
    Refresh any open Meet tabs. Repeat for each browser profile you use.
-3. Start Voxl as the same desktop user with `--camera-extension` added to
+3. Start Voxl as the same desktop user with `--camera-extension --microphone-extension` added to
    your usual flags. Keep your existing authentication and network settings.
    The relay is disabled in read-only mode. On Linux it takes precedence over
-   the optional native `--camera-enabled` output.
+   the optional native `--camera-enabled` output. The extension microphone
+   takes precedence over `--microphone-enabled`. Enable either extension input
+   independently by specifying just its flag.
 4. On the laptop, open the Voxl viewer over HTTPS or localhost in a browser
-   with H.264 WebCodecs support. Turn on the camera in the toolbar and allow
-   webcam access. In Meet on the remote desktop, select **Settings → Video →
-   Camera → Voxl Camera**. The viewer sends up to 720p at 30 fps while the
-   camera is in use.
+   with H.264 WebCodecs support. Enable the camera and microphone in the toolbar and allow access. In Meet on the remote desktop, select **Settings → Video →
+   Camera → Voxl Camera** and **Settings → Audio → Microphone → Voxl Microphone**. The viewer defaults to 720p at 30 fps while the
+   camera is in use. The Meet relay also offers 480p and 1080p. For output at
+   those sizes, update the extension to version 1.2 or newer using the steps
+   below. The actual detail depends on the camera, browser encoder and Meet.
+   Native Linux camera outputs stay at their fixed resolution.
 
-The picture goes black when the viewer stops sharing or disconnects. Any
-Meet tab using this extension can read the shared picture. Only share with a
+The respective track goes black or silent when the viewer stops sharing or disconnects. Any
+Meet tab using this extension can access the shared media. Only share with a
 trusted desktop. A second viewer turning on their camera takes over. Turn off
-the toolbar camera to release the laptop webcam when done.
+the toolbar camera and microphone to release the devices when done.
 
 The relay binds only to `127.0.0.1:16902`, so only one Voxl instance per
 machine can serve the extension at once. It pairs with the extension using
 a private key in the printed folder. Keep the folder private. To update,
 rerun the installer, click **Reload** on the extensions page, and refresh Meet.
 To remove it, remove the extension from the browser and omit
-`--camera-extension` when starting Voxl.
+`--camera-extension` and `--microphone-extension` when starting Voxl.
 
 ### Dropping files into the desktop
 
@@ -346,7 +383,7 @@ cargo build --release
 
 Open the link it prints. On a Mac voxl listens on `127.0.0.1` unless `--addr` says
 otherwise, since the stream is your whole screen. macOS asks voxl (or the terminal that
-starts it) for Screen Recording and Accessibility permissions. For the microphone,
+starts it) for Screen Recording and Accessibility permissions. For Google Meet, use `--microphone-extension` with the bundled extension. For a system-wide microphone,
 install a loopback device (`brew install blackhole-2ch`) and pick it as the input in the
 apps that should hear you.
 

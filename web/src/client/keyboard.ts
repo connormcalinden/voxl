@@ -93,6 +93,7 @@ export function setupKeyboard(
 		return charKeysym(k.codePointAt(0)!);
 	}
 
+	let inputGeneration = 0;
 	const down = new Map<string, number>(); // code -> keysym
 	let pendingPaste: {
 		code: string;
@@ -114,6 +115,9 @@ export function setupKeyboard(
 		send(cmd.key(ks, false));
 	}
 	function releaseAll() {
+		inputGeneration++;
+		if (pendingPaste) clearTimeout(pendingPaste.timer);
+		pendingPaste = null;
 		down.clear();
 		send(cmd.releaseAll);
 	}
@@ -126,7 +130,7 @@ export function setupKeyboard(
 	}
 
 	function onKeyDown(e: KeyboardEvent) {
-		if (e.isComposing) return;
+		if (e.isComposing || !app.desk.w || app.readOnly) return;
 		onInteract();
 		const ks = keysymOf(e);
 		if (!ks) return;
@@ -139,8 +143,9 @@ export function setupKeyboard(
 		}
 		e.preventDefault();
 		const held = down.get(e.code);
-		if (e.repeat && held !== undefined) {
-			send(cmd.key(held, true));
+		if (e.repeat) {
+			// A physical key still held across a reset must first be released.
+			if (held !== undefined) send(cmd.key(held, true));
 			return;
 		}
 		press(e.code, ks);
@@ -166,6 +171,8 @@ export function setupKeyboard(
 	// paste and the shortcut pastes the stale remote clipboard.
 	window.addEventListener('paste', (e) => {
 		const t = e.target;
+		if (!app.desk.w || app.readOnly || document.querySelector('dialog[open]'))
+			return;
 		if (
 			t !== kbd &&
 			(t instanceof HTMLInputElement ||
@@ -196,10 +203,19 @@ export function setupKeyboard(
 			clearTimeout(pendingPaste.timer);
 			pendingPaste.timer = setTimeout(flushPaste, 3000);
 		}
+		const generation = inputGeneration;
+		const shortcut = pendingPaste;
 		toPng(file)
-			.then((png) => app.sendBin(Bin.ClipImageUp, new Uint8Array(png)))
+			.then((png) => {
+				return (
+					generation === inputGeneration &&
+					app.sendBin(Bin.ClipImageUp, new Uint8Array(png))
+				);
+			})
 			.catch((err) => console.warn('[voxl] image paste failed', err))
-			.finally(flushPaste);
+			.finally(() => {
+				if (shortcut === pendingPaste) flushPaste();
+			});
 	});
 
 	// Text that arrives without usable keydowns (IME, dead-key composition, mobile
@@ -226,7 +242,9 @@ export function setupKeyboard(
 			tap(XK_RETURN);
 		kbd.value = '';
 	});
-	window.addEventListener('blur', releaseAll);
+	kbd.addEventListener('blur', () => {
+		if (down.size || pendingPaste) releaseAll();
+	});
 	// A finger on the desktop must not raise the on-screen keyboard: only the toolbar's
 	// keyboard button does (it sets kbd.dataset.soft). Mice and pens still focus it.
 	let lastTouch = false;

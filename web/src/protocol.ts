@@ -13,6 +13,9 @@ export const Bin = {
 	Cursor: 0x03,
 	/** Server: clipboard image (PNG). */
 	ClipImage: 0x04,
+	/** Intermediate parts of a PNG. The usual image type ends the transfer. */
+	ClipPart: 0x05,
+	ClipPartUp: 0x15,
 	/** Client: clipboard image (PNG). */
 	ClipImageUp: 0x11,
 	/** Client: microphone Opus packet. */
@@ -36,6 +39,8 @@ export interface FilesConfig {
 
 /** The desktop's camera (--camera-enabled): the picture size and rate it takes. */
 export interface CameraConfig {
+	/** Browser relay can change dimensions. Native devices have a fixed format. */
+	flexible?: boolean;
 	w: number;
 	h: number;
 	fps: number;
@@ -43,6 +48,8 @@ export interface CameraConfig {
 
 export interface Hello {
 	t: 'hello';
+	viewer?: string;
+	clipChunks?: boolean;
 	w: number;
 	h: number;
 	/** The server's platform: 'linux' (X11) or 'macos'. */
@@ -63,7 +70,7 @@ export interface Hello {
 /** JSON text messages from the server. */
 export type ServerMessage =
 	| Hello
-	| { t: 'ping'; s: number }
+	| { t: 'ping'; s: number; rtt?: number; micUsed?: boolean | null }
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
 	/** This viewer holds the camera (or no longer does); `want`: an app is reading it. */
@@ -90,6 +97,7 @@ export const cmd = {
 	resize: (w: number, h: number) => `sz,${w},${h}`,
 	display: (id: number) => `ds,${id}`,
 	keyframe: 'kf',
+	clipChunks: 'cc',
 	pong: (sent: number) => `po,${sent}`,
 } as const;
 
@@ -127,6 +135,8 @@ export interface StripeFrame {
 
 export interface Stats {
 	t: 'stats';
+	rtt: number | null;
+	micUsed: boolean | null;
 	fps: number;
 	kbps: number;
 	decodeMs: number;
@@ -150,6 +160,7 @@ export type FromWorker =
 /** Page -> worker. */
 export type ToWorker =
 	| { t: 'init'; canvas: OffscreenCanvas; url: string; presentToMain: boolean }
+	| { t: 'retry' }
 	| { t: 'send'; d: string }
 	| { t: 'sendBin'; d: ArrayBuffer }
 	| { t: 'video'; on: boolean }

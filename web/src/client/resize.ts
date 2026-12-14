@@ -3,6 +3,8 @@
 // the window changes size (sidebar drags, fullscreen, rotating a tablet).
 import { cmd } from '../protocol';
 import type { App } from './app';
+import { el } from './app';
+import { preference, remember } from './device';
 
 const DEBOUNCE_MS = 250;
 
@@ -12,10 +14,17 @@ export function createResize(app: App) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	// ?scale= overrides the server's desktop-pixels-per-CSS-pixel (e.g. 2 for sharper text).
 	const override = Number(new URLSearchParams(location.search).get('scale'));
+	const select = el<HTMLSelectElement>('scale');
+	select.value = preference('scale');
+	if (!select.value) select.value = '';
+	select.addEventListener('change', () => {
+		remember('scale', select.value);
+		send();
+	});
 
 	function send() {
 		if (!scale || !window.innerWidth || !window.innerHeight) return;
-		const s = override > 0 ? override : scale;
+		const s = override > 0 ? override : Number(select.value) || scale;
 		const w = Math.round(window.innerWidth * s);
 		const h = Math.round(window.innerHeight * s);
 		const key = `${w},${h}`;
@@ -27,6 +36,7 @@ export function createResize(app: App) {
 	/** From each hello: whether the server resizes (and at what scale). */
 	function setup(cfg: { scale: number } | undefined) {
 		scale = cfg?.scale ?? 0;
+		el('scale-row').hidden = !scale || override > 0;
 		last = '';
 		send();
 	}

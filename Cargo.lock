@@ -2131,6 +2131,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "vcpkg",
  "wayland-backend",
  "wayland-client",

@@ -2,12 +2,12 @@
 // the desktop as a camera (src/camera/). Off until the viewer turns it on, each session.
 // While no app on the desktop reads the camera the server says so (`want`), and frames
 // are captured but not encoded or sent.
-import { Bin, cmd } from '../protocol';
+import { Bin } from '../protocol';
 import type { CameraConfig } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
+import { createDevice, preference, remember } from './device';
 
-const BITRATE = 1_500_000;
 /** A keyframe at least this often (frames), besides the ones the server asks for. */
 const KEYFRAME_EVERY = 300;
 
@@ -23,7 +23,7 @@ function configs(c: CameraConfig): VideoEncoderConfig[] {
 				codec: `avc1.${profile}${level}`,
 				width: c.w,
 				height: c.h,
-				bitrate: BITRATE,
+				bitrate: c.h > 720 ? 3_000_000 : c.h < 720 ? 800_000 : 1_500_000,
 				framerate: c.fps,
 				latencyMode: 'realtime',
 				avc: { format },
@@ -91,13 +91,16 @@ function toAnnexB(d: Uint8Array, avc: AvcC, key: boolean): Uint8Array {
 }
 
 export function createCamera(app: App) {
-	const btn = el<HTMLButtonElement>('cam-btn');
+	const quality = el<HTMLSelectElement>('cam-quality');
+	quality.value = preference('camera-height', '720');
+	if (!quality.value) quality.value = '720';
+	let host: CameraConfig | null = null;
 	let config: CameraConfig | null = null;
 	/** The camera is on (this viewer has its track and holds the desktop's camera). */
 	let on = false;
 	/** An app on the desktop reads the camera: encode and send. */
 	let want = false;
-	let stream: MediaStream | null = null;
+
 	let enc: VideoEncoder | null = null;
 	let canvas: OffscreenCanvas | null = null;
 	let ctx: OffscreenCanvasRenderingContext2D | null = null;
@@ -108,27 +111,10 @@ export function createCamera(app: App) {
 	let frames = 0;
 	let needKey = true;
 	let lastAt = -Infinity;
-	/** Bumped by stop(), so a start() or capture loop from before it gives up. */
-	let session = 0;
-
-	function show() {
-		btn.classList.toggle('on', on);
-		btn.setAttribute('aria-pressed', String(on));
-		if (!btn.classList.contains('err'))
-			btn.title = !on
-				? 'Turn camera on'
-				: want
-					? 'Turn camera off (an app on the desktop is using it)'
-					: 'Turn camera off (no app on the desktop is using it yet)';
-		// While the camera is live the toolbar stays up, as for the microphone.
-		app.tools.classList.toggle('cam-on', on);
-	}
-
 	function setup(c: CameraConfig | null) {
-		config = c;
-		const available = !!c && !!navigator.mediaDevices?.getUserMedia;
-		app.tools.classList.toggle('cam', available);
-		if (!available) stop();
+		host = c;
+		quality.hidden = !c?.flexible;
+		device.setup(!!c);
 	}
 
 	function onChunk(chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata) {
@@ -191,9 +177,11 @@ export function createCamera(app: App) {
 
 	/** Feeds camera frames to encode(): from the track itself where the browser can
 	 * (Chromium), else from a hidden video element. */
-	function capture(track: MediaStreamTrack, s: number) {
+	function capture(stream: MediaStream, current: () => boolean) {
 		if (typeof MediaStreamTrackProcessor !== 'undefined') {
-			const r = new MediaStreamTrackProcessor({ track }).readable.getReader();
+			const r = new MediaStreamTrackProcessor({
+				track: stream.getVideoTracks()[0],
+			}).readable.getReader();
 			reader = r;
 			const pump = async () => {
 				for (;;) {
@@ -201,7 +189,7 @@ export function createCamera(app: App) {
 					const { value, done } = await r.read();
 					if (done) break;
 					// stop() also cancels the reader; this covers a frame already read.
-					if (s === session) encode(value, value.timestamp);
+					if (current()) encode(value, value.timestamp);
 					value.close();
 				}
 			};
@@ -215,7 +203,7 @@ export function createCamera(app: App) {
 		video = v;
 		v.play().catch(() => {});
 		const tick = () => {
-			if (s !== session) return;
+			if (!current()) return;
 			encode(v, Math.round(performance.now() * 1000));
 			if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(tick);
 			else setTimeout(tick, 1000 / (config?.fps || 30));
@@ -224,37 +212,41 @@ export function createCamera(app: App) {
 		else tick();
 	}
 
-	async function start() {
-		const c = config;
-		if (!c) return;
-		btn.classList.remove('err');
-		const s = ++session;
-		try {
-			const encoderConfig = await pickConfig(c);
-			const media = await navigator.mediaDevices.getUserMedia({
-				audio: false,
-				video: {
-					width: { ideal: c.w },
-					height: { ideal: c.h },
-					frameRate: { ideal: c.fps },
-				},
-			});
-			if (s !== session) {
-				media.getTracks().forEach((t) => t.stop());
-				return;
+	const device = createDevice(app, 'cam', {
+		constraints() {
+			const c = { ...host! };
+			if (c.flexible) {
+				c.h = Number(quality.value);
+				c.w = c.h === 480 ? 854 : c.h === 1080 ? 1920 : 1280;
 			}
-			stream = media;
-			const track = media.getVideoTracks()[0];
-			if (!track) throw new Error('no video track');
-			// The camera turned off or was unplugged: the desktop's camera goes black.
-			track.addEventListener('ended', () => stop());
+			config = c;
+			return {
+				width: { ideal: c.w },
+				height: { ideal: c.h },
+				frameRate: { ideal: c.fps },
+			};
+		},
+		async prepare(media, current, test) {
+			if (test) return;
+			const c = config!;
+			let encoderConfig;
+			try {
+				encoderConfig = await pickConfig(c);
+			} catch (err) {
+				if (err instanceof Unsupported)
+					throw new DOMException(
+						'No compatible H.264 encoder',
+						'NotSupportedError'
+					);
+				throw err;
+			}
+			if (!current()) return;
 			enc = new VideoEncoder({
-				output: onChunk,
-				error: (err) => {
-					console.warn('[voxl] camera encoder', err);
-					stop();
-					btn.classList.add('err');
-					btn.title = 'The camera stopped: its video encoder failed';
+				output: (chunk, meta) => {
+					if (current()) onChunk(chunk, meta);
+				},
+				error: () => {
+					if (current()) device.stop('Video encoder failed');
 				},
 			});
 			enc.configure(encoderConfig);
@@ -266,62 +258,40 @@ export function createCamera(app: App) {
 			needKey = true;
 			lastAt = -Infinity;
 			on = true;
-			want = false; // until the server says an app reads the camera
-			app.send(cmd.camera(true));
-			capture(track, s);
-		} catch (err) {
-			console.warn('[voxl] camera unavailable', err);
-			stop();
-			btn.classList.add('err');
-			btn.title =
-				err instanceof Unsupported
-					? "This browser can't send its camera (no H.264 video encoder)"
-					: err instanceof DOMException && err.name === 'NotAllowedError'
-						? 'Camera access was blocked'
-						: 'No camera available';
-		}
-		show();
-	}
+			want = false;
+			capture(media, current);
+		},
+		dispose() {
+			on = want = false;
+			reader?.cancel().catch(() => {});
+			if (video) {
+				video.pause();
+				video.srcObject = null;
+			}
+			if (enc && enc.state !== 'closed') enc.close();
+			reader = null;
+			video = null;
+			enc = null;
+			canvas = null;
+			ctx = null;
+		},
+	});
+	quality.addEventListener('change', () => {
+		remember('camera-height', quality.value);
+		device.restart();
+	});
 
-	function stop() {
-		session++;
-		if (on) app.send(cmd.camera(false));
-		on = false;
-		want = false;
-		reader?.cancel().catch(() => {});
-		stream?.getTracks().forEach((t) => t.stop());
-		if (video) {
-			video.pause();
-			video.srcObject = null;
-		}
-		if (enc && enc.state !== 'closed') {
-			try {
-				enc.close();
-			} catch {}
-		}
-		reader = null;
-		stream = null;
-		video = null;
-		enc = null;
-		canvas = null;
-		ctx = null;
-		show();
-	}
-
-	/** The server's `cam` message: this viewer holds the camera or not, and whether an
-	 * app on the desktop is reading it. */
 	function onServer(holds: boolean, appWants: boolean) {
-		if (!holds) return stop();
-		if (!on) return;
+		if (!device.live) return;
+		if (!holds) return device.stop();
 		if (appWants && !want) needKey = true;
 		want = appWants;
-		show();
+		device.describe(want ? 'In use by an app' : 'Ready · no app using it');
 	}
 
-	btn.addEventListener('click', () => (on ? stop() : start()));
 	return {
 		setup,
-		stop,
+		device,
 		onServer,
 		keyframe: () => {
 			needKey = true;

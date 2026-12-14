@@ -1,4 +1,4 @@
-//! Local, camera-only channel for the bundled Meet extension. Never expose this
+//! Local camera and microphone channels for the bundled Meet extension. Never expose this
 //! listener on the desktop streaming port, even with authentication disabled.
 mod install;
 pub use install::install;
@@ -42,6 +42,7 @@ pub struct Relay {
     hub: Arc<Hub>,
     feed: Mutex<Feed>,
     output: broadcast::Sender<Message>,
+    audio: broadcast::Sender<Message>,
 }
 
 impl Relay {
@@ -50,7 +51,42 @@ impl Relay {
             hub,
             feed: Mutex::default(),
             output: broadcast::channel(4).0,
+            audio: broadcast::channel(5).0,
         })
+    }
+
+    /// Reuse the native microphone decoder, ownership rules and jitter queue.
+    /// Send 20 ms of mono 48 kHz signed PCM at a time, including silence on mute.
+    pub fn microphone(&self) -> std::sync::mpsc::Sender<crate::mic::MicMsg> {
+        let audio = self.audio.clone();
+        crate::mic::start(
+            move |queue| {
+                let mut frame = [0i16; crate::mic::FRAME];
+                let mut bytes = [0u8; crate::mic::FRAME * 2];
+                let period = Duration::from_millis(20);
+                let mut due = Instant::now();
+                loop {
+                    due += period;
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    if due.elapsed() > period {
+                        due = Instant::now();
+                    }
+                    crate::mic::next_frame(&queue, &mut frame);
+                    if audio.receiver_count() == 0 {
+                        continue;
+                    }
+                    for (chunk, sample) in bytes.chunks_exact_mut(2).zip(frame) {
+                        chunk.copy_from_slice(&sample.to_le_bytes());
+                    }
+                    let _ = audio.send(Message::Text(STANDARD.encode(bytes).into()));
+                }
+            },
+            self.hub.clone(),
+        )
+    }
+
+    pub(crate) fn microphone_in_use(&self) -> bool {
+        self.audio.receiver_count() != 0
     }
 
     #[cfg(test)]
@@ -162,21 +198,26 @@ impl Camera for Relay {
 
 type Channel = (Arc<Relay>, Arc<hmac::Key>);
 
-pub async fn listen(hub: Arc<Hub>) -> io::Result<Arc<Relay>> {
+pub async fn listen(hub: Arc<Hub>, video: bool, audio: bool) -> io::Result<Arc<Relay>> {
     let key = hmac::Key::new(hmac::HMAC_SHA256, install::pairing()?.as_bytes());
     let listener = tokio::net::TcpListener::bind(ADDRESS)
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("cannot bind {ADDRESS}: {e}")))?;
     let relay = Relay::new(hub);
-    let app = Router::new()
-        .route("/camera", get(upgrade))
-        .with_state((relay.clone(), Arc::new(key)));
+    let mut app = Router::new();
+    if video {
+        app = app.route("/camera", get(upgrade::<false>));
+    }
+    if audio {
+        app = app.route("/microphone", get(upgrade::<true>));
+    }
+    let app = app.with_state((relay.clone(), Arc::new(key)));
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             log::warn!("camera extension stopped: {e}");
         }
     });
-    log::info!("Google Meet camera relay listening on {ADDRESS}");
+    log::info!("Google Meet relay listening on {ADDRESS}");
     Ok(relay)
 }
 
@@ -189,7 +230,7 @@ fn extension_origin(headers: &HeaderMap) -> bool {
             .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)))
 }
 
-async fn upgrade(
+async fn upgrade<const AUDIO: bool>(
     State(channel): State<Channel>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -199,7 +240,7 @@ async fn upgrade(
     }
     ws.max_message_size(128)
         .max_frame_size(128)
-        .on_upgrade(move |socket| stream(socket, channel))
+        .on_upgrade(move |socket| stream(socket, channel, AUDIO))
 }
 
 // Both ends prove possession of the per-install secret. The worker also
@@ -226,19 +267,23 @@ async fn pair(ws: &mut WebSocket, key: &hmac::Key) -> Option<()> {
     hmac::verify(key, format!("client:{challenge}").as_bytes(), &tag).ok()
 }
 
-async fn stream(mut ws: WebSocket, (relay, key): Channel) {
+async fn stream(mut ws: WebSocket, (relay, key): Channel, audio: bool) {
     if !matches!(
         timeout(Duration::from_secs(5), pair(&mut ws, &key)).await,
         Ok(Some(()))
     ) {
         return;
     }
-    let mut rx = relay.subscribe();
+    let mut rx = if audio {
+        relay.audio.subscribe()
+    } else {
+        relay.subscribe()
+    };
     loop {
         let message = tokio::select! {
             input = ws.recv() => match input {
                 Some(Ok(Message::Text(t))) if t == "ping" => Message::Text("pong".into()),
-                Some(Ok(Message::Text(t))) if t == "kf" => {
+                Some(Ok(Message::Text(t))) if !audio && t == "kf" => {
                     relay.keyframe(&mut relay.feed.lock());
                     continue
                 }
@@ -246,6 +291,7 @@ async fn stream(mut ws: WebSocket, (relay, key): Channel) {
             },
             frame = rx.recv() => match frame {
                 Ok(msg) => msg,
+                Err(broadcast::error::RecvError::Lagged(_)) if audio => continue,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     relay.keyframe(&mut relay.feed.lock());
                     reset()
@@ -260,7 +306,9 @@ async fn stream(mut ws: WebSocket, (relay, key): Channel) {
             break;
         }
     }
-    relay.unsubscribe(rx);
+    if !audio {
+        relay.unsubscribe(rx);
+    }
 }
 
 #[cfg(test)]

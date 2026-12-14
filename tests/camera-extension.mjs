@@ -1,5 +1,5 @@
 // Linux smoke test. Use an isolated X display, Chrome for Testing or Brave,
-// and npm install --no-save --package-lock=false playwright-core.
+// and npm ci.
 // BROWSER_BIN=/path/to/chrome gamescope --backend headless -- node tests/camera-extension.mjs ./target/debug/voxl
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 
-const binary = process.argv[2] || './target/debug/voxl';
+const binary = process.argv[2] || process.env.VOXL_BIN || './target/debug/voxl';
 const root = mkdtempSync(join(tmpdir(), 'voxl-camera-'));
 const ext = join(root, 'voxl/camera-extension');
 const env = {
@@ -27,6 +27,7 @@ try {
 		binary,
 		[
 			'--camera-extension',
+			'--microphone-extension',
 			'--backend=x11',
 			'--addr=127.0.0.1',
 			'--port=16872',
@@ -87,21 +88,49 @@ try {
 				(d) => d.label === 'Voxl Camera'
 			);
 			if (!cam) throw new Error('Voxl Camera missing');
-			const physical = await devices.getUserMedia({ video: true });
+			const mic = (await devices.enumerateDevices()).find(
+				(d) => d.label === 'Voxl Microphone'
+			);
+			if (!mic) throw new Error('Voxl Microphone missing');
+			const physical = await devices.getUserMedia({ video: true, audio: true });
+			if (physical.getAudioTracks()[0].label === mic.label)
+				throw new Error('default mic replaced');
 			if (physical.getVideoTracks()[0].label === cam.label)
 				throw new Error('default camera replaced');
 			physical.getTracks().forEach((t) => t.stop());
 			const stream = await devices.getUserMedia({
 				video: { deviceId: { exact: cam.deviceId } },
-				audio: true,
+				audio: { deviceId: { exact: mic.deviceId } },
 			});
 			if (
 				stream.getAudioTracks().length !== 1 ||
+				stream.getAudioTracks()[0].getSettings().deviceId !== mic.deviceId ||
 				stream.getVideoTracks()[0].getSettings().deviceId !== cam.deviceId
 			)
 				throw new Error('wrong tracks');
 			const video = document.querySelector('video');
 			video.srcObject = stream;
+			const reader = new MediaStreamTrackProcessor({
+				track: stream.getAudioTracks()[0],
+			}).readable.getReader();
+			window.silent = 0;
+			window.audible = 0;
+			async function listen() {
+				for (;;) {
+					// oxlint-disable-next-line no-await-in-loop
+					const { value, done } = await reader.read();
+					if (done) return;
+					const samples = new Float32Array(value.numberOfFrames);
+					value.copyTo(samples, { planeIndex: 0, format: 'f32-planar' });
+					value.close();
+					if (samples.some((x) => Math.abs(x) > 0.003)) {
+						window.silent = 0;
+						window.audible++;
+					} else window.silent++;
+				}
+			}
+			void listen();
+
 			const canvas = document.createElement('canvas');
 			canvas.width = 80;
 			canvas.height = 45;
@@ -123,8 +152,37 @@ try {
 	const live = () => meet.waitForFunction(() => window.brightness() > 20000);
 	const black = () =>
 		meet.waitForFunction(() => Math.abs(window.brightness()) < 100);
+	const toggleMic = () =>
+		viewer.evaluate(() => document.getElementById('mic-btn').click());
 	await start();
 	await live();
+	// Change quality without replacing the Meet track or reloading the page.
+	for (const height of [480, 1080, 720]) {
+		// oxlint-disable-next-line no-await-in-loop
+		await viewer.evaluate((h) => {
+			const quality = document.getElementById('cam-quality');
+			quality.value = String(h);
+			quality.dispatchEvent(new Event('change'));
+		}, height);
+		// oxlint-disable-next-line no-await-in-loop
+		await meet.waitForFunction(
+			(h) =>
+				document.querySelector('video').videoHeight === h &&
+				window.brightness() > 20000,
+			height
+		);
+	}
+	console.log('Live 480p, 1080p and 720p camera switching passed');
+	await meet.waitForFunction(() => window.silent > 5);
+	await toggleMic();
+	await meet.waitForFunction(() => window.audible > 3);
+	await viewer.waitForFunction(() =>
+		document.getElementById('mic-state').textContent.includes('In use')
+	);
+	await toggleMic();
+	await meet.waitForFunction(() => window.silent > 8);
+	await live();
+	await toggleMic();
 	await click();
 	await black();
 	await click();
@@ -143,8 +201,11 @@ try {
 	);
 	await start();
 	await live();
+	await meet.waitForFunction(() => window.audible > 3);
 	await viewer.close();
 	await black();
+	await meet.waitForFunction(() => window.silent > 8);
+	console.log('Voxl Microphone signal, mute, resume and disconnect passed');
 	console.log('Voxl Camera smoke test passed');
 } finally {
 	await context?.close();
