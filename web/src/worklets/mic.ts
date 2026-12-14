@@ -9,7 +9,9 @@ class MicCapture extends AudioWorkletProcessor {
 		for (let i = 0; i < ch.length; i++) {
 			this.buf[this.n++] = ch[i];
 			if (this.n === this.buf.length) {
-				this.port.postMessage(this.buf, [this.buf.buffer]);
+				this.port.postMessage({ samples: this.buf, end: currentTime }, [
+					this.buf.buffer,
+				]);
 				this.buf = new Float32Array(960);
 				this.n = 0;
 			}

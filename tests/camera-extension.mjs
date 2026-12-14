@@ -176,6 +176,44 @@ try {
 	await meet.waitForFunction(() => window.silent > 5);
 	await toggleMic();
 	await meet.waitForFunction(() => window.audible > 3);
+	await viewer.waitForFunction(
+		() => window.voxlStats.voiceReady && window.voxlStats.voiceRtt != null
+	);
+	console.log('Dedicated voice socket and round-trip measurements passed');
+	// Optional sustained test with fake microphone pulses and a live camera.
+	if (process.env.VOXL_SOAK) {
+		let maxRtt = 0;
+		for (const height of [1080, 480, 720]) {
+			// oxlint-disable-next-line no-await-in-loop
+			await viewer.evaluate((h) => {
+				const q = document.querySelector('#cam-quality');
+				q.value = String(h);
+				q.dispatchEvent(new Event('change'));
+			}, height);
+			for (let i = 0; i < 5; i++) {
+				// oxlint-disable-next-line no-await-in-loop
+				const before = await meet.evaluate(() => window.audible);
+				// oxlint-disable-next-line no-await-in-loop
+				await viewer.waitForTimeout(2000);
+				// oxlint-disable-next-line no-await-in-loop
+				const stats = await viewer.evaluate(() => window.voxlStats);
+				assert.ok(stats.voiceReady && stats.voiceRtt != null);
+				maxRtt = Math.max(maxRtt, stats.voiceRtt);
+				assert.ok(
+					// oxlint-disable-next-line no-await-in-loop
+					await meet.evaluate((n) => window.audible > n, before),
+					'Audio stopped during camera streaming'
+				);
+			}
+			// oxlint-disable-next-line no-await-in-loop
+			await live();
+		}
+		console.log(
+			'30 s of voice with live camera passed. Highest sampled local voice RTT',
+			maxRtt,
+			'ms'
+		);
+	}
 	await viewer.waitForFunction(() =>
 		document.getElementById('mic-state').textContent.includes('In use')
 	);
@@ -202,6 +240,17 @@ try {
 	await start();
 	await live();
 	await meet.waitForFunction(() => window.audible > 3);
+	// Keep capturing while Meet's main thread is stalled. On recovery,
+	// discard the old burst and continue receiving real audio and video.
+	await meet.evaluate(() => {
+		const end = performance.now() + 450;
+		while (performance.now() < end) {
+			/* simulate a busy tab */
+		}
+		window.audible = 0;
+	});
+	await meet.waitForFunction(() => window.audible > 8);
+	await live();
 	await viewer.close();
 	await black();
 	await meet.waitForFunction(() => window.silent > 8);

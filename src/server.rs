@@ -175,9 +175,10 @@ pub fn router(state: AppState) -> Router {
         .route("/mic.js", bundled!("mic.js"))
         .route("/favicon.ico", get(favicon_route))
         .route("/inter.woff2", asset!("inter.woff2", "font/woff2"))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(health))
         .route("/stats", get(stats))
         .route("/ws", get(ws_handler))
+        .route("/voice", get(crate::voice::upgrade))
         .with_state(state)
         .merge(file_routes)
         .merge(record_routes)
@@ -226,9 +227,63 @@ async fn stats(State(s): State<AppState>) -> Response {
 const CLIP_PART: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 64 << 20;
 
+// The desktop updater checks that a *new* process is responding after
+// restarting the service. Keep the normal health response body unchanged.
+async fn health() -> Response {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let id = INSTANCE.get_or_init(crate::login::random_password);
+    #[cfg(target_os = "macos")]
+    let ready = unsafe {
+        crate::mac::ffi::CGPreflightScreenCaptureAccess() && crate::mac::ffi::AXIsProcessTrusted()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ready = true;
+    (
+        [
+            (header::CACHE_CONTROL.as_str(), "no-store"),
+            ("x-voxl-instance", id.as_str()),
+            (
+                "x-voxl-viewer",
+                if ready { env!("VOXL_VIEWER") } else { "" },
+            ),
+        ],
+        "ok",
+    )
+        .into_response()
+}
+
+// Share a lock with the updater for the lifetime of each session, including
+// during the HTTP upgrade. It holds an exclusive lock on both executables
+// through replacement and startup checks.
+#[cfg(unix)]
+fn session_guard() -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    // SAFETY: file owns the descriptor and remains open until the caller drops it.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(s): State<AppState>) -> Response {
+    #[cfg(unix)]
+    let guard = match session_guard() {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(e) => {
+            log::warn!("session lock unavailable: {e}");
+            None
+        }
+    };
     ws.max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| handle_socket(socket, s))
+        .on_upgrade(move |socket| async move {
+            #[cfg(unix)]
+            let _guard = guard;
+            handle_socket(socket, s).await
+        })
 }
 
 async fn handle_socket(socket: WebSocket, s: AppState) {
@@ -370,6 +425,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             _ => {}
         }
     }
+    client.voice.lock().take();
     writer.abort();
     send_input(&s.hub, &client, InputEvent::ReleaseAll);
     if let Some(tx) = &s.mic {
@@ -485,11 +541,15 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         "au" => c.audio.store(rest == "1" && s.audio, Ordering::Relaxed),
         "mi" => {
             if let Some(tx) = &s.mic {
+                c.voice.lock().take();
                 let _ = tx.send(if rest == "1" {
                     crate::mic::MicMsg::Start(c.id)
                 } else {
                     crate::mic::MicMsg::Stop(c.id)
                 });
+                if rest == "1" {
+                    crate::voice::offer(c);
+                }
             }
         }
         "ca" => {
@@ -618,6 +678,62 @@ mod tests {
             input: input_rx,
             mic: mic_rx,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn voice_requires_one_live_grant_and_stops_with_it() {
+        use crate::mic::MicMsg;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{connect_async, tungstenite::Message as Wire};
+        let Fixture { state, mic, .. } = fixture(false);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(tcp, router(state)).await.unwrap();
+        });
+        let grant = format!("ws://{addr}/voice");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+            ws.send(Wire::Text("mi,1".into())).await.unwrap();
+            let key = loop {
+                let msg = ws.next().await.unwrap().unwrap();
+                let data: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if data["t"] == "voice" {
+                    break data["key"].as_str().unwrap().to_owned();
+                }
+            };
+            let (mut audio, _) = connect_async(&grant).await.unwrap();
+            audio.send(Wire::Text(key.clone().into())).await.unwrap();
+            assert_eq!(
+                audio.next().await.unwrap().unwrap().to_text().unwrap(),
+                "ready"
+            );
+            assert!(matches!(mic.try_recv(), Ok(MicMsg::Start(_))));
+            let (mut duplicate, _) = connect_async(&grant).await.unwrap();
+            duplicate.send(Wire::Text(key.into())).await.unwrap();
+            assert!(!matches!(duplicate.next().await, Some(Ok(Wire::Text(_)))));
+            let sample = Wire::Binary(vec![0, 0, 0, 1, 0x12, 42].into());
+            audio.send(sample.clone()).await.unwrap();
+            assert_eq!(
+                audio.next().await.unwrap().unwrap().to_text().unwrap(),
+                "1,0"
+            );
+            assert!(matches!(mic.try_recv(),Ok(MicMsg::Opus(_,b)) if b[..]==[42]));
+            ws.send(Wire::Text("mi,0".into())).await.unwrap();
+            loop {
+                if let Ok(MicMsg::Stop(_)) = mic.try_recv() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            audio.send(sample).await.unwrap();
+            assert!(!matches!(audio.next().await, Some(Ok(Wire::Text(_)))));
+            assert!(mic.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     /// Sends every command to a server that has input, a microphone, a camera

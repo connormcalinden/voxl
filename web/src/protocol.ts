@@ -73,6 +73,7 @@ export type ServerMessage =
 	| { t: 'ping'; s: number; rtt?: number; micUsed?: boolean | null }
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
+	| { t: 'voice'; key: string }
 	/** This viewer holds the camera (or no longer does); `want`: an app is reading it. */
 	| { t: 'cam'; on: boolean; want?: boolean }
 	/** Send a camera keyframe next. */
@@ -137,6 +138,11 @@ export interface Stats {
 	t: 'stats';
 	rtt: number | null;
 	micUsed: boolean | null;
+	voiceReady: boolean;
+	voiceRtt: number | null;
+	voiceDropped: number;
+	cameraRate: number;
+	cameraDropped: number;
 	fps: number;
 	kbps: number;
 	decodeMs: number;
@@ -149,6 +155,7 @@ export interface Stats {
 
 /** Worker -> page. Server messages other than ping and close are forwarded as is. */
 export type FromWorker =
+	| { t: 'cameraRate'; factor: number }
 	| { t: 'frames'; parts: StripeFrame[] }
 	| { t: 'status'; s: 'open' | 'closed' }
 	| { t: 'cursor'; buf: ArrayBuffer }
@@ -162,7 +169,7 @@ export type ToWorker =
 	| { t: 'init'; canvas: OffscreenCanvas; url: string; presentToMain: boolean }
 	| { t: 'retry' }
 	| { t: 'send'; d: string }
-	| { t: 'sendBin'; d: ArrayBuffer }
+	| { t: 'sendBin'; d: ArrayBuffer; at?: number }
 	| { t: 'video'; on: boolean }
 	| { t: 'audioPort'; port: MessagePort };
 

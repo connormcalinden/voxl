@@ -72,7 +72,9 @@ chrome.runtime.onConnect.addListener((port) => {
 				clearTimeout(deadline);
 				paired = true;
 			} else if (data !== 'pong') {
-				port.postMessage(data);
+				// Both ends run on this Mac. Bound time spent waiting in the
+				// extension port and the Meet page's task queue.
+				port.postMessage({ data, at: Date.now() });
 			}
 		} catch {
 			socket.close();

@@ -1,3 +1,4 @@
+import { uplink } from './uplink';
 // Owns the WebSocket, decodes H.264 with WebCodecs and paints straight onto an
 // OffscreenCanvas the moment each frame is decoded (no rAF queueing), or hands the
 // frames to the page when it presents them through <video>.
@@ -15,8 +16,7 @@ import type {
 declare const self: DedicatedWorkerGlobalScope;
 
 const noDraw = /nodraw/.test(self.location.search);
-/** Bytes waiting on the socket past which camera frames are dropped (~0.7 s at 1.5 Mbps). */
-const CAMERA_BACKLOG = 128 * 1024;
+const media = uplink(post);
 let presentToMain = false;
 let ws: WebSocket | null = null;
 let url = '';
@@ -98,6 +98,7 @@ let micUsed: boolean | null = null;
 function disconnected(sock: WebSocket) {
 	if (ws !== sock) return;
 	ws = null;
+	media.reset();
 	sock.close();
 	post({ t: 'status', s: 'closed' });
 	resetDecoder();
@@ -186,6 +187,11 @@ function onText(s: string) {
 	} catch {
 		return;
 	}
+	if (m.t === 'voice') {
+		media.attach(url, m.key);
+		return;
+	}
+	if (m.t === 'mic' && !m.on) media.mic(false);
 	if (m.t === 'ping') {
 		rtt = m.rtt || null;
 		micUsed = m.micUsed ?? null;
@@ -424,6 +430,7 @@ setInterval(() => {
 	const n = st.frames;
 	const stats: Stats = {
 		t: 'stats',
+		...media.stats(),
 		rtt,
 		micUsed,
 		fps: n / dt,
@@ -457,17 +464,13 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			connect();
 			break;
 		case 'send':
+			if (m.d === cmd.mic(true) || m.d === cmd.mic(false))
+				media.mic(m.d === cmd.mic(true));
 			send(m.d);
 			break;
 		case 'sendBin':
 			if (!ws || ws.readyState !== WebSocket.OPEN) break;
-			// Camera frames don't queue behind a slow uplink: the server sees the gap in
-			// their sequence numbers and asks for a keyframe.
-			if (
-				new Uint8Array(m.d, 0, 1)[0] === Bin.Camera &&
-				ws.bufferedAmount > CAMERA_BACKLOG
-			)
-				break;
+			if (media.media(ws, m.d, m.at)) break;
 			if (
 				clipChunks &&
 				m.d.byteLength > CLIP_PART + 1 &&

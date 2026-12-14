@@ -173,6 +173,7 @@ mod tests {
             "/",
             "/index.html",
             "/ws",
+            "/voice",
             "/screenshot",
             "/files/list?path=",
             "/wait?idle=500",

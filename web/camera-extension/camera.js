@@ -66,10 +66,18 @@
 		}
 	}
 
+	// Avoid a callback and intermediate allocation per byte of every frame.
+	function decodeBytes(encoded) {
+		if (Uint8Array.fromBase64) return Uint8Array.fromBase64(encoded);
+		const raw = atob(encoded);
+		const bytes = new Uint8Array(raw.length);
+		for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+		return bytes;
+	}
 	function receive(encoded) {
 		if (encoded === 'reset') return reset();
 		if (encoded.length > 1400000) return;
-		const msg = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+		const msg = decodeBytes(encoded);
 		if (msg.length <= 6 || msg[0] !== 0x14 || msg[1] > 1) return;
 		const key = msg[1] === 1;
 		const seq = new DataView(msg.buffer).getUint32(2);
@@ -101,7 +109,24 @@
 				},
 				error: recover,
 			});
-			decoder.configure({ codec: 'avc1.42E01F', optimizeForLatency: true });
+			// Read profile, compatibility and level from the Annex B SPS.
+			let codec = 'avc1.42E01F';
+			for (let i = 6; i + 6 < msg.length; i++) {
+				if (
+					msg[i] === 0 &&
+					msg[i + 1] === 0 &&
+					msg[i + 2] === 1 &&
+					(msg[i + 3] & 31) === 7
+				) {
+					codec =
+						'avc1.' +
+						Array.from(msg.subarray(i + 4, i + 7), (b) =>
+							b.toString(16).padStart(2, '0')
+						).join('');
+					break;
+				}
+			}
+			decoder.configure({ codec, optimizeForLatency: true });
 		}
 		decoder.decode(
 			new EncodedVideoChunk({
@@ -123,6 +148,8 @@
 		const frame = event.data?.voxlCameraFrame;
 		if (typeof frame !== 'string') return;
 		try {
+			if (frame !== 'reset' && Date.now() - event.data.voxlReceived > 250)
+				return recover();
 			receive(frame);
 		} catch {
 			recover();
@@ -186,8 +213,17 @@
 	let generator;
 	let writer;
 	let timestamp = 0;
+	let lastAudio = 0;
+	let watchdog;
+	function reconnectMic() {
+		if (!writer) return;
+		lastAudio = performance.now();
+		window.postMessage({ voxlMicRequest: 'stop' }, location.origin);
+		window.postMessage({ voxlMicRequest: 'start' }, location.origin);
+	}
 
 	function closeMic() {
+		clearInterval(watchdog);
 		window.postMessage({ voxlMicRequest: 'stop' }, location.origin);
 		writer?.close().catch(() => {});
 		generator?.stop();
@@ -219,6 +255,10 @@
 			generator = new MediaStreamTrackGenerator({ kind: 'audio' });
 			writer = generator.writable.getWriter();
 			timestamp = 0;
+			lastAudio = performance.now();
+			watchdog = setInterval(() => {
+				if (performance.now() - lastAudio > 2500) reconnectMic();
+			}, 1000);
 			window.postMessage({ voxlMicRequest: 'start' }, location.origin);
 		}
 		return registerMic(generator.clone());
@@ -231,16 +271,23 @@
 		if (
 			typeof frame !== 'string' ||
 			frame.length !== (samples * 8) / 3 ||
+			Date.now() - event.data.voxlReceived > 120 ||
 			writer.desiredSize <= 0
 		)
 			return;
 		let bytes;
 		try {
-			bytes = Uint8Array.from(atob(frame), (c) => c.charCodeAt(0));
+			bytes = decodeBytes(frame);
 		} catch {
 			return;
 		}
 		if (bytes.length !== samples * 2) return;
+		lastAudio = performance.now();
+		// Nominal 20 ms cadence, but resync after pauses instead of replaying
+		// a burst of obsolete samples or advancing a frozen synthetic clock.
+		const now = Math.round(lastAudio * 1000);
+		if (!timestamp || now - timestamp > 60000) timestamp = now;
+		if (timestamp - now > 60000) return;
 		const audio = new AudioData({
 			format: 's16',
 			sampleRate: rate,
@@ -250,9 +297,14 @@
 			data: bytes,
 		});
 		timestamp += 20000;
-		writer
+		const active = writer;
+		active
 			.write(audio)
-			.catch(() => {})
+			.catch((error) => {
+				if (writer !== active) return;
+				console.warn('[voxl] microphone track failed', error);
+				for (const track of mics) track.stop();
+			})
 			.finally(() => audio.close());
 	});
 

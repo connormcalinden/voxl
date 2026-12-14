@@ -9,7 +9,7 @@ import { el } from './app';
 import { createDevice, preference, remember } from './device';
 
 /** A keyframe at least this often (frames), besides the ones the server asks for. */
-const KEYFRAME_EVERY = 300;
+const KEYFRAME_EVERY = 90;
 
 class Unsupported extends Error {}
 
@@ -106,6 +106,18 @@ export function createCamera(app: App) {
 	let want = false;
 
 	let enc: VideoEncoder | null = null;
+	let base: VideoEncoderConfig | null = null;
+	let factor = 1;
+	function rate(next: number) {
+		factor = next;
+		if (!base || !enc || enc.state === 'closed') return;
+		enc.configure({
+			...base,
+			bitrate: Math.max(180000, Math.round(base.bitrate! * factor)),
+			framerate: Math.max(10, Math.round(config!.fps * Math.sqrt(factor))),
+		});
+		needKey = true;
+	}
 	let canvas: OffscreenCanvas | null = null;
 	let ctx: OffscreenCanvasRenderingContext2D | null = null;
 	let video: HTMLVideoElement | null = null;
@@ -117,6 +129,7 @@ export function createCamera(app: App) {
 	let lastAt = -Infinity;
 	function setup(c: CameraConfig | null) {
 		host = c;
+		if (!c) factor = 1;
 		quality.hidden = !c?.flexible;
 		device.setup(!!c);
 	}
@@ -146,7 +159,11 @@ export function createCamera(app: App) {
 	function encode(source: VideoFrame | HTMLVideoElement, timestamp: number) {
 		if (!on || !want || !enc || enc.state !== 'configured' || !config) return;
 		// Keep to the rate the desktop takes; drop rather than queue behind the encoder.
-		if (timestamp - lastAt < 800_000 / config.fps || enc.encodeQueueSize > 2)
+		if (
+			timestamp - lastAt <
+				800_000 / Math.max(10, config.fps * Math.sqrt(factor)) ||
+			enc.encodeQueueSize > 2
+		)
 			return;
 		const w =
 			source instanceof VideoFrame ? source.displayWidth : source.videoWidth;
@@ -193,11 +210,16 @@ export function createCamera(app: App) {
 					const { value, done } = await r.read();
 					if (done) break;
 					// stop() also cancels the reader; this covers a frame already read.
-					if (current()) encode(value, value.timestamp);
-					value.close();
+					try {
+						if (current()) encode(value, value.timestamp);
+					} finally {
+						value.close();
+					}
 				}
 			};
-			pump().catch(() => {});
+			pump().catch(() => {
+				if (current()) device.stop('Camera capture interrupted');
+			});
 			return;
 		}
 		const v = document.createElement('video');
@@ -253,7 +275,8 @@ export function createCamera(app: App) {
 					if (current()) device.stop('Video encoder failed');
 				},
 			});
-			enc.configure(encoderConfig);
+			base = encoderConfig;
+			rate(factor);
 			canvas = new OffscreenCanvas(c.w, c.h);
 			ctx = canvas.getContext('2d', { alpha: false });
 			avc = null;
@@ -276,6 +299,7 @@ export function createCamera(app: App) {
 			reader = null;
 			video = null;
 			enc = null;
+			base = null;
 			canvas = null;
 			ctx = null;
 		},
@@ -297,6 +321,7 @@ export function createCamera(app: App) {
 		setup,
 		device,
 		onServer,
+		rate,
 		keyframe: () => {
 			needKey = true;
 		},

@@ -12,3 +12,5 @@ declare function registerProcessor(
 	name: string,
 	ctor: new () => AudioWorkletProcessor
 ): void;
+
+declare const currentTime: number;

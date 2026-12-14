@@ -34,7 +34,7 @@ export function createMic(app: App) {
 				if (!(await AudioEncoder.isConfigSupported(config)).supported) continue;
 				const e = new AudioEncoder({
 					output: (chunk) => {
-						if (!current()) return;
+						if (!current() || ts - chunk.timestamp > 140000) return;
 						const b = new Uint8Array(chunk.byteLength);
 						chunk.copyTo(b);
 						app.sendBin(Bin.MicOpus, b);
@@ -59,6 +59,7 @@ export function createMic(app: App) {
 		}
 		if (!device.live) return;
 		if (enc && enc.state === 'configured') {
+			if (enc.encodeQueueSize > 4) return;
 			const data = new AudioData({
 				format: 'f32-planar',
 				sampleRate: RATE,
@@ -109,8 +110,12 @@ export function createMic(app: App) {
 			});
 			node.port.addEventListener(
 				'message',
-				(e: MessageEvent<Float32Array<ArrayBuffer>>) => {
-					if (current()) onChunk(e.data);
+				(
+					e: MessageEvent<{ samples: Float32Array<ArrayBuffer>; end: number }>
+				) => {
+					// Discard worklet messages accumulated during a busy tab.
+					if (current() && context.currentTime - e.data.end < 0.12)
+						onChunk(e.data.samples);
 				}
 			);
 			node.port.start();

@@ -18,10 +18,12 @@ function testTransport() {
 	const received = [];
 	const delays = [];
 	class Socket extends EventTarget {
+		bufferedAmount = 0;
 		static OPEN = 1;
 		readyState = 1;
-		constructor() {
+		constructor(url) {
 			super();
+			this.url = url;
 			socket = this;
 		}
 		send(data) {
@@ -43,7 +45,8 @@ function testTransport() {
 			postMessage: (m) => received.push(m),
 		},
 		WebSocket: Socket,
-		performance: { now: () => now },
+		URL,
+		performance: { now: () => now, timeOrigin: 0 },
 		setInterval: (fn) => {
 			tick = fn;
 		},
@@ -67,6 +70,50 @@ function testTransport() {
 		clipChunks: true,
 	});
 	socket.receive(hello);
+	// Even a megabyte of desktop backlog must not queue new voice frames.
+	const desktop = socket;
+	const command = (d) => fromPage({ data: { t: 'send', d } });
+	const packet = (type, at = now) =>
+		fromPage({
+			data: { t: 'sendBin', at, d: new Uint8Array([type, 1, 2]).buffer },
+		});
+	command('mi,1');
+	desktop.receive(JSON.stringify({ t: 'voice', key: 'ticket' }));
+	const voice = socket;
+	assert.equal(voice.url, 'ws://localhost/voice');
+	voice.dispatchEvent(new Event('open'));
+	assert.equal(sent.pop(), 'ticket');
+	voice.receive('ready');
+	const voiceFrames = [];
+	voice.send = (d) => voiceFrames.push(d);
+	desktop.bufferedAmount = 1024 * 1024;
+	const count = sent.length;
+	for (let i = 0; i < 250; i++) {
+		packet(0x14);
+		packet(0x12);
+		voice.receive(now + ',0');
+		now += 20;
+	}
+	assert.equal(sent.length, count);
+	assert.equal(voiceFrames.length, 250);
+	assert.ok(voiceFrames.every((b) => b[4] === 0x12));
+	assert.ok(received.some((m) => m.t === 'cameraRate' && m.factor < 1));
+	packet(0x12, now - 500);
+	voice.bufferedAmount = 4096;
+	packet(0x12);
+	assert.equal(voiceFrames.length, 250);
+	desktop.bufferedAmount = 0;
+	voice.close();
+	packet(0x12);
+	assert.equal(new Uint8Array(sent.at(-1))[0], 0x12);
+	sent.pop();
+	command('mi,0');
+	packet(0x12);
+	assert.equal(sent.at(-1), 'mi,0');
+	socket = desktop;
+	console.log(
+		'Dedicated speech, backpressure, adaptive camera, fallback and mute passed'
+	);
 	const upload = new Uint8Array(8 * 1024 * 1024 + 12);
 	upload[0] = 0x11;
 	for (let i = 1; i < upload.length; i++) upload[i] = i % 251;

@@ -71,7 +71,14 @@ function main() {
 			const msg = new Uint8Array(bytes.byteLength + 1);
 			msg[0] = type;
 			msg.set(bytes, 1);
-			post({ t: 'sendBin', d: msg.buffer }, [msg.buffer]);
+			post(
+				{
+					t: 'sendBin',
+					d: msg.buffer,
+					at: performance.timeOrigin + performance.now(),
+				},
+				[msg.buffer]
+			);
 		},
 		surface: el('surface'),
 		kbd: el<HTMLTextAreaElement>('kbd'),
@@ -202,6 +209,9 @@ function main() {
 				break;
 			case 'cam':
 				camera.onServer(m.on, !!m.want);
+				break;
+			case 'cameraRate':
+				camera.rate(m.factor);
 				break;
 			case 'camkf':
 				camera.keyframe();

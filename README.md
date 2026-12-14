@@ -556,3 +556,9 @@ encoding on macOS is in progress.
 
 **What's the license?** voxl's code is MIT. It links x264, which is GPL-2.0, so a voxl
 binary, and anything that bundles one, is distributed under the GPL.
+
+### Desktop fork updates and meeting transport
+
+The [desktop upgrade guide](desktop/UPDATE.md) covers optional per-user updates from the fork's stable GitHub releases, rollback, and Mac signing. The updater is independent of the running service. It never runs a GitHub workflow. Run `python3 tests/desktop_update.py` for the isolated updater tests.
+
+For microphone sharing, proxies should forward WebSocket upgrades for `/voice` with the same authentication as `/ws`. A one-use ticket binds voice to a live sharing session. Without this route, Voxl falls back to the desktop connection. Session settings show the active transport, voice round-trip time, skipped frames and camera bitrate scaling.

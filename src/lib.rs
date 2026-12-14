@@ -48,6 +48,7 @@ mod screen_x11;
 mod server;
 mod tls;
 mod video;
+mod voice;
 mod wait;
 mod webcam;
 #[cfg(windows)]
@@ -104,6 +105,10 @@ pub(crate) fn truthy(v: Option<&String>, default: bool) -> bool {
 /// told to stop. Takes over the calling thread, which on macOS has to be the main thread.
 pub fn run(args: impl IntoIterator<Item = String>) {
     let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|a| a == "--update-id") {
+        println!("{}", env!("VOXL_VIEWER"));
+        return;
+    }
     // --help and --version print and return instead of starting the server.
     if help::print_if_asked(&args) {
         return;

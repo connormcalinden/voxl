@@ -187,12 +187,34 @@ export function createSettings(
 		retry.hidden = false;
 		el('release-input').hidden = true;
 		latest = undefined;
+		el('uplink').hidden = true;
 		samples.length = 0;
 		draw();
 	}
 	function stats(m: Stats) {
 		if (!wasConnected) return;
 		latest = m;
+		const info = el('uplink');
+		info.hidden = !(mic.live || cam.live);
+		info.textContent = [
+			mic.live
+				? (m.voiceReady
+						? 'Voice · ' + (m.voiceRtt ?? '…') + ' ms RTT'
+						: 'Voice · shared connection') +
+					' · ' +
+					m.voiceDropped +
+					' skipped'
+				: null,
+			cam.live
+				? 'Camera · ' +
+					Math.round(m.cameraRate * 100) +
+					'% bitrate · ' +
+					m.cameraDropped +
+					' skipped'
+				: null,
+		]
+			.filter(Boolean)
+			.join(' / ');
 		if (mic.live && m.micUsed != null)
 			mic.describe(
 				m.micUsed ? 'In use by an app' : 'Sharing · no app using it'

@@ -5,14 +5,15 @@
 		let port;
 		let retry;
 		let delay = 500;
-		const send = (frame) => window.postMessage({ [frameKey]: frame }, origin);
+		const send = (frame, at = Date.now()) =>
+			window.postMessage({ [frameKey]: frame, voxlReceived: at }, origin);
 
 		function connect() {
 			if (!chrome.runtime?.id || port) return;
 			port = chrome.runtime.connect({ name });
 			port.onMessage.addListener((frame) => {
 				delay = 500;
-				send(frame);
+				send(frame.data, frame.at);
 			});
 			port.onDisconnect.addListener(() => {
 				void chrome.runtime.lastError;

@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Per-user updates for the connormcalinden/voxl desktop builds only."""
+
+import argparse
+import fcntl
+import hashlib
+import http.client
+import io
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+REPO = "connormcalinden/voxl"
+MAC = sys.platform == "darwin"
+PACKAGE = "voxl-macos-universal.zip" if MAC else "voxl-cachyos-x86_64.tar.gz"
+ROOT = Path.home() / ".local/share/voxl-updates"
+STATE = ROOT / "state.json"
+LABEL = "com.connormcalinden.voxl-update"
+LIMIT = 64 * 1024 * 1024
+
+
+def version(tag):
+    match = re.fullmatch(r"desktop-(\d+)\.(\d+)\.(\d+)-(\d+)", tag)
+    if not match:
+        raise ValueError("Expected desktop-X.Y.Z-N")
+    return tuple(map(int, match.groups()))
+
+
+def fetch(url, limit):
+    req = urllib.request.Request(url, headers={"User-Agent": "voxl-desktop-updater"})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        if not response.url.startswith("https://"):
+            raise ValueError("Insecure redirect")
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Oversized release asset")
+        return data
+
+
+def latest():
+    release = json.loads(
+        fetch(f"https://api.github.com/repos/{REPO}/releases/latest", 1024 * 1024)
+    )
+    if release["draft"] or release["prerelease"]:
+        raise ValueError("Only stable releases are supported")
+    tag = release["tag_name"]
+    version(tag)
+    return tag, {
+        a["name"]: a["digest"]
+        for a in release["assets"]
+        if a["name"] in (PACKAGE, "SHA256SUMS")
+    }
+
+
+def download(tag, assets):
+    def checked(name, limit):
+        data = fetch(f"https://github.com/{REPO}/releases/download/{tag}/{name}", limit)
+        if assets.get(name) != "sha256:" + hashlib.sha256(data).hexdigest():
+            raise ValueError("GitHub digest missing or mismatched for " + name)
+        return data
+
+    sums = checked("SHA256SUMS", 65536).decode().splitlines()
+    data = checked(PACKAGE, LIMIT)
+    if hashlib.sha256(data).hexdigest() + "  " + PACKAGE not in sums:
+        raise ValueError("Archive not verified by SHA256SUMS")
+    return data
+
+
+def unpack(data, output):
+    # Never extract arbitrary paths, shell scripts or links from the release.
+    member = PACKAGE.split(".")[0] + "/voxl"
+    with (
+        zipfile.ZipFile(io.BytesIO(data))
+        if MAC
+        else tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    ) as archive:
+        if MAC:
+            item = archive.getinfo(member)
+            if (
+                item.file_size > LIMIT
+                or (item.external_attr >> 16) & 0o170000 != 0o100000
+            ):
+                raise ValueError("Invalid executable")
+            src = archive.open(item)
+        else:
+            item = archive.getmember(member)
+            if item.size > LIMIT or not item.isfile():
+                raise ValueError("Invalid executable")
+            src = archive.extractfile(item)
+        with src, output.open("xb") as dest:
+            shutil.copyfileobj(src, dest)
+    output.chmod(0o755)
+
+
+def run(*argv, **kwargs):
+    return subprocess.run(argv, check=True, timeout=40, **kwargs)
+
+
+def build_id(binary):
+    # Older hosts understand --version and return safely without starting.
+    value = run(
+        binary, "--update-id", "--version", capture_output=True, text=True
+    ).stdout.strip()
+    if not re.fullmatch("[0-9a-f]{16}", value):
+        raise ValueError("Install an update-capable desktop build first")
+    return value
+
+
+def probe(cfg):
+    if cfg.get("ca"):
+        ctx = ssl.create_default_context(cafile=cfg["ca"])
+        conn = http.client.HTTPSConnection(
+            "127.0.0.1", cfg["port"], timeout=2, context=ctx
+        )
+    else:
+        conn = http.client.HTTPConnection("127.0.0.1", cfg["port"], timeout=2)
+    try:
+        conn.request("GET", "/healthz")
+        r = conn.getresponse()
+        if r.status == 200 and r.read(8) == b"ok":
+            return r.getheader("x-voxl-instance"), r.getheader("x-voxl-viewer")
+    finally:
+        conn.close()
+    return None, None
+
+
+def restart(cfg, expected, previous):
+    if MAC:
+        run("/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/" + cfg["service"])
+    else:
+        run("/usr/bin/systemctl", "--user", "restart", cfg["service"])
+    deadline = time.monotonic() + 25
+    first = None
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        try:
+            instance, viewer = probe(cfg)
+            if instance and instance != previous and viewer == expected:
+                if instance == first:
+                    return
+                first = instance
+                continue
+        except (OSError, http.client.HTTPException):
+            pass
+        first = None
+    raise RuntimeError("Host readiness check failed")
+
+
+def save(cfg):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg))
+    tmp.replace(STATE)
+
+
+def extension(binary):
+    run(binary, "--install-camera-extension=files", stdout=subprocess.DEVNULL)
+
+
+def replace(cfg, candidate, tag, rollback=False):
+    binary = Path(cfg["binary"])
+    backup = binary.with_name(binary.name + ".voxl-previous")
+    expected = build_id(candidate)
+    with candidate.open("rb") as staged, binary.open("rb") as current:
+        try:
+            for f in (current, staged):
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Viewer connected. Deferring update.")
+            return
+        old_id = build_id(binary)
+        instance, running = probe(cfg)
+        if running != old_id or not instance:
+            raise RuntimeError(
+                "Current host is not ready or does not match the selected binary"
+            )
+        # Retain the original inode for an atomic, byte-identical rollback.
+        old = candidate.parent / "original"
+        os.link(binary, old)
+        candidate.replace(binary)
+        try:
+            restart(cfg, expected, instance)
+            if cfg["extension"]:
+                extension(binary)
+            if not rollback:
+                old.replace(backup)
+                old = backup
+            save(
+                dict(
+                    cfg,
+                    current=tag,
+                    previous=None if rollback else cfg["current"],
+                    blocked=cfg["current"] if rollback else None,
+                )
+            )
+        except (Exception, KeyboardInterrupt):
+            old.replace(binary)
+            save(dict(cfg, blocked=tag, previous=None))
+            restart(cfg, old_id, None)
+            if cfg["extension"]:
+                extension(binary)
+            print("Reverted to", cfg["current"], file=sys.stderr)
+            raise
+    print("Installed", tag)
+    if cfg["extension"]:
+        print("Reload the Voxl extension and refresh Meet.")
+
+
+def update(cfg, action):
+    binary = Path(cfg["binary"])
+    rollback = action == "rollback"
+    if rollback:
+        tag = cfg.get("previous")
+        if not tag:
+            raise ValueError("No saved build to restore")
+    else:
+        tag, assets = latest()
+        print("Installed", cfg["current"], "Latest stable", tag)
+        if version(tag) <= version(cfg["current"]) or action == "check":
+            return
+        if tag == cfg.get("blocked"):
+            print("Skipping previously reverted build", tag)
+            return
+        if set(assets) != {PACKAGE, "SHA256SUMS"}:
+            raise ValueError("Release is missing the desktop package or checksums")
+    with tempfile.TemporaryDirectory(dir=binary.parent) as work:
+        candidate = Path(work) / "voxl"
+        if rollback:
+            os.link(binary.with_name(binary.name + ".voxl-previous"), candidate)
+        else:
+            unpack(download(tag, assets), candidate)
+            if MAC:
+                run("/usr/bin/lipo", candidate, "-verify_arch", "arm64", "x86_64")
+                if cfg.get("identity"):
+                    run(
+                        "/usr/bin/codesign",
+                        "--force",
+                        "--sign",
+                        cfg["identity"],
+                        "--identifier",
+                        "com.connormcalinden.voxl",
+                        candidate,
+                    )
+                run("/usr/bin/codesign", "--verify", "--all-architectures", candidate)
+        if cfg["extension"]:
+            with tempfile.TemporaryDirectory() as home:
+                run(
+                    candidate,
+                    "--install-camera-extension=files",
+                    stdout=subprocess.DEVNULL,
+                    env=dict(os.environ, HOME=home, XDG_CONFIG_HOME=home),
+                )
+                if not list(Path(home).rglob("camera-extension/manifest.json")):
+                    raise ValueError("Extension preflight failed")
+        replace(cfg, candidate, tag, rollback)
+
+
+def schedule(enable):
+    # The updater is independent of the service that it restarts.
+    program = ROOT / "voxl-update"
+    if MAC:
+        plist = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+        domain = f"gui/{os.getuid()}"
+        if plist.exists():
+            subprocess.run(
+                ["/bin/launchctl", "bootout", domain + "/" + LABEL], check=False
+            )
+            plist.unlink()
+        if enable:
+            plist.parent.mkdir(parents=True, exist_ok=True)
+            plist.write_bytes(
+                plistlib.dumps(
+                    {
+                        "Label": LABEL,
+                        "StartInterval": 21600,
+                        "ProgramArguments": [sys.executable, str(program), "apply"],
+                        "StandardOutPath": str(ROOT / "updates.log"),
+                        "StandardErrorPath": str(ROOT / "updates.log"),
+                    }
+                )
+            )
+            run("/bin/launchctl", "bootstrap", domain, plist)
+    else:
+        folder = Path.home() / ".config/systemd/user"
+        unit = folder / "voxl-fork-update.service"
+        timer = unit.with_suffix(".timer")
+        if enable:
+            folder.mkdir(parents=True, exist_ok=True)
+            unit.write_text(
+                "[Service]\nType=oneshot\nTimeoutStartSec=240\nExecStart=/usr/bin/python3 %h/.local/share/voxl-updates/voxl-update apply\n"
+            )
+            timer.write_text(
+                "[Timer]\nOnCalendar=*-*-* 00,06,12,18:00:00\nPersistent=true\n[Install]\nWantedBy=timers.target\n"
+            )
+            run("systemctl", "--user", "daemon-reload")
+            run("systemctl", "--user", "enable", "--now", timer.name)
+        elif timer.exists():
+            run("systemctl", "--user", "disable", "--now", timer.name)
+            timer.unlink()
+            unit.unlink(missing_ok=True)
+            run("systemctl", "--user", "daemon-reload")
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action", choices=["check", "enable", "disable", "apply", "rollback"]
+    )
+    parser.add_argument("--binary", type=Path, default=Path.home() / ".local/bin/voxl")
+    parser.add_argument("--service", default=None if MAC else "voxl-desktop.service")
+    parser.add_argument("--current", default="desktop-0.4.1-3")
+    parser.add_argument("--port", type=int, default=6901)
+    parser.add_argument(
+        "--ca", type=Path, help="Trusted certificate for a host serving HTTPS directly"
+    )
+    parser.add_argument(
+        "--identity", help="Existing macOS Keychain signing identity fingerprint"
+    )
+    parser.add_argument("--no-extension", action="store_true")
+    a = parser.parse_args()
+    if not MAC and (sys.platform != "linux" or platform.machine() != "x86_64"):
+        parser.error("Supports macOS and CachyOS x86-64")
+    if a.action == "check" and not STATE.exists():
+        print("Latest stable", latest()[0])
+        return
+    if os.getuid() == 0:
+        parser.error("Run as the desktop user")
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (ROOT / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if a.action == "disable":
+            schedule(False)
+            return
+        if a.action == "enable":
+            version(a.current)
+            if not a.service or not re.fullmatch(
+                r"[a-zA-Z0-9][a-zA-Z0-9_@.\-]*", a.service
+            ):
+                parser.error("Specify the existing Voxl service label with --service")
+            if a.identity and (
+                not MAC or not re.fullmatch("[0-9a-fA-F]{40}", a.identity)
+            ):
+                parser.error("Expected a macOS Keychain identity fingerprint")
+            binary = a.binary.resolve(strict=True)
+            if binary.stat().st_uid != os.getuid() or not binary.is_file():
+                parser.error("Expected a user-owned Voxl executable")
+            cfg = {
+                "binary": str(binary),
+                "service": a.service,
+                "current": a.current,
+                "port": a.port,
+                "identity": a.identity,
+                "ca": str(a.ca.resolve()) if a.ca else None,
+                "extension": not a.no_extension,
+            }
+            if probe(cfg)[1] != build_id(binary):
+                raise ValueError(
+                    "Check the running host, port and Mac permissions before enabling updates"
+                )
+            path = ROOT / "voxl-update"
+            if Path(__file__).resolve() != path:
+                shutil.copyfile(__file__, path)
+            save(cfg)
+            schedule(True)
+            print("Checking every six hours. Installs wait for an idle host.")
+        else:
+            update(json.loads(STATE.read_text()), a.action)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        http.client.HTTPException,
+        subprocess.SubprocessError,
+        tarfile.TarError,
+        zipfile.BadZipFile,
+    ) as error:
+        sys.exit(str(error))

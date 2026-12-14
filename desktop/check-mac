@@ -1,0 +1,23 @@
+#!/bin/sh
+# Run before stopping the installed Voxl host.
+set -eu
+cd "$(dirname "$0")"
+if [ "$(uname -s)" != Darwin ]; then echo "Run this check on your Mac." >&2; exit 1; fi
+/usr/bin/codesign --verify --all-architectures ./voxl
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+export HOME="$temp"
+./voxl --version
+./voxl --help > "$temp/help" 2>&1
+grep -qF -- --camera-extension "$temp/help"
+grep -qF -- --microphone-extension "$temp/help"
+./setup-camera files >/dev/null
+ext="$temp/Library/Application Support/voxl/camera-extension"
+for f in manifest.json pairing.json camera.js bridge.js worker.js; do
+  test -s "$ext/$f" || { echo "Extension missing $f" >&2; exit 1; }
+done
+grep -qF '"version": "1.3.0"' "$ext/manifest.json"
+cp "$ext/pairing.json" "$temp/original"
+./setup-camera files >/dev/null
+cmp "$temp/original" "$ext/pairing.json"
+echo "Voxl started and the extension installer passed. The live host was left alone. Follow UPDATE.md and test the stream after updating."

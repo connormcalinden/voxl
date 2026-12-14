@@ -30,6 +30,7 @@ pub enum MicMsg {
 #[cfg_attr(not(windows), link(name = "opus"))]
 extern "C" {
     fn opus_decoder_create(fs: i32, channels: c_int, error: *mut c_int) -> *mut c_void;
+    fn opus_decoder_ctl(st: *mut c_void, request: c_int, ...) -> c_int;
     fn opus_decode(
         st: *mut c_void,
         data: *const u8,
@@ -55,12 +56,15 @@ pub struct Queue {
     dropped: usize,
     /// Times the jitter queue ran dry mid-stream (each one is an audible gap).
     underruns: usize,
+    // Add one frame of protection after a gap, up to 80 ms total.
+    extra: usize,
+    stable: usize,
 }
 
 /// The next 20 ms to play: queued audio once the jitter buffer has filled, else silence.
 pub fn next_frame(queue: &Mutex<Queue>, frame: &mut [i16]) {
     let mut q = queue.lock();
-    if !q.playing && q.samples.len() >= PREFILL {
+    if !q.playing && q.samples.len() >= PREFILL + q.extra {
         q.playing = true;
     }
     frame.fill(0);
@@ -72,6 +76,14 @@ pub fn next_frame(queue: &Mutex<Queue>, frame: &mut [i16]) {
         if n < frame.len() {
             q.playing = false; // ran dry: refill the jitter buffer first
             q.underruns += 1;
+            q.extra = (q.extra + FRAME).min(2 * FRAME);
+            q.stable = 0;
+        } else {
+            q.stable += 1;
+            if q.stable >= 500 {
+                q.extra = q.extra.saturating_sub(FRAME);
+                q.stable = 0;
+            }
         }
     }
 }
@@ -213,6 +225,9 @@ pub(crate) fn start(
                             tell(prev, false);
                         }
                         reset();
+                        // OPUS_RESET_STATE. Prediction history belongs to the
+                        // previous capture, even when the same viewer unmutes.
+                        unsafe { opus_decoder_ctl(dec, 4028); }
                         owner = Some(id);
                         since = Instant::now();
                         tell(id, true);
@@ -242,4 +257,30 @@ pub(crate) fn start(
         })
         .unwrap();
     tx
+}
+
+#[test]
+fn jitter_guard_grows_after_gap_and_relaxes_on_stable_audio() {
+    let q = Mutex::new(Queue::default());
+    let mut frame = [0; FRAME];
+    let add = || q.lock().samples.extend([9; FRAME]);
+    add();
+    next_frame(&q, &mut frame);
+    assert_eq!(frame[0], 0);
+    add();
+    next_frame(&q, &mut frame);
+    assert_eq!(frame[0], 9);
+    next_frame(&q, &mut frame);
+    next_frame(&q, &mut frame);
+    assert_eq!(frame[0], 0);
+    add();
+    add();
+    next_frame(&q, &mut frame);
+    assert_eq!(frame[0], 0);
+    for _ in 0..500 {
+        add();
+        next_frame(&q, &mut frame);
+        assert_eq!(frame[0], 9);
+    }
+    assert_eq!(q.lock().extra, 0);
 }
