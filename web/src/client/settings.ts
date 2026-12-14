@@ -207,6 +207,12 @@ export function createSettings(
 				: null,
 			cam.live
 				? 'Camera · ' +
+					(m.cameraPaused
+						? 'paused for microphone'
+						: m.cameraReady
+							? 'dedicated'
+							: 'shared connection') +
+					' · ' +
 					Math.round(m.cameraRate * 100) +
 					'% bitrate · ' +
 					m.cameraDropped +

@@ -111,12 +111,13 @@ export function createCamera(app: App) {
 	function rate(next: number) {
 		factor = next;
 		if (!base || !enc || enc.state === 'closed') return;
+		// Loss recovery requests its own keyframe. A bitrate adjustment
+		// alone should not force another full frame onto a busy link.
 		enc.configure({
 			...base,
 			bitrate: Math.max(180000, Math.round(base.bitrate! * factor)),
 			framerate: Math.max(10, Math.round(config!.fps * Math.sqrt(factor))),
 		});
-		needKey = true;
 	}
 	let canvas: OffscreenCanvas | null = null;
 	let ctx: OffscreenCanvasRenderingContext2D | null = null;

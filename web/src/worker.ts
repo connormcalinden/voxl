@@ -16,7 +16,7 @@ import type {
 declare const self: DedicatedWorkerGlobalScope;
 
 const noDraw = /nodraw/.test(self.location.search);
-const media = uplink(post);
+const media = uplink(post, send);
 let presentToMain = false;
 let ws: WebSocket | null = null;
 let url = '';
@@ -187,11 +187,15 @@ function onText(s: string) {
 	} catch {
 		return;
 	}
-	if (m.t === 'voice') {
-		media.attach(url, m.key);
+	if (m.t === 'voice' || m.t === 'webcam') {
+		(m.t === 'voice' ? media.voice : media.camera).attach(url, m.key);
 		return;
 	}
-	if (m.t === 'mic' && !m.on) media.mic(false);
+	if (m.t === 'mic' && !m.on) media.voice.share(false);
+	if (m.t === 'cam') {
+		if (!m.on) media.camera.share(false);
+		else if (m.want) media.camera.resume();
+	}
 	if (m.t === 'ping') {
 		rtt = m.rtt || null;
 		micUsed = m.micUsed ?? null;
@@ -205,6 +209,8 @@ function onText(s: string) {
 	if (m.t === 'hello' && canvas) {
 		failures = 0;
 		clipChunks = !!m.clipChunks;
+		if (m.readOnly) media.reset();
+		else media.capabilities(!!m.mediaUplinks);
 		// Older hosts send an entire clipboard image in a single message.
 		idleLimit = clipChunks ? 10_000 : 60_000;
 		if (clipChunks) send(cmd.clipChunks);
@@ -465,7 +471,9 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			break;
 		case 'send':
 			if (m.d === cmd.mic(true) || m.d === cmd.mic(false))
-				media.mic(m.d === cmd.mic(true));
+				media.voice.share(m.d === cmd.mic(true));
+			if (m.d === cmd.camera(true) || m.d === cmd.camera(false))
+				media.camera.share(m.d === cmd.camera(true));
 			send(m.d);
 			break;
 		case 'sendBin':

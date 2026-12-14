@@ -1,7 +1,7 @@
 //! Local camera and microphone channels for the bundled Meet extension. Never expose this
 //! listener on the desktop streaming port, even with authentication disabled.
 mod install;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod mac_clock;
 pub use install::install;
 #[cfg(target_os = "macos")]
@@ -17,6 +17,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
+    serve::ListenerExt,
     Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -90,6 +91,12 @@ impl Relay {
                                 .tick(&mut due);
                         } else {
                             clock = None;
+                            if listening && crate::mic::Queue::wait_for_audio(&queue, due + PERIOD)
+                            {
+                                // Recheck demand and start the precise timer immediately.
+                                due = Instant::now();
+                                continue;
+                            }
                             sleep_tick(&mut due);
                         }
                     }
@@ -116,6 +123,11 @@ impl Relay {
     #[cfg(test)]
     pub(crate) fn owner(&self) -> Option<u64> {
         self.feed.lock().owner
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn watch_camera(&self) -> broadcast::Receiver<Message> {
+        self.subscribe()
     }
 
     fn tell(&self, id: u64, msg: String) {
@@ -227,6 +239,10 @@ pub async fn listen(hub: Arc<Hub>, video: bool, audio: bool) -> io::Result<Arc<R
     let listener = tokio::net::TcpListener::bind(ADDRESS)
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("cannot bind {ADDRESS}: {e}")))?;
+    // Don't let TCP hold a new 20 ms frame for an earlier frame's ACK.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     let relay = Relay::new(hub);
     let mut app = Router::new();
     if video {

@@ -1,5 +1,5 @@
 // Wire protocol between the browser and the server (src/server.rs), and the messages
-// the page and its worker exchange. One WebSocket carries everything: binary messages
+// the page and its worker exchange. The main socket can carry everything: binary messages
 // start with a type byte, text messages are JSON from the server and short
 // comma-separated commands from the client.
 
@@ -24,6 +24,8 @@ export const Bin = {
 	MicPcm: 0x13,
 	/** Client: camera frame: flags (bit 0 keyframe), sequence number (u32 BE), H.264 (Annex B). */
 	Camera: 0x14,
+	/** A fallback frame prefixed with a u32 monotonic timestamp and the original type. */
+	TimedMedia: 0x16,
 } as const;
 
 /** A horizontal band of the screen encoded as its own H.264 stream: [y, height]. */
@@ -50,6 +52,7 @@ export interface Hello {
 	t: 'hello';
 	viewer?: string;
 	clipChunks?: boolean;
+	mediaUplinks?: boolean;
 	w: number;
 	h: number;
 	/** The server's platform: 'linux' (X11) or 'macos'. */
@@ -73,7 +76,7 @@ export type ServerMessage =
 	| { t: 'ping'; s: number; rtt?: number; micUsed?: boolean | null }
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
-	| { t: 'voice'; key: string }
+	| { t: 'voice' | 'webcam'; key: string }
 	/** This viewer holds the camera (or no longer does); `want`: an app is reading it. */
 	| { t: 'cam'; on: boolean; want?: boolean }
 	/** Send a camera keyframe next. */
@@ -99,6 +102,8 @@ export const cmd = {
 	display: (id: number) => `ds,${id}`,
 	keyframe: 'kf',
 	clipChunks: 'cc',
+	renewVoice: 'vr',
+	renewCamera: 'cr',
 	pong: (sent: number) => `po,${sent}`,
 } as const;
 
@@ -141,6 +146,8 @@ export interface Stats {
 	voiceReady: boolean;
 	voiceRtt: number | null;
 	voiceDropped: number;
+	cameraReady: boolean;
+	cameraPaused: boolean;
 	cameraRate: number;
 	cameraDropped: number;
 	fps: number;

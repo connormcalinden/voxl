@@ -54,6 +54,8 @@ pub struct Queue {
     samples: VecDeque<i16>,
     #[cfg(any(target_os = "macos", test))]
     last_audio: Option<Instant>,
+    #[cfg(any(target_os = "macos", test))]
+    waiter: Option<Arc<parking_lot::Condvar>>,
     playing: bool,
     dropped: usize,
     /// Times the jitter queue ran dry mid-stream (each one is an audible gap).
@@ -65,6 +67,17 @@ pub struct Queue {
 
 #[cfg(any(target_os = "macos", test))]
 impl Queue {
+    // A muted Meet track still needs silence. Wait until its next frame is
+    // due, but let the first packet after unmute interrupt a coalesced wait.
+    pub(crate) fn wait_for_audio(queue: &Mutex<Self>, until: Instant) -> bool {
+        let mut q = queue.lock();
+        if !q.needs_precise_timer(true, Instant::now()) {
+            let signal = q.waiter.get_or_insert_with(Default::default).clone();
+            signal.wait_until(&mut q, until);
+        }
+        q.needs_precise_timer(true, Instant::now())
+    }
+
     // Start on actual decoded audio, including quiet PCM. Stop clears the
     // queue immediately. A stalled sender must not keep the boost forever.
     pub(crate) fn needs_precise_timer(&self, listening: bool, now: Instant) -> bool {
@@ -222,6 +235,9 @@ pub(crate) fn start(
                 #[cfg(any(target_os = "macos", test))]
                 if !samples.is_empty() {
                     q.last_audio = Some(Instant::now());
+                    if let Some(signal) = q.waiter.take() {
+                        signal.notify_one();
+                    }
                 }
                 q.samples.extend(samples);
                 let over = q.samples.len().saturating_sub(MAX_QUEUED);
@@ -233,7 +249,12 @@ pub(crate) fn start(
             let reset = || {
                 let mut q = queue.lock();
                 let stats = (q.dropped, q.underruns);
-                *q = Queue::default();
+                *q = Queue {
+                    // Preserve the silent writer's wakeup across mute and takeover.
+                    #[cfg(any(target_os = "macos", test))]
+                    waiter: q.waiter.take(),
+                    ..Queue::default()
+                };
                 stats
             };
             while let Ok(m) = rx.recv() {
@@ -338,4 +359,31 @@ fn precision_requires_a_live_sender_and_listener() {
     ] {
         assert!(!decoded(cmds).needs_precise_timer(true, Instant::now()));
     }
+}
+
+#[test]
+fn unmute_signals_an_idle_writer_even_across_queue_resets() {
+    use std::time::Duration;
+    let (tx, rx) = mpsc::channel();
+    let input = start(move |queue| tx.send(queue).unwrap(), Hub::new());
+    let queue = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let writer = queue.clone();
+    let t = std::thread::spawn(move || {
+        let ready = Queue::wait_for_audio(&writer, until);
+        (ready, Instant::now())
+    });
+    // Synchronize with the writer's actual wait before sending new audio.
+    while queue.lock().waiter.is_none() {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    input.send(MicMsg::Start(1)).unwrap();
+    input.send(MicMsg::Stop(1)).unwrap();
+    input.send(MicMsg::Start(2)).unwrap();
+    input
+        .send(MicMsg::Pcm(2, Bytes::from_static(&[0; FRAME * 2])))
+        .unwrap();
+    let (ready, at) = t.join().unwrap();
+    assert!(ready && at < until);
 }

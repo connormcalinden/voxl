@@ -2,6 +2,7 @@
 
 use crate::hub::{Client, Hub, Out};
 use crate::input::InputEvent;
+use crate::voice::Device;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::header;
@@ -10,10 +11,13 @@ use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(test)]
 use tokio::sync::mpsc;
+
+mod writer;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -178,7 +182,8 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/stats", get(stats))
         .route("/ws", get(ws_handler))
-        .route("/voice", get(crate::voice::upgrade))
+        .route("/voice", get(crate::voice::upgrade::<false>))
+        .route("/camera", get(crate::voice::upgrade::<true>))
         .with_state(state)
         .merge(file_routes)
         .merge(record_routes)
@@ -287,9 +292,9 @@ async fn ws_handler(ws: WebSocketUpgrade, State(s): State<AppState>) -> Response
 }
 
 async fn handle_socket(socket: WebSocket, s: AppState) {
-    use futures_util::{SinkExt, StreamExt};
-    let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
+    use futures_util::StreamExt;
+    let (sink, mut stream) = socket.split();
+    let (send, chunks, outgoing) = writer::channel();
     let client = {
         // New connections must not receive the old geometry during a display change.
         #[cfg(target_os = "macos")]
@@ -298,59 +303,17 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         if input.is_none() && s.hub.input_floor.load(Ordering::Relaxed) != 0 {
             return;
         }
-        s.hub.add_client(tx)
+        s.hub.subscribe(send)
     };
     log::info!("client {} connected", client.id);
     // A viewer arriving at a dimmed Mac sees its screen, as a local user would.
     #[cfg(target_os = "macos")]
     crate::mac::wake_display();
-    client.send(Out::Text(s.hub.hello()));
+    let hello = s.hub.hello();
     if let Some(c) = s.hub.cursor.lock().clone() {
         client.send(Out::Bin(c));
     }
-    // Only switch formats after this viewer opts in. Older viewers receive
-    // whole PNGs and can still send them to a newer host.
-    let chunks = Arc::new(AtomicBool::new(false));
-    let split_images = chunks.clone();
-    let writer = tokio::spawn(async move {
-        let dbg = std::env::var("VOXL_DEBUG_MARKER").is_ok();
-        'writer: while let Some(m) = rx.recv().await {
-            let t = Instant::now();
-            let big = matches!(&m, Out::Bin(b) if b.len() > 2000);
-            let msg = match m {
-                Out::Bin(b)
-                    if b.first() == Some(&0x04)
-                        && b.len() > CLIP_PART + 1
-                        && split_images.load(Ordering::Relaxed) =>
-                {
-                    // Keep parts consecutive so a later clipboard update cannot
-                    // overtake the PNG. The original type marks its final part.
-                    let mut parts = b[1..].chunks(CLIP_PART).peekable();
-                    while let Some(part) = parts.next() {
-                        let mut packet = Vec::with_capacity(part.len() + 1);
-                        packet.push(if parts.peek().is_some() { 0x05 } else { 0x04 });
-                        packet.extend_from_slice(part);
-                        if sink.send(Message::Binary(packet.into())).await.is_err() {
-                            break 'writer;
-                        }
-                    }
-                    continue;
-                }
-                Out::Bin(b) => Message::Binary(b),
-                Out::Text(t) => Message::Text(t.into()),
-            };
-            if sink.send(msg).await.is_err() {
-                break;
-            }
-            if dbg && big {
-                log::info!(
-                    "ws send took {} us (queued {})",
-                    t.elapsed().as_micros(),
-                    rx.len()
-                );
-            }
-        }
-    });
+    let writer = tokio::spawn(outgoing.run(sink, hello));
     let mut iv = tokio::time::interval(Duration::from_millis(500));
     iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut rtts: std::collections::VecDeque<u32> = Default::default();
@@ -362,7 +325,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             _ = iv.tick() => {
                 // Release input and media on a half-open connection. Legacy clients
                 // which never answer pings may legitimately be idle.
-                let chunked = chunks.load(Ordering::Relaxed);
+                let chunked = *chunks.borrow() != 0;
                 let timeout = if chunked { 12 } else { 60 };
                 if (chunked || !rtts.is_empty()) && last_traffic.elapsed() > Duration::from_secs(timeout) {
                     break;
@@ -383,7 +346,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         match msg {
             // A viewer can opt into chunked downloads even in read-only mode.
             // It repeats the acknowledgement as each download part arrives.
-            Message::Text(t) if t == "cc" => chunks.store(true, Ordering::Relaxed),
+            Message::Text(t) if t == "cc" => chunks.send_modify(|n| *n += 1),
             Message::Text(t) => handle_text(&s, &client, t.as_str(), &mut rtts),
             // Every binary message from a viewer acts on the desktop (clipboard images,
             // microphone audio, camera frames), so a read-only viewer's are all dropped.
@@ -403,6 +366,9 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                         InputEvent::Clipboard(crate::desktop::ClipContent::Image(png)),
                     );
                 }
+            }
+            Message::Binary(b) if b.first() == Some(&crate::voice::TIMED) => {
+                crate::voice::fallback(&s, client.id, b.slice(1..));
             }
             // 0x12: microphone Opus packet, 0x13: microphone PCM (s16le mono 48 kHz).
             Message::Binary(b) if matches!(b.first(), Some(0x12 | 0x13)) && b.len() > 1 => {
@@ -425,15 +391,10 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             _ => {}
         }
     }
-    client.voice.lock().take();
     writer.abort();
     send_input(&s.hub, &client, InputEvent::ReleaseAll);
-    if let Some(tx) = &s.mic {
-        let _ = tx.send(crate::mic::MicMsg::Stop(client.id));
-    }
-    if let Some(cam) = &s.camera {
-        cam.stop(client.id);
-    }
+    Device::Mic.stop(&s, client.id);
+    Device::Camera.stop(&s, client.id);
     s.hub.remove_client(client.id);
     log::info!("client {} disconnected", client.id);
 }
@@ -539,28 +500,20 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             s.hub.wake();
         }
         "au" => c.audio.store(rest == "1" && s.audio, Ordering::Relaxed),
-        "mi" => {
-            if let Some(tx) = &s.mic {
-                c.voice.lock().take();
-                let _ = tx.send(if rest == "1" {
-                    crate::mic::MicMsg::Start(c.id)
-                } else {
-                    crate::mic::MicMsg::Stop(c.id)
-                });
-                if rest == "1" {
-                    crate::voice::offer(c);
-                }
+        "mi" | "ca" => {
+            let device = if cmd == "mi" {
+                Device::Mic
+            } else {
+                Device::Camera
+            };
+            if rest == "1" {
+                device.offer(s, c, false);
+            } else {
+                device.stop(s, c.id);
             }
         }
-        "ca" => {
-            if let Some(cam) = &s.camera {
-                if rest == "1" {
-                    cam.start(c.id);
-                } else {
-                    cam.stop(c.id);
-                }
-            }
-        }
+        "vr" => Device::Mic.offer(s, c, true),
+        "cr" => Device::Camera.offer(s, c, true),
         // sz,w,h: the desktop size this client's window wants (dynamic resolution).
         // The latest request wins; the video thread clamps it and applies it.
         "sz" if s.resize => {
@@ -625,6 +578,8 @@ mod tests {
         "au,1",
         "mi,1",
         "ca,1",
+        "vr",
+        "cr",
         "sz,640,480",
         "kf",
         "po,1",
@@ -734,6 +689,137 @@ mod tests {
         .await
         .unwrap();
         server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn camera_grant_is_scoped_to_one_device_owner_and_share() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            connect_async, tungstenite::Message as Wire, MaybeTlsStream, WebSocketStream,
+        };
+        type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+        async fn grant(ws: &mut Socket, command: &str, kind: &str) -> Wire {
+            ws.send(Wire::Text(command.to_owned().into()))
+                .await
+                .unwrap();
+            loop {
+                let msg = ws.next().await.unwrap().unwrap();
+                let data: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if data["t"] == kind {
+                    return Wire::Text(data["key"].as_str().unwrap().to_owned().into());
+                }
+            }
+        }
+        async fn attach(url: &str, key: Wire, accepted: bool) -> Socket {
+            let (mut socket, _) = connect_async(url).await.unwrap();
+            socket.send(key).await.unwrap();
+            let ready = matches!(socket.next().await, Some(Ok(Wire::Text(s))) if s == "ready");
+            assert_eq!(ready, accepted);
+            socket
+        }
+        let Fixture {
+            state, camera, mic, ..
+        } = fixture(false);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(tcp, router(state)).await.unwrap();
+        });
+        let cam = format!("ws://{addr}/camera");
+        let voice = format!("ws://{addr}/voice");
+        let desktop = format!("ws://{addr}/ws");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut ws, _) = connect_async(&desktop).await.unwrap();
+            let first = grant(&mut ws, "ca,1", "webcam").await;
+            let owner = camera.owner().unwrap();
+            attach(&voice, first.clone(), false).await;
+            let mut old = attach(&cam, first.clone(), true).await;
+            attach(&cam, first, false).await;
+            let frame = Wire::Binary(vec![0, 0, 0, 1, 0x14, 1, 0, 0, 0, 1, 42].into());
+            old.send(frame.clone()).await.unwrap();
+            assert_eq!(old.next().await.unwrap().unwrap().to_text().unwrap(), "1,0");
+            // A timed camera frame on /ws must reach the extension, with
+            // only the transport prefix removed. A late dedicated copy loses.
+            let mut output = camera.watch_camera();
+            let fallback = vec![0x16, 0, 0, 0, 2, 0x14, 1, 0, 0, 0, 2, 43];
+            ws.send(Wire::Binary(fallback.clone().into()))
+                .await
+                .unwrap();
+            assert_eq!(output.recv().await.unwrap().to_text().unwrap(), {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                STANDARD.encode(&fallback[5..])
+            });
+            let key = grant(&mut ws, "cr", "webcam").await;
+            let mut renewed = attach(&cam, key, true).await;
+            renewed.send(frame.clone()).await.unwrap();
+            assert_eq!(
+                renewed.next().await.unwrap().unwrap().to_text().unwrap(),
+                "1,1"
+            );
+            assert!(output.try_recv().is_err());
+            old.send(frame.clone()).await.unwrap();
+            assert!(!matches!(old.next().await, Some(Ok(Wire::Text(_)))));
+            assert_eq!(camera.owner(), Some(owner));
+            let (mut other, _) = connect_async(&desktop).await.unwrap();
+            let second = grant(&mut other, "ca,1", "webcam").await;
+            let new_owner = camera.owner().unwrap();
+            assert_ne!(owner, new_owner);
+            // An obsolete retry or stop cannot revoke the new owner's grant.
+            ws.send(Wire::Text("cr".into())).await.unwrap();
+            ws.send(Wire::Text("ca,0".into())).await.unwrap();
+            let _ = grant(&mut ws, "mi,1", "voice").await;
+            assert_eq!(camera.owner(), Some(new_owner));
+            let mut current = attach(&cam, second, true).await;
+            renewed.send(frame.clone()).await.unwrap();
+            assert!(!matches!(renewed.next().await, Some(Ok(Wire::Text(_)))));
+            current.send(frame.clone()).await.unwrap();
+            assert_eq!(
+                current.next().await.unwrap().unwrap().to_text().unwrap(),
+                "1,0"
+            );
+            other.close(None).await.unwrap();
+            while camera.owner().is_some() {
+                tokio::task::yield_now().await;
+            }
+            current.send(frame).await.unwrap();
+            assert!(!matches!(current.next().await, Some(Ok(Wire::Text(_)))));
+            assert_eq!(mic.try_iter().count(), 1);
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn renew_preserves_audio_order_and_cannot_start_or_revive_a_share() {
+        use crate::mic::MicMsg;
+        let Fixture { state, mic, .. } = fixture(false);
+        let (tx, mut messages) = mpsc::unbounded_channel();
+        let c = state.hub.add_client(tx);
+        let command = |text| handle_text(&state, &c, text, &mut Default::default());
+        command("vr");
+        assert!(messages.try_recv().is_err());
+        command("mi,1");
+        command("vr");
+        assert!(matches!(mic.try_recv(), Ok(MicMsg::Start(_))));
+        assert!(messages.try_recv().is_ok());
+        assert!(messages.try_recv().is_ok());
+        let send = |stamp| {
+            crate::voice::fallback(&state, c.id, Bytes::from(vec![0, 0, 0, stamp, 0x12, stamp]))
+        };
+        send(22);
+        command("vr");
+        send(21);
+        assert!(matches!(mic.try_recv(),Ok(MicMsg::Opus(_,b)) if b[..]==[22]));
+        assert!(mic.try_recv().is_err());
+        command("mi,0");
+        command("vr");
+        send(23);
+        assert!(matches!(mic.try_recv(), Ok(MicMsg::Stop(_))));
+        assert!(mic.try_recv().is_err());
+        assert!(messages.try_recv().is_ok());
+        assert!(messages.try_recv().is_err());
     }
 
     /// Sends every command to a server that has input, a microphone, a camera

@@ -268,13 +268,11 @@
 		if (!writer || event.source !== window || event.origin !== location.origin)
 			return;
 		const frame = event.data?.voxlMicFrame;
-		if (
-			typeof frame !== 'string' ||
-			frame.length !== (samples * 8) / 3 ||
-			Date.now() - event.data.voxlReceived > 120 ||
-			writer.desiredSize <= 0
-		)
-			return;
+		if (typeof frame !== 'string' || frame.length !== (samples * 8) / 3) return;
+		const at = event.data.voxlReceived;
+		if (!Number.isFinite(at) || writer.desiredSize <= 0) return;
+		const age = Math.max(0, Date.now() - at);
+		if (age > 120) return;
 		let bytes;
 		try {
 			bytes = decodeBytes(frame);
@@ -282,12 +280,16 @@
 			return;
 		}
 		if (bytes.length !== samples * 2) return;
-		lastAudio = performance.now();
-		// Nominal 20 ms cadence, but resync after pauses instead of replaying
-		// a burst of obsolete samples or advancing a frozen synthetic clock.
-		const now = Math.round(lastAudio * 1000);
-		if (!timestamp || now - timestamp > 60000) timestamp = now;
-		if (timestamp - now > 60000) return;
+		// Anchor a restart to when the extension received the packet. After a
+		// busy page recovers, several fresh frames can arrive in one turn.
+		// Anchoring the oldest one to "now" would push the newest past the
+		// lead limit. Keep a monotonic 20 ms cadence and the existing cap.
+		const now = performance.now();
+		const received = Math.round(Math.max(0, now - age) * 1000);
+		if (!timestamp || now * 1000 - timestamp > 60000)
+			timestamp = Math.max(timestamp, received);
+		if (timestamp - now * 1000 > 60000) return;
+		lastAudio = now;
 		const audio = new AudioData({
 			format: 's16',
 			sampleRate: rate,

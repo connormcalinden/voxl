@@ -174,6 +174,7 @@ mod tests {
             "/index.html",
             "/ws",
             "/voice",
+            "/camera",
             "/screenshot",
             "/files/list?path=",
             "/wait?idle=500",

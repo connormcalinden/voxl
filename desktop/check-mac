@@ -21,7 +21,7 @@ ext="$temp/Library/Application Support/voxl/camera-extension"
 for f in manifest.json pairing.json camera.js bridge.js worker.js; do
   test -s "$ext/$f" || { echo "Extension missing $f" >&2; exit 1; }
 done
-grep -qF '"version": "1.3.0"' "$ext/manifest.json"
+grep -qF '"version": "1.4.0"' "$ext/manifest.json"
 cp "$ext/pairing.json" "$temp/original"
 ./setup-camera files >/dev/null
 cmp "$temp/original" "$ext/pairing.json"

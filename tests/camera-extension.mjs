@@ -67,6 +67,21 @@ try {
 		),
 		false
 	);
+	// Only observe sockets created after the main viewer has connected.
+	// Stop both media sockets below without interrupting the desktop.
+	const worker = viewer
+		.workers()
+		.find((w) => new URL(w.url()).pathname === '/worker.js');
+	assert.ok(worker);
+	await worker.evaluate(() => {
+		self.sockets = new Map();
+		self.WebSocket = class extends WebSocket {
+			constructor(url, ...args) {
+				super(url, ...args);
+				self.sockets.set(new URL(url).pathname, this);
+			}
+		};
+	});
 	await click();
 	await viewer.waitForFunction(() =>
 		document.getElementById('cam-btn').title.includes('no app')
@@ -179,7 +194,53 @@ try {
 	await viewer.waitForFunction(
 		() => window.voxlStats.voiceReady && window.voxlStats.voiceRtt != null
 	);
-	console.log('Dedicated voice socket and round-trip measurements passed');
+	await viewer.waitForFunction(() => window.voxlStats.cameraReady);
+	console.log('Dedicated voice and camera sockets and voice RTT passed');
+	await worker.evaluate(async () => {
+		const paths = ['/voice', '/camera'];
+		const old = paths.map((path) => self.sockets.get(path));
+		for (const socket of old) socket.close();
+		const deadline = performance.now() + 9000;
+		while (
+			!paths.every((path, i) => {
+				const socket = self.sockets.get(path);
+				return (
+					socket && socket !== old[i] && socket.readyState === WebSocket.OPEN
+				);
+			})
+		) {
+			if (performance.now() > deadline)
+				throw new Error('Media sockets did not reconnect');
+			// oxlint-disable-next-line no-await-in-loop
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		}
+	});
+	// Wait for a new stats sample after the new handshakes. A frozen last
+	// camera frame or an old voiceReady flag cannot satisfy this test.
+	await viewer.evaluate(() => {
+		window.voxlStats = {};
+	});
+	await viewer.waitForFunction(
+		() =>
+			window.voxlStats.voiceReady &&
+			window.voxlStats.voiceRtt != null &&
+			window.voxlStats.cameraReady
+	);
+	const resumed = await meet.evaluate(() => ({
+		audible: window.audible,
+		frames: document.querySelector('video').getVideoPlaybackQuality()
+			.totalVideoFrames,
+	}));
+	await meet.waitForFunction(
+		(prev) =>
+			window.audible > prev.audible &&
+			document.querySelector('video').getVideoPlaybackQuality()
+				.totalVideoFrames >
+				prev.frames + 2,
+		resumed
+	);
+	await live();
+	console.log('Voice and camera recovered without restarting sharing');
 	// Optional sustained test with fake microphone pulses and a live camera.
 	if (process.env.VOXL_SOAK) {
 		let maxRtt = 0;
@@ -213,6 +274,42 @@ try {
 			maxRtt,
 			'ms'
 		);
+		// Shift both running paths, after capture timestamps are assigned.
+		// Exercise the real host clock, ACKs, keyframe requests and decoder
+		// together. The original failure never recovered without a toggle.
+		await worker.evaluate(() => {
+			for (const path of ['/voice', '/camera']) {
+				const socket = self.sockets.get(path);
+				const send = socket.send.bind(socket);
+				socket.send = (packet) => {
+					setTimeout(() => {
+						if (socket.readyState === WebSocket.OPEN) send(packet);
+					}, 250);
+				};
+			}
+		});
+		await viewer.waitForFunction(() => window.voxlStats.voiceRtt >= 240);
+		await viewer.waitForTimeout(3000);
+		const progress = () =>
+			meet.evaluate(() => ({
+				frames: document.querySelector('video').getVideoPlaybackQuality()
+					.totalVideoFrames,
+				audible: window.audible,
+				time: performance.now(),
+			}));
+		const before = await progress();
+		await viewer.waitForTimeout(3000);
+		const after = await progress();
+		const stats = await viewer.evaluate(() => window.voxlStats);
+		const fps =
+			((after.frames - before.frames) * 1000) / (after.time - before.time);
+		assert.ok(stats.cameraReady && stats.voiceReady && stats.voiceRtt >= 240);
+		assert.ok(after.audible > before.audible, 'Voice did not recover');
+		assert.ok(fps >= 10, 'Camera remained stalled at ' + fps + ' fps');
+		console.log(
+			'Voice and video recovered after +250 ms, measured FPS',
+			fps.toFixed(1)
+		);
 	}
 	await viewer.waitForFunction(() =>
 		document.getElementById('mic-state').textContent.includes('In use')
@@ -237,8 +334,22 @@ try {
 	await viewer.waitForFunction(() =>
 		document.getElementById('cam-btn').title.includes('no app')
 	);
+	// Outlast both the server idle timeout and the viewer ACK watchdog.
+	await worker.evaluate(() => {
+		self.idleCamera = self.sockets.get('/camera');
+	});
+	await viewer.waitForTimeout(4700);
 	await start();
 	await live();
+	await viewer.waitForTimeout(800);
+	assert.ok(
+		await worker.evaluate(
+			() =>
+				self.idleCamera === self.sockets.get('/camera') &&
+				self.idleCamera.readyState === WebSocket.OPEN
+		)
+	);
+	console.log('Idle camera resumed on the same dedicated socket');
 	await meet.waitForFunction(() => window.audible > 3);
 	// Keep capturing while Meet's main thread is stalled. On recovery,
 	// discard the old burst and continue receiving real audio and video.

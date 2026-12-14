@@ -21,10 +21,9 @@ pub struct Inflight {
 
 pub struct Client {
     pub id: u64,
-    pub tx: mpsc::UnboundedSender<Out>,
+    deliver: Box<dyn Fn(Out) + Send + Sync>,
     pub video: AtomicBool,
     pub audio: AtomicBool,
-    pub(crate) voice: Mutex<Option<crate::voice::Ticket>>,
     pub inflight: Mutex<VecDeque<Inflight>>,
     /// Smoothed min RTT (ms), from pings.
     pub min_rtt_ms: AtomicU32,
@@ -52,7 +51,7 @@ pub struct RateEst {
 
 impl Client {
     pub fn send(&self, m: Out) {
-        let _ = self.tx.send(m);
+        (self.deliver)(m);
     }
 
     pub fn on_ack(&self, id: u32) {
@@ -236,6 +235,8 @@ pub struct Stats {
 }
 
 pub struct Hub {
+    pub(crate) voice: crate::voice::Share,
+    pub(crate) webcam: crate::voice::Share,
     #[cfg(target_os = "macos")]
     pub display_req: Mutex<Option<crate::mac::DisplayRequest>>,
     /// Connections older than this may no longer inject input after a display switch.
@@ -271,6 +272,8 @@ pub struct Hub {
 impl Hub {
     pub fn new() -> Arc<Self> {
         Arc::new(Hub {
+            voice: Default::default(),
+            webcam: Default::default(),
             #[cfg(target_os = "macos")]
             display_req: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -302,13 +305,20 @@ impl Hub {
         self.waker.drain();
     }
 
+    /// Local consumers such as the recorder always see a single ordered stream.
     pub fn add_client(&self, tx: mpsc::UnboundedSender<Out>) -> Arc<Client> {
+        self.subscribe(move |m| {
+            let _ = tx.send(m);
+        })
+    }
+
+    /// Producers must never block on a slow socket.
+    pub fn subscribe(&self, deliver: impl Fn(Out) + Send + Sync + 'static) -> Arc<Client> {
         let c = Arc::new(Client {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
-            tx,
+            deliver: Box::new(deliver),
             video: AtomicBool::new(false),
             audio: AtomicBool::new(false),
-            voice: Mutex::new(None),
             inflight: Mutex::new(VecDeque::new()),
             min_rtt_ms: AtomicU32::new(0),
             delivered: Mutex::new(RateEst {
@@ -348,6 +358,7 @@ impl Hub {
         m.insert("t".into(), "hello".into());
         m.insert("viewer".into(), env!("VOXL_VIEWER").into());
         m.insert("clipChunks".into(), true.into());
+        m.insert("mediaUplinks".into(), true.into());
         m.insert("w".into(), self.width.load(Ordering::Relaxed).into());
         m.insert("h".into(), self.height.load(Ordering::Relaxed).into());
         m.insert("stripes".into(), serde_json::json!(*self.stripes.lock()));
