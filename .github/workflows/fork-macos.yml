@@ -1,58 +1,71 @@
-name: Fork macOS binaries
-
+name: Apple Silicon cross-build
 on:
   push:
-    branches: [build/macos]
-  workflow_dispatch:
+    branches: [build/macos-arm64]
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  cross:
     if: github.repository == 'connormcalinden/voxl'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15-intel
     timeout-minutes: 40
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '12'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Prepare build dependencies
+          ref: 39e24b22ca15bb7949d50ac3e92b03a35543c0be
+      - name: Prepare Apple Silicon target and codec libraries
         shell: bash
         run: |
           set -euo pipefail
-          test "$(uname -m)" = "${{ matrix.arch }}"
-          brew install x264 opus pkgconf esbuild
-          rustup toolchain install stable --profile minimal
-      - name: Compile Voxl
-        run: cargo +stable build --locked --release
-      - name: Check the microphone, camera and extension installer
+          brew install pkgconf esbuild
+          rustup target add aarch64-apple-darwin
+          # Homebrew arm64_sequoia bottles for linking against native Homebrew.
+          mkdir -p "$RUNNER_TEMP/arm-libs"
+          cd "$RUNNER_TEMP/arm-libs"
+          fetch_lib() {
+            local formula=$1 checksum=$2
+            curl -fsSL --retry 3 -H 'Authorization: Bearer QQ==' \
+              "https://ghcr.io/v2/homebrew/core/$formula/blobs/sha256:$checksum" -o "$formula.tgz"
+            echo "$checksum  $formula.tgz" | shasum -a 256 -c -
+            tar -xzf "$formula.tgz"
+            local lib
+            for lib in "$formula"/*/lib/lib*.dylib; do
+              if [ -L "$lib" ]; then continue; fi
+              chmod u+w "$lib"
+              install_name_tool -id "/opt/homebrew/opt/$formula/lib/$(basename "$lib")" "$lib"
+            done
+            chmod u+w "$formula"/*/lib/pkgconfig/*.pc
+            sed -i '' "s|@@HOMEBREW_CELLAR@@|$PWD|g" "$formula"/*/lib/pkgconfig/*.pc
+          }
+          fetch_lib x264 a613d44ead5d3999270970f41283eadfad8001061faf063945def6b8fb5145f4
+          fetch_lib opus 85d6f1e885117016478e468f92033f648d9bab05210708fe195cacefe5be8266
+      - name: Cross-compile and check Apple Silicon dependencies
         shell: bash
         run: |
           set -euo pipefail
+          export PKG_CONFIG_ALLOW_CROSS=1
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/arm-libs/x264/r3222/lib/pkgconfig:$RUNNER_TEMP/arm-libs/opus/1.6.1/lib/pkgconfig"
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_darwin="-isysroot $SDKROOT"
+          cargo build --release --locked --target aarch64-apple-darwin
           mkdir dist
-          cp target/release/voxl dist/
+          cp target/aarch64-apple-darwin/release/voxl dist/
+          lipo -verify_arch arm64 dist/voxl
           otool -L dist/voxl
-          dist/voxl --version
-          dist/voxl --help | grep -F -- --microphone-extension
-          HOME="$RUNNER_TEMP/voxl-test" dist/voxl --install-camera-extension=files
-          test -s "$RUNNER_TEMP/voxl-test/Library/Application Support/voxl/camera-extension/manifest.json"
+          otool -L dist/voxl | grep /opt/homebrew/opt/x264/
+          otool -L dist/voxl | grep /opt/homebrew/opt/opus/
+          codesign --verify dist/voxl
           shasum -a 256 dist/voxl
       - uses: actions/upload-artifact@v4
         with:
-          name: voxl-macos-${{ matrix.arch }}
+          name: voxl-macos-arm64
           path: dist/voxl
           if-no-files-found: error
