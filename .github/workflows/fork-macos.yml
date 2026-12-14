@@ -1,0 +1,54 @@
+name: Fork macOS binaries
+
+on:
+  push:
+    branches: [build/macos]
+    paths: [.github/workflows/fork-macos.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'connormcalinden/voxl'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and check Voxl
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          brew install x264 opus pkgconf esbuild
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release
+          mkdir dist
+          cp target/release/voxl dist/
+          otool -L dist/voxl
+          dist/voxl --version
+          dist/voxl --help | grep -F -- --microphone-enabled
+          HOME="$RUNNER_TEMP/voxl-test" dist/voxl --install-camera-extension=files
+          test -s "$RUNNER_TEMP/voxl-test/Library/Application Support/voxl/camera-extension/manifest.json"
+          shasum -a 256 dist/voxl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxl-macos-${{ matrix.arch }}
+          path: dist/voxl
+          if-no-files-found: error
