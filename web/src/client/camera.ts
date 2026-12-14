@@ -71,7 +71,11 @@ function parseAvcC(d: Uint8Array): AvcC | null {
 }
 
 /** Length-prefixed NAL units -> Annex B, with the SPS and PPS before a keyframe. */
-function toAnnexB(d: Uint8Array, avc: AvcC, key: boolean): Uint8Array {
+function toAnnexB(
+	d: Uint8Array,
+	avc: AvcC,
+	key: boolean
+): Uint8Array<ArrayBuffer> {
 	const units: Uint8Array[] = key ? [...avc.params] : [];
 	for (let i = 0; i + avc.lengthSize <= d.length;) {
 		let len = 0;
@@ -121,9 +125,9 @@ export function createCamera(app: App) {
 		const desc = meta?.decoderConfig?.description;
 		if (desc)
 			avc = parseAvcC(
-				desc instanceof ArrayBuffer
-					? new Uint8Array(desc)
-					: new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
+				ArrayBuffer.isView(desc)
+					? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
+					: new Uint8Array(desc)
 			);
 		if (!on || !want) return;
 		let data = new Uint8Array(chunk.byteLength);
