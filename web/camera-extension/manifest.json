@@ -1,0 +1,26 @@
+{
+	"manifest_version": 3,
+	"name": "Voxl Camera for Google Meet",
+	"version": "1.0.0",
+	"description": "Use a webcam shared by a Voxl viewer as a camera in Google Meet.",
+	"minimum_chrome_version": "116",
+	"background": { "service_worker": "worker.js" },
+	"host_permissions": ["http://127.0.0.1/*"],
+	"content_security_policy": {
+		"extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' ws://127.0.0.1:16902"
+	},
+	"content_scripts": [
+		{
+			"matches": ["https://meet.google.com/*"],
+			"run_at": "document_start",
+			"world": "ISOLATED",
+			"js": ["bridge.js"]
+		},
+		{
+			"matches": ["https://meet.google.com/*"],
+			"run_at": "document_start",
+			"world": "MAIN",
+			"js": ["camera.js"]
+		}
+	]
+}

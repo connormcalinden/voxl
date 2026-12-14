@@ -365,13 +365,15 @@
 			#kb-btn,
 			#tp-btn,
 			#files-btn,
-			#mic-btn {
+			#mic-btn,
+			#cam-btn {
 				display: none !important;
 			}
 			#tools.touch #kb-btn,
 			#tools.touch #tp-btn,
 			#tools.files #files-btn,
-			#tools.mic #mic-btn {
+			#tools.mic #mic-btn,
+			#tools.cam #cam-btn {
 				display: inline-grid !important;
 			}
 			/* Read-only: nothing on the desktop accepts what the keyboard or trackpad would send. */
@@ -383,27 +385,36 @@
 			#tp-btn.on:hover {
 				background: var(--state-pressed);
 			}
-			/* While the microphone is live the toolbar stays up as a recording indicator. */
-			#tools.mic-on {
+			/* While the microphone or camera is live the toolbar stays up as a recording indicator. */
+			#tools.mic-on,
+			#tools.cam-on {
 				opacity: 1;
 				pointer-events: auto;
 			}
 			#mic-btn .on,
-			#mic-btn.on .off {
+			#mic-btn.on .off,
+			#cam-btn .on,
+			#cam-btn.on .off {
 				display: none;
 			}
-			#mic-btn.on .on {
+			#mic-btn.on .on,
+			#cam-btn.on .on {
 				display: block;
 			}
 			#mic-btn.on,
-			#mic-btn.on:hover {
+			#mic-btn.on:hover,
+			#cam-btn.on,
+			#cam-btn.on:hover {
 				background: color-mix(in srgb, var(--negative) 18%, transparent);
 			}
 			#mic-btn.on svg.i,
-			#mic-btn.on:hover svg.i {
+			#mic-btn.on:hover svg.i,
+			#cam-btn.on svg.i,
+			#cam-btn.on:hover svg.i {
 				color: var(--negative);
 			}
-			#mic-btn.err svg.i {
+			#mic-btn.err svg.i,
+			#cam-btn.err svg.i {
 				color: var(--negative);
 			}
 
@@ -910,6 +921,29 @@
 				><svg class="i off" viewBox="0 0 24 24" fill="none">
 					<path
 						d="M12 21V19M12 19C8.32179 19 6.14683 16.7451 5.01434 15M12 19C14.2282 19 15.9048 18.1725 17.1321 17.1321M9.51896 3.86222C10.2008 3.32235 11.0628 3 12 3C14.2092 3 16 4.79086 16 7V10.3433M3 3L8.00001 8.00001M8.00001 8.00001V11C8.00001 13.2091 9.79087 15 12 15C12.8492 15 13.6365 14.7354 14.2841 14.2841M8.00001 8.00001L14.2841 14.2841M14.2841 14.2841L17.1321 17.1321M17.1321 17.1321L21 21"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+				</svg>
+			</button>
+			<button
+				id="cam-btn"
+				class="ib"
+				type="button"
+				title="Turn camera on"
+				aria-label="Camera"
+				aria-pressed="false">
+				<svg class="i on" viewBox="0 0 24 24" fill="none">
+					<path
+						d="M16 10L20.5 7.5C21.1667 7.12963 22 7.61177 22 8.37441V15.6256C22 16.3882 21.1667 16.8704 20.5 16.5L16 14M5 18H13C14.6569 18 16 16.6569 16 15V9C16 7.34315 14.6569 6 13 6H5C3.34315 6 2 7.34315 2 9V15C2 16.6569 3.34315 18 5 18Z"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" /></svg
+				><svg class="i off" viewBox="0 0 24 24" fill="none">
+					<path
+						d="M16 10L20.5 7.5C21.1667 7.12963 22 7.61177 22 8.37441V15.6256C22 16.3882 21.1667 16.8704 20.5 16.5L16 14M16 12V9C16 7.34315 14.6569 6 13 6H10M5.5 6H5C3.34315 6 2 7.34315 2 9V15C2 16.6569 3.34315 18 5 18H13C14.0249 18 14.9297 17.4861 15.4708 16.7019M3 3L21 21"
 						stroke="currentColor"
 						stroke-width="2"
 						stroke-linecap="round"

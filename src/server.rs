@@ -18,12 +18,15 @@ use tokio::sync::mpsc;
 #[derive(Clone)]
 pub struct AppState {
     pub hub: Arc<Hub>,
+    /// The desktop backend; file drop into apps (file_drop.rs) needs X11.
     #[cfg(target_os = "linux")]
-    pub display: Option<String>,
+    pub backend: crate::backend::Backend,
     pub audio: bool,
     pub epoch: Instant,
     pub files: Arc<crate::files::Files>,
     pub mic: Option<std::sync::mpsc::Sender<crate::mic::MicMsg>>,
+    /// A browser relay or a native camera output.
+    pub camera: Option<Arc<dyn crate::webcam::Camera>>,
     /// Resizing was enabled; hub.resize_max tracks the current display's capability.
     pub resize: bool,
     /// Viewers only watch: input, clipboard writes and the microphone are refused (--read-only).
@@ -277,7 +280,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         match msg {
             Message::Text(t) => handle_text(&s, &client, t.as_str(), &mut rtts),
             // Every binary message from a viewer acts on the desktop (clipboard images,
-            // microphone audio), so a read-only viewer's are all dropped.
+            // microphone audio, camera frames), so a read-only viewer's are all dropped.
             Message::Binary(_) if s.read_only => {}
             // 0x11: clipboard image (PNG) pasted on the client.
             Message::Binary(b) if b.first() == Some(&0x11) && b.len() > 1 => {
@@ -298,6 +301,12 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                     });
                 }
             }
+            // 0x14: camera frame (flags, sequence number, H.264), see webcam.rs.
+            Message::Binary(b) if b.first() == Some(&crate::webcam::MSG_FRAME) => {
+                if let Some(cam) = &s.camera {
+                    cam.frame(client.id, b);
+                }
+            }
             Message::Close(_) => break,
             _ => {}
         }
@@ -307,6 +316,9 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     send_input(&s.hub, &client, InputEvent::ReleaseAll);
     if let Some(tx) = &s.mic {
         let _ = tx.send(crate::mic::MicMsg::Stop(client.id));
+    }
+    if let Some(cam) = &s.camera {
+        cam.stop(client.id);
     }
     s.hub.remove_client(client.id);
     log::info!("client {} disconnected", client.id);
@@ -331,7 +343,7 @@ fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
 
 /// Commands a --read-only viewer may send: acks, video and audio on/off, keyframe
 /// requests and ping replies. Everything else acts on the desktop (input, clipboard,
-/// microphone, resizing) and is dropped. The web client keeps the same list.
+/// microphone, camera, resizing) and is dropped. The web client keeps the same list.
 const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po"];
 
 fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collections::VecDeque<u32>) {
@@ -422,6 +434,15 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 });
             }
         }
+        "ca" => {
+            if let Some(cam) = &s.camera {
+                if rest == "1" {
+                    cam.start(c.id);
+                } else {
+                    cam.stop(c.id);
+                }
+            }
+        }
         // sz,w,h: the desktop size this client's window wants (dynamic resolution).
         // The latest request wins; the video thread clamps it and applies it.
         "sz" if s.resize => {
@@ -485,15 +506,17 @@ mod tests {
         "v,1",
         "au,1",
         "mi,1",
+        "ca,1",
         "sz,640,480",
         "kf",
         "po,1",
         "ds,4294967295",
     ];
 
-    /// Sends every command to a server that has input, a microphone and resizing wired
-    /// up, and returns (input events, microphone messages, a resize was asked for).
-    fn drive(read_only: bool) -> (usize, usize, bool) {
+    /// Sends every command to a server that has input, a microphone, a camera
+    /// and resizing wired up, and returns (input events, microphone messages, a
+    /// resize was asked for, camera messages).
+    fn drive(read_only: bool) -> (usize, usize, bool, usize) {
         let hub = Hub::new();
         hub.width.store(1280, Ordering::Relaxed);
         hub.height.store(800, Ordering::Relaxed);
@@ -501,10 +524,11 @@ mod tests {
         let (input_tx, input_rx) = std::sync::mpsc::channel();
         *hub.input.lock() = Some(input_tx);
         let (mic_tx, mic_rx) = std::sync::mpsc::channel();
+        let camera = crate::extension::Relay::new(hub.clone());
         let s = AppState {
             hub: hub.clone(),
             #[cfg(target_os = "linux")]
-            display: None,
+            backend: crate::backend::Backend::X11 { display: None },
             audio: true,
             epoch: Instant::now(),
             files: Arc::new(crate::files::Files {
@@ -517,6 +541,7 @@ mod tests {
                 max_upload_bytes: 0,
             }),
             mic: Some(mic_tx),
+            camera: Some(camera.clone()),
             resize: true,
             read_only,
             recorder: crate::record::Recorder::new(hub.clone(), Duration::from_secs(1)),
@@ -535,14 +560,16 @@ mod tests {
             input_rx.try_iter().count(),
             mic_rx.try_iter().count(),
             resized,
+            camera.owner().is_some() as usize,
         )
     }
 
     #[test]
     fn read_only_viewers_cannot_act_on_the_desktop() {
-        let (input, mic, resized) = drive(true);
+        let (input, mic, resized, camera) = drive(true);
         assert_eq!(input, 0, "input events from a read-only viewer");
         assert_eq!(mic, 0, "microphone messages from a read-only viewer");
+        assert_eq!(camera, 0, "camera messages from a read-only viewer");
         assert!(!resized, "a read-only viewer resized the desktop");
     }
 
@@ -550,9 +577,10 @@ mod tests {
     fn other_viewers_still_can() {
         // The same commands do reach the desktop without --read-only, so the test above
         // checks the guard rather than an unwired server.
-        let (input, mic, resized) = drive(false);
+        let (input, mic, resized, camera) = drive(false);
         assert!(input >= 9, "{input} input events");
         assert_eq!(mic, 1);
+        assert_eq!(camera, 1);
         assert!(resized);
     }
 

@@ -20,6 +20,11 @@ Server:
                                 ~/.config/voxl)
   --tls-cert, --tls-key         serve HTTPS with this PEM certificate chain and key
 
+Google Meet camera (Chrome, Brave or Edge on this desktop):
+  --install-camera-extension    unpack and open setup, then exit (optional value
+                                chrome, brave, edge or files for extraction only)
+  --camera-extension            relay a viewer's webcam to the extension (default false)
+
 Login:
   --enable-basic-auth           ask for a password (default true)
   --basic-auth-password         the password (default: $VOXL_PASSWORD, else one is
@@ -64,6 +69,37 @@ Desktop (the X11 display in $DISPLAY):
   --round-corners               corner radius for top-level windows (default 0)
   --round-windows               title:radius,... rounds windows with that title
 ";
+
+/// --camera-enabled and --camera-device, in a build that has them, listed after the
+/// microphone's flags.
+#[cfg(all(target_os = "linux", feature = "camera"))]
+const CAMERA: &str =
+    "  --camera-enabled              the browser's camera as a 'Voxl Camera' for apps on
+                                the desktop (default false; needs PipeWire)
+  --camera-device               write it to this v4l2loopback device, or auto,
+                                instead of PipeWire (default none)
+";
+#[cfg(all(test, not(all(target_os = "linux", feature = "camera"))))]
+const CAMERA: &str = "";
+
+/// The experimental portal backend's flags, in a build that has it.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+const PORTAL: &str = "
+A Wayland desktop through the XDG desktop portal (experimental):
+  --backend                     x11, portal or auto (default: $VOXL_BACKEND, else
+                                auto: portal on a Wayland session, unless --display
+                                or a $DISPLAY that isn't XWayland's points at X11)
+  --display                     with portal: the monitor to stream, by connector
+                                name (DP-1) or index from the left (default: all)
+  --show-cursor                 with portal: draw the cursor into the video
+                                (default: true with --read-only, else false)
+  With portal, voxl listens on 127.0.0.1 unless --addr says otherwise and asks the
+  desktop once for permission (the grant is kept in $XDG_STATE_HOME/voxl).
+  --enable-resize adds a virtual screen (KDE Plasma); without --audio-device-name,
+  audio is the default output's; --microphone-enabled adds a 'Voxl Microphone' input.
+";
+#[cfg(not(all(target_os = "linux", feature = "portal")))]
+const PORTAL: &str = "";
 
 #[cfg(target_os = "macos")]
 const DESKTOP: &str = "
@@ -129,6 +165,15 @@ Agents and scripts can use GET /screenshot, /record and /wait; see
 https://github.com/tembo/voxl#for-agents-and-scripts
 ";
 
+/// The desktop's flags, with the camera's after the microphone's where they apply.
+fn desktop() -> String {
+    #[cfg(all(target_os = "linux", feature = "camera"))]
+    if let Some(i) = DESKTOP.find("  --enable-resize") {
+        return format!("{}{CAMERA}{}", &DESKTOP[..i], &DESKTOP[i..]);
+    }
+    DESKTOP.to_string()
+}
+
 /// Which of the two the arguments ask for, if either. Help wins over version.
 #[derive(Debug, PartialEq)]
 enum Request {
@@ -158,8 +203,9 @@ pub fn print_if_asked(args: &[String]) -> bool {
                 "127.0.0.1"
             };
             print!(
-                "voxl {version}: low-latency desktop streaming for the browser.\n{}{DESKTOP}{FILES}",
-                USAGE.replace("ADDR_DEFAULT", addr)
+                "voxl {version}: low-latency desktop streaming for the browser.\n{}{}{PORTAL}{FILES}",
+                USAGE.replace("ADDR_DEFAULT", addr),
+                desktop()
             );
             true
         }
@@ -192,6 +238,19 @@ mod tests {
             request(&args(&["--version", "--help"])),
             Some(Request::Help)
         );
+    }
+
+    #[test]
+    fn camera_flag_is_listed_only_where_built() {
+        let built = cfg!(all(target_os = "linux", feature = "camera"));
+        let d = desktop();
+        assert_eq!(d.contains("--camera-enabled"), built);
+        assert_eq!(d.contains("--camera-device"), built);
+        assert_eq!(d.len(), DESKTOP.len() + CAMERA.len());
+        if built {
+            assert!(d.find("--microphone-fifo") < d.find("--camera-enabled"));
+            assert!(d.find("--camera-enabled") < d.find("--enable-resize"));
+        }
     }
 
     #[test]

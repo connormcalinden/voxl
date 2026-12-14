@@ -9,6 +9,14 @@ declare var MediaStreamTrackGenerator: {
 	new (init: { kind: 'video' | 'audio' }): MediaStreamTrackGenerator;
 };
 
+// Insertable streams for video (Chromium; Safari only in workers): read a camera track's
+// VideoFrames.
+declare var MediaStreamTrackProcessor: {
+	new (init: { track: MediaStreamTrack }): {
+		readonly readable: ReadableStream<VideoFrame>;
+	};
+};
+
 // Keyboard Lock (Chromium): capture reserved shortcuts in fullscreen.
 interface Keyboard {
 	lock(keyCodes?: string[]): Promise<void>;

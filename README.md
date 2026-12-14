@@ -110,6 +110,29 @@ cargo build --release
 On Linux, `--no-default-features` leaves out PulseAudio, and with it desktop audio: a
 voxl that can be linked statically (musl) and runs without PulseAudio's libraries.
 
+On Linux, `--features camera` adds `--camera-enabled`: a viewer can turn on their webcam
+in the page, and apps on the desktop (browsers, OBS) see it as a camera named "Voxl
+Camera", through PipeWire. It builds with libpipewire and libopenh264 (`nix-shell --arg
+withCamera true`) and needs a PipeWire session to run; without one, voxl says so once and
+runs without the camera.
+
+Browsers, Zoom and Discord open cameras through V4L2 unless told to use PipeWire. For
+them, `--camera-device /dev/video10` (or `auto`) writes the camera to a
+[v4l2loopback](https://github.com/v4l2loopback/v4l2loopback) device instead, which they
+list as an ordinary webcam. To make it a normal webcam for every app, create the device
+at boot:
+
+```
+# /etc/modprobe.d/v4l2loopback.conf
+options v4l2loopback devices=1 video_nr=10 card_label="Voxl Camera" exclusive_caps=1
+# /etc/modules-load.d/v4l2loopback.conf
+v4l2loopback
+```
+
+Chromium skips devices that also offer output, hence `exclusive_caps=1`; voxl keeps the
+device open while it runs so apps keep listing it. Apps that only read cameras through
+PipeWire (the camera portal) don't see it then.
+
 `nix-shell` and `default.nix` build x264 with the patches in
 [`patches/x264`](patches/x264) ([`x264.nix`](x264.nix)), which skip the work x264 does
 on macroblocks voxl's damage map marks unchanged: a frame where a small window changed
@@ -166,6 +189,9 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--audio-enabled`, `--audio-device-name`, `--audio-bitrate`    | `true`, `output.monitor`, `128000` | desktop audio                                                                                                     |
 | `--enable-resize`, `--resize-scale`                            | `false`, `1.5`                     | desktop follows the viewer's window; desktop pixels per CSS pixel                                                 |
 | `--microphone-enabled`, `--microphone-fifo`                    | `false`, `/tmp/voxl-mic.fifo`      | browser microphone into the FIFO a PulseAudio pipe source reads                                                   |
+| `--install-camera-extension`                                   | off                                | unpack the bundled Google Meet extension and open setup, then exit                                                |
+| `--camera-extension`                                           | `false`                            | make the viewer's webcam available to the Meet extension on macOS, Windows or Linux                               |
+| `--camera-enabled`, `--camera-device`                          | `false`, none                      | browser camera as a "Voxl Camera" for desktop apps (Linux, `camera` builds): PipeWire or a v4l2loopback device    |
 | `--round-corners`                                              | `0` (off)                          | corner radius in pixels for top-level windows                                                                     |
 | `--round-windows`                                              | none                               | `title:radius,...` rounds windows with that title, docks included                                                 |
 | `--adaptive-threads`                                           | `false`                            | encode on one thread, fanning out only under sustained heavy motion                                               |
@@ -182,6 +208,45 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--max-upload-mb`                                              | `0` (no limit)                     | largest accepted upload                                                                                           |
 | `--max-record-seconds`                                         | `300`                              | longest recording (`/record`)                                                                                     |
 | `--convert-threads`, `--coalesce-us`                           | `4`, `0`                           | tuning                                                                                                            |
+
+### Using a viewer's webcam in Google Meet
+
+The default build includes an experimental Chrome, Brave and Edge extension
+for the computer **running Meet**. For example, if you control a Mac from a
+Linux laptop, install the extension on the Mac. No camera driver, Apple
+developer account or separate camera app is needed. It only adds a video
+input on `https://meet.google.com`. Other sites, native apps and microphone
+selection are unaffected.
+
+1. Run `voxl --install-camera-extension` on the remote desktop. It prints a
+   permanent folder and tries to open the file manager and browser. To pick
+   a browser use `=chrome`, `=brave` or `=edge`. Use `=files` to skip opening
+   windows.
+2. Open `chrome://extensions/`, `brave://extensions/` or `edge://extensions/`
+   if it didn't open automatically. Turn on **Developer mode**, choose
+   **Load unpacked**, and select the printed folder. Keep it in place.
+   Refresh any open Meet tabs. Repeat for each browser profile you use.
+3. Start Voxl as the same desktop user with `--camera-extension` added to
+   your usual flags. Keep your existing authentication and network settings.
+   The relay is disabled in read-only mode. On Linux it takes precedence over
+   the optional native `--camera-enabled` output.
+4. On the laptop, open the Voxl viewer over HTTPS or localhost in a browser
+   with H.264 WebCodecs support. Turn on the camera in the toolbar and allow
+   webcam access. In Meet on the remote desktop, select **Settings → Video →
+   Camera → Voxl Camera**. The viewer sends up to 720p at 30 fps while the
+   camera is in use.
+
+The picture goes black when the viewer stops sharing or disconnects. Any
+Meet tab using this extension can read the shared picture. Only share with a
+trusted desktop. A second viewer turning on their camera takes over. Turn off
+the toolbar camera to release the laptop webcam when done.
+
+The relay binds only to `127.0.0.1:16902`, so only one Voxl instance per
+machine can serve the extension at once. It pairs with the extension using
+a private key in the printed folder. Keep the folder private. To update,
+rerun the installer, click **Reload** on the extensions page, and refresh Meet.
+To remove it, remove the extension from the browser and omit
+`--camera-extension` when starting Voxl.
 
 ### Dropping files into the desktop
 
@@ -335,6 +400,45 @@ The other flags work as on Linux; `--microphone-fifo` and the rounded-corner fla
 apply. Dynamic resolution picks the largest display mode that fits the viewer's window,
 and Windows restores the original mode when voxl exits.
 
+### Wayland (experimental)
+
+An opt-in backend streams a Linux desktop running a Wayland session through the XDG
+desktop portal: video over PipeWire, keyboard and pointer through libei, the clipboard
+through the compositor's data-control protocol. It has only been tested on KDE Plasma
+6.8. Default builds leave it out; building it needs libpipewire, libxkbcommon and Rust
+1.89 or later:
+
+```sh
+cargo build --release --features portal
+VOXL_PASSWORD=pick-one ./target/release/voxl --backend portal   # in the desktop session
+```
+
+As on a Mac, voxl listens on `127.0.0.1` unless `--addr` says otherwise. The first start
+shows the desktop's dialog asking to allow remote control; voxl keeps the grant in
+`$XDG_STATE_HOME/voxl/` (`~/.local/state/voxl/`), so later starts, `--enable-resize`
+included, don't ask again; delete the token there to be asked again. In a `portal`
+build, `auto` (the default `--backend`) picks the portal on a Wayland session unless
+`--display` or a `$DISPLAY` that isn't XWayland's points voxl at an X server, so an Xvfb
+sandbox still gets X11.
+
+Before sharing a desktop this way, know that:
+
+- Viewers see what the dialog shares: on KDE, the whole workspace. With `--backend
+portal`, `--display DP-1` (a connector name) or `--display 0` (the leftmost) streams
+  one monitor. While the session is locked, viewers see the lock screen and their input
+  reaches it.
+- Keystrokes go to whichever app has focus, not only to the streamed screen. The
+  clipboard and desktop audio are the whole session's; `--read-only` (a grant of its own,
+  to share the screen only) still sends them to viewers, as on the other platforms.
+  Without `--audio-device-name`, audio is the default output's, and
+  `--microphone-enabled` adds a "Voxl Microphone" input while voxl runs.
+- `--enable-resize` doesn't resize your monitors: it adds a virtual screen to the right
+  of them that follows the viewer's window. Your own mouse can move onto it and new
+  windows may open there; it goes away when voxl exits.
+
+Dropping files into apps and the rounded-corner flags need X11 (uploads work). When the
+portal ends the session, voxl exits.
+
 ### HTTPS
 
 `--tls-cert` and `--tls-key` serve HTTPS with a PEM certificate chain and key you
@@ -404,10 +508,10 @@ trackpad: one finger moves a cursor from where it is (farther the faster it move
 tap clicks and a two-finger tap right clicks where the cursor is, and press and hold,
 then move, drags. The whole screen is the trackpad, and the browser remembers the mode.
 
-**Wayland?** Not yet; on Linux voxl streams X11 displays, Xvfb included. The virtual
-desktops voxl is built for run on Xvfb (E2B's and Daytona's do too), and X11 lets voxl
-capture them without a permission prompt, with damage events that keep a still screen at
-no CPU and power `/wait`. Wayland support is being worked on.
+**Wayland?** X11 is what voxl is built for: the virtual desktops it streams run on
+Xvfb (E2B's and Daytona's do too), and X11 lets voxl capture them without a permission
+prompt, with damage events that keep a still screen at no CPU and power `/wait`. There is
+an experimental, opt-in backend for Wayland desktops; see [Wayland](#wayland-experimental).
 
 **Does it use the GPU?** Not yet. voxl encodes H.264 on the CPU with x264: 1.3–1.7 cores
 for a busy 2560x1600 desktop, X server included (see the CPU table above). Hardware

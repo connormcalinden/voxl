@@ -106,7 +106,7 @@ fn self_signed(dir: &Path, names: Vec<String>) -> PathBuf {
 
 /// Writes a new file only its owner can read (on Unix; on Windows the file inherits the
 /// per-user %LOCALAPPDATA% permissions) and flushes it to disk.
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

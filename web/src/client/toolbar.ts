@@ -1,6 +1,6 @@
 // Toolbar (top right on hover; bottom right and always visible on touch devices):
-// display picker, on-screen keyboard, trackpad mode, files, microphone and fullscreen
-// buttons.
+// display picker, on-screen keyboard, trackpad mode, files, microphone, camera and
+// fullscreen buttons.
 import { cmd } from '../protocol';
 import type { Hello } from '../protocol';
 import type { App } from './app';

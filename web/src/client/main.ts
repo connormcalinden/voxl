@@ -5,6 +5,7 @@ import type { FromWorker, ToWorker } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
 import { createAudio } from './audio';
+import { createCamera } from './camera';
 import { createClipboard } from './clipboard';
 import { createCursor } from './cursor';
 import { createFiles } from './files';
@@ -19,7 +20,7 @@ import { createZoom } from './zoom';
 /**
  * Commands a read-only viewer sends: acks, video and audio on/off, keyframe requests
  * and ping replies. Anything else would act on the desktop (input, clipboard,
- * microphone, resizing). The server accepts only these from read-only viewers too
+ * microphone, camera, resizing). The server accepts only these from read-only viewers too
  * (READ_ONLY_COMMANDS in server.rs), so a page that ignores the hello flag cannot
  * drive the desktop either; this keeps it from sending what would be dropped.
  */
@@ -105,6 +106,7 @@ function main() {
 	const updateDisplays = setupToolbar(app, video.layout, pointer.setTrackpad);
 	const files = createFiles(app);
 	const mic = createMic(app);
+	const camera = createCamera(app);
 	const resize = createResize(app);
 
 	const offscreen = canvas.transferControlToOffscreen();
@@ -149,6 +151,7 @@ function main() {
 				video.layout();
 				files.setup(m.files);
 				mic.setup(!!m.mic && !app.readOnly);
+				camera.setup(m.camera && !app.readOnly ? m.camera : null);
 				updateDisplays(m.displays);
 				resize.setup(m.resize);
 				statusEl.style.display = 'none';
@@ -157,6 +160,7 @@ function main() {
 				if (m.s === 'closed') {
 					app.desk.w = 0;
 					mic.stop();
+					camera.stop();
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';
 				}
@@ -173,6 +177,12 @@ function main() {
 				break;
 			case 'mic':
 				if (!m.on) mic.stop();
+				break;
+			case 'cam':
+				camera.onServer(m.on, !!m.want);
+				break;
+			case 'camkf':
+				camera.keyframe();
 				break;
 			case 'stats':
 				window.fps = Math.round(m.fps);

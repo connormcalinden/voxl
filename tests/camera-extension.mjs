@@ -1,0 +1,153 @@
+// Linux smoke test. Use an isolated X display, Chrome for Testing or Brave,
+// and npm install --no-save --package-lock=false playwright-core.
+// BROWSER_BIN=/path/to/chrome gamescope --backend headless -- node tests/camera-extension.mjs ./target/debug/voxl
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+
+const binary = process.argv[2] || './target/debug/voxl';
+const root = mkdtempSync(join(tmpdir(), 'voxl-camera-'));
+const ext = join(root, 'voxl/camera-extension');
+const env = {
+	...process.env,
+	XDG_CONFIG_HOME: root,
+	VOXL_PASSWORD: randomUUID(),
+};
+const origin = 'http://127.0.0.1:16872';
+let app;
+let context;
+
+try {
+	execFileSync(binary, ['--install-camera-extension=files'], { env });
+	app = spawn(
+		binary,
+		[
+			'--camera-extension',
+			'--backend=x11',
+			'--addr=127.0.0.1',
+			'--port=16872',
+			'--framerate=10',
+			'--audio-enabled=false',
+			'--enable-clipboard=false',
+		],
+		{ env, stdio: 'ignore' }
+	);
+	context = await chromium.launchPersistentContext(join(root, 'profile'), {
+		executablePath: process.env.BROWSER_BIN,
+		channel: 'chromium',
+		args: [
+			'--load-extension=' + ext,
+			'--disable-extensions-except=' + ext,
+			'--use-fake-device-for-media-stream',
+			'--use-fake-ui-for-media-stream',
+			'--disable-background-networking',
+		],
+		httpCredentials: { username: 'test', password: env.VOXL_PASSWORD, origin },
+	});
+	context.setDefaultTimeout(10000);
+	assert.equal(app.exitCode, null);
+	const viewer = await context.newPage();
+	const click = () =>
+		viewer.evaluate(() => document.getElementById('cam-btn').click());
+	await viewer.goto(origin);
+	await viewer.waitForFunction(
+		() =>
+			getComputedStyle(document.getElementById('cam-btn')).display !== 'none'
+	);
+	assert.equal(
+		await viewer.evaluate(async () =>
+			(await navigator.mediaDevices.enumerateDevices()).some(
+				(d) => d.label === 'Voxl Camera'
+			)
+		),
+		false
+	);
+	await click();
+	await viewer.waitForFunction(() =>
+		document.getElementById('cam-btn').title.includes('no app')
+	);
+
+	// Intercept the whole page locally. No requests or media go to Google.
+	const meet = await context.newPage();
+	await meet.route('**/*', (route) =>
+		route.fulfill({
+			contentType: 'text/html',
+			body: '<!doctype html><video autoplay muted playsinline></video>',
+		})
+	);
+	await meet.goto('https://meet.google.com/test');
+	const start = () =>
+		meet.evaluate(async () => {
+			const devices = navigator.mediaDevices;
+			const cam = (await devices.enumerateDevices()).find(
+				(d) => d.label === 'Voxl Camera'
+			);
+			if (!cam) throw new Error('Voxl Camera missing');
+			const physical = await devices.getUserMedia({ video: true });
+			if (physical.getVideoTracks()[0].label === cam.label)
+				throw new Error('default camera replaced');
+			physical.getTracks().forEach((t) => t.stop());
+			const stream = await devices.getUserMedia({
+				video: { deviceId: { exact: cam.deviceId } },
+				audio: true,
+			});
+			if (
+				stream.getAudioTracks().length !== 1 ||
+				stream.getVideoTracks()[0].getSettings().deviceId !== cam.deviceId
+			)
+				throw new Error('wrong tracks');
+			const video = document.querySelector('video');
+			video.srcObject = stream;
+			const canvas = document.createElement('canvas');
+			canvas.width = 80;
+			canvas.height = 45;
+			const ctx = canvas.getContext('2d', { willReadFrequently: true });
+			const total = () =>
+				ctx
+					.getImageData(0, 0, 80, 45)
+					.data.reduce((a, v, i) => a + (i % 4 !== 3 ? v : 0), 0);
+			// Brave adds noise even when reading a completely black canvas.
+			ctx.fillStyle = 'black';
+			ctx.fillRect(0, 0, 80, 45);
+			const black = total();
+			window.brightness = () => {
+				if (!video.videoWidth) return Number.NaN;
+				ctx.drawImage(video, 0, 0, 80, 45);
+				return total() - black;
+			};
+		});
+	const live = () => meet.waitForFunction(() => window.brightness() > 20000);
+	const black = () =>
+		meet.waitForFunction(() => Math.abs(window.brightness()) < 100);
+	await start();
+	await live();
+	await click();
+	await black();
+	await click();
+	await live();
+	await meet.evaluate(() => {
+		const stream = document.querySelector('video').srcObject;
+		window.extra = stream.getVideoTracks()[0].clone();
+		stream.getTracks().forEach((t) => t.stop());
+	});
+	await viewer.waitForFunction(() =>
+		document.getElementById('cam-btn').title.includes('an app')
+	);
+	await meet.evaluate(() => window.extra.stop());
+	await viewer.waitForFunction(() =>
+		document.getElementById('cam-btn').title.includes('no app')
+	);
+	await start();
+	await live();
+	await viewer.close();
+	await black();
+	console.log('Voxl Camera smoke test passed');
+} finally {
+	await context?.close();
+	app?.kill();
+	rmSync(root, { recursive: true, force: true });
+}

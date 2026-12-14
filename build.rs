@@ -32,8 +32,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 
-/// x264, libyuv, Opus and PulseAudio (with the pulseaudio feature) from pkg-config;
-/// returns x264's include paths.
+/// x264, libyuv, Opus, PulseAudio (with the pulseaudio feature) and OpenH264 (with the
+/// camera feature) from pkg-config; returns x264's include paths.
 fn unix_libs(target: &str) -> Vec<std::path::PathBuf> {
     let x264 = pkg_config::probe_library("x264").expect("x264");
     // macOS captures NV12 (no libyuv) and gets audio from ScreenCaptureKit (no PulseAudio).
@@ -44,6 +44,9 @@ fn unix_libs(target: &str) -> Vec<std::path::PathBuf> {
     } else {
         &["libyuv", "opus"]
     };
+    // The camera feature decodes the browser's H.264 with the system's OpenH264.
+    let camera = target == "linux" && std::env::var_os("CARGO_FEATURE_CAMERA").is_some();
+    let libs = [libs, if camera { &["openh264"][..] } else { &[] }].concat();
     let others: Vec<_> = libs
         .iter()
         .filter_map(|&l| match pkg_config::probe_library(l) {

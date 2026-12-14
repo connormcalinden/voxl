@@ -15,6 +15,8 @@ import type {
 declare const self: DedicatedWorkerGlobalScope;
 
 const noDraw = /nodraw/.test(self.location.search);
+/** Bytes waiting on the socket past which camera frames are dropped (~0.7 s at 1.5 Mbps). */
+const CAMERA_BACKLOG = 128 * 1024;
 let presentToMain = false;
 let ws: WebSocket | null = null;
 let url = '';
@@ -383,7 +385,15 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			send(m.d);
 			break;
 		case 'sendBin':
-			if (ws && ws.readyState === WebSocket.OPEN) ws.send(m.d);
+			if (!ws || ws.readyState !== WebSocket.OPEN) break;
+			// Camera frames don't queue behind a slow uplink: the server sees the gap in
+			// their sequence numbers and asks for a keyframe.
+			if (
+				new Uint8Array(m.d, 0, 1)[0] === Bin.Camera &&
+				ws.bufferedAmount > CAMERA_BACKLOG
+			)
+				break;
+			ws.send(m.d);
 			break;
 		case 'video':
 			if (wantVideo !== m.on) {

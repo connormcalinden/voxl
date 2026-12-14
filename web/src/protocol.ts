@@ -19,6 +19,8 @@ export const Bin = {
 	MicOpus: 0x12,
 	/** Client: microphone PCM (s16le mono 48 kHz). */
 	MicPcm: 0x13,
+	/** Client: camera frame: flags (bit 0 keyframe), sequence number (u32 BE), H.264 (Annex B). */
+	Camera: 0x14,
 } as const;
 
 /** A horizontal band of the screen encoded as its own H.264 stream: [y, height]. */
@@ -32,6 +34,13 @@ export interface FilesConfig {
 	dir: string;
 }
 
+/** The desktop's camera (--camera-enabled): the picture size and rate it takes. */
+export interface CameraConfig {
+	w: number;
+	h: number;
+	fps: number;
+}
+
 export interface Hello {
 	t: 'hello';
 	w: number;
@@ -40,6 +49,7 @@ export interface Hello {
 	os?: string;
 	audio: boolean;
 	mic?: boolean;
+	camera?: CameraConfig;
 	stripes?: Stripe[];
 	files?: FilesConfig;
 	/** The server only shows the desktop: the viewer cannot send input. */
@@ -56,6 +66,10 @@ export type ServerMessage =
 	| { t: 'ping'; s: number }
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
+	/** This viewer holds the camera (or no longer does); `want`: an app is reading it. */
+	| { t: 'cam'; on: boolean; want?: boolean }
+	/** Send a camera keyframe next. */
+	| { t: 'camkf' }
 	| { t: 'close' };
 
 /** Text commands to the server. */
@@ -71,6 +85,7 @@ export const cmd = {
 	video: (on: boolean) => `v,${on ? 1 : 0}`,
 	audio: (on: boolean) => `au,${on ? 1 : 0}`,
 	mic: (on: boolean) => `mi,${on ? 1 : 0}`,
+	camera: (on: boolean) => `ca,${on ? 1 : 0}`,
 	/** Ask for a desktop of this size (dynamic resolution). */
 	resize: (w: number, h: number) => `sz,${w},${h}`,
 	display: (id: number) => `ds,${id}`,
