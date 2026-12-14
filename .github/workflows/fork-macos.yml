@@ -58,13 +58,14 @@ jobs:
           cargo build --release --locked --target aarch64-apple-darwin
           mkdir dist
           cp target/aarch64-apple-darwin/release/voxl dist/
-          lipo -verify_arch arm64 dist/voxl
+          lipo dist/voxl -verify_arch arm64
           otool -L dist/voxl
           otool -L dist/voxl | grep /opt/homebrew/opt/x264/
           otool -L dist/voxl | grep /opt/homebrew/opt/opus/
           codesign --verify dist/voxl
           shasum -a 256 dist/voxl
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: voxl-macos-arm64
           path: dist/voxl
