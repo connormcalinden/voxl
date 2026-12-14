@@ -1,13 +1,57 @@
-name: Apple Silicon cross-build
+name: Fork macOS binaries
+
 on:
   push:
-    branches: [build/macos-arm64]
+    branches: [build/macos, build/macos-arm64]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  intel:
+    name: Intel Mac build and smoke test
+    if: github.repository == 'connormcalinden/voxl'
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+          brew install x264 opus pkgconf esbuild
+          rustup toolchain install stable --profile minimal
+      - name: Compile Voxl
+        run: cargo +stable build --locked --release
+      - name: Check the microphone, camera and extension installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp target/release/voxl dist/
+          otool -L dist/voxl
+          dist/voxl --version
+          dist/voxl --help | grep -F -- --microphone-extension
+          HOME="$RUNNER_TEMP/voxl-test" dist/voxl --install-camera-extension=files
+          test -s "$RUNNER_TEMP/voxl-test/Library/Application Support/voxl/camera-extension/manifest.json"
+          shasum -a 256 dist/voxl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxl-macos-x86_64
+          path: dist/voxl
+          if-no-files-found: error
+
   cross:
+    name: Apple Silicon build on an Intel Mac
     if: github.repository == 'connormcalinden/voxl'
     runs-on: macos-15-intel
     timeout-minutes: 40
@@ -20,13 +64,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: 39e24b22ca15bb7949d50ac3e92b03a35543c0be
       - name: Prepare Apple Silicon target and codec libraries
         shell: bash
         run: |
           set -euo pipefail
           brew install pkgconf esbuild
-          rustup target add aarch64-apple-darwin
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           # Homebrew arm64_sequoia bottles for linking against native Homebrew.
           mkdir -p "$RUNNER_TEMP/arm-libs"
           cd "$RUNNER_TEMP/arm-libs"
@@ -55,18 +98,54 @@ jobs:
           export PKG_CONFIG_PATH="$RUNNER_TEMP/arm-libs/x264/r3222/lib/pkgconfig:$RUNNER_TEMP/arm-libs/opus/1.6.1/lib/pkgconfig"
           export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_darwin="-isysroot $SDKROOT"
-          cargo build --release --locked --target aarch64-apple-darwin
+          cargo +stable build --release --locked --target aarch64-apple-darwin
           mkdir dist
           cp target/aarch64-apple-darwin/release/voxl dist/
           lipo dist/voxl -verify_arch arm64
           otool -L dist/voxl
-          otool -L dist/voxl | grep /opt/homebrew/opt/x264/
-          otool -L dist/voxl | grep /opt/homebrew/opt/opus/
+          otool -L dist/voxl | grep -F /opt/homebrew/opt/x264/
+          otool -L dist/voxl | grep -F /opt/homebrew/opt/opus/
           codesign --verify dist/voxl
           shasum -a 256 dist/voxl
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: voxl-macos-arm64
+          path: dist/voxl
+          if-no-files-found: error
+
+  universal:
+    name: Verify the universal Mac executable
+    needs: [intel, cross]
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: voxl-macos-*
+          path: binaries
+      - name: Check both slices and run the bundled installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install x264 opus
+          mkdir dist
+          lipo -create binaries/voxl-macos-{arm64,x86_64}/voxl -output dist/voxl
+          chmod +x dist/voxl
+          lipo dist/voxl -verify_arch arm64 x86_64
+          for arch in arm64 x86_64; do
+            lipo dist/voxl -thin "$arch" -output "$RUNNER_TEMP/voxl-$arch"
+            cmp "binaries/voxl-macos-$arch/voxl" "$RUNNER_TEMP/voxl-$arch"
+          done
+          codesign --verify "$RUNNER_TEMP/voxl-arm64"
+          dist/voxl --version
+          export HOME="$RUNNER_TEMP/voxl-test"
+          dist/voxl --install-camera-extension=files
+          cd "$HOME/Library/Application Support/voxl/camera-extension"
+          for file in manifest.json pairing.json camera.js bridge.js worker.js; do
+            test -s "$file"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxl-macos-universal
           path: dist/voxl
           if-no-files-found: error
