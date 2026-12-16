@@ -1,6 +1,6 @@
 """End-to-end smoke test of a running voxl: screenshot, hello, video, cursor, input and
-clipboard. Typing must change the screen, so run it with a text editor focused (CI
-opens Notepad). Exits non-zero on failure. SMOKE_SHOT=<path> saves the last screenshot;
+clipboard. Typing must change the screen, so run it with a text editor focused.
+Exits non-zero on failure. SMOKE_SHOT=<path> saves the last screenshot.
 VOXL_PASSWORD is the password voxl was started with.
 Usage: smoke.py <host:port> [expected os]"""
 import asyncio, json, os, sys, time, urllib.parse, urllib.request
