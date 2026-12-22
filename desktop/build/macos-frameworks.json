@@ -1,0 +1,225 @@
+{
+	"/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation": {
+		"version": "2.0.0",
+		"symbols": [],
+		"tbd": "System/Library/Frameworks/AVFoundation.framework/AVFoundation.tbd"
+	},
+	"/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit": {
+		"version": "2575.60.5",
+		"symbols": [
+			"_NSPasteboardTypePNG",
+			"_NSPasteboardTypeString",
+			"_NSPasteboardTypeTIFF"
+		],
+		"tbd": "System/Library/Frameworks/AppKit.framework/AppKit.tbd"
+	},
+	"/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices": {
+		"version": "65.0.0",
+		"symbols": ["_AXIsProcessTrusted", "_AXIsProcessTrustedWithOptions"],
+		"tbd": "System/Library/Frameworks/ApplicationServices.framework/ApplicationServices.tbd"
+	},
+	"/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox": {
+		"version": "1000.0.0",
+		"symbols": [
+			"_AudioQueueAllocateBuffer",
+			"_AudioQueueDispose",
+			"_AudioQueueEnqueueBuffer",
+			"_AudioQueueNewOutput",
+			"_AudioQueueSetProperty",
+			"_AudioQueueStart"
+		],
+		"tbd": "System/Library/Frameworks/AudioToolbox.framework/AudioToolbox.tbd"
+	},
+	"/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon": {
+		"version": "170.0.0",
+		"symbols": [
+			"_LMGetKbdType",
+			"_TISCopyCurrentKeyboardLayoutInputSource",
+			"_TISGetInputSourceProperty",
+			"_kTISPropertyUnicodeKeyLayoutData"
+		],
+		"tbd": "System/Library/Frameworks/Carbon.framework/Carbon.tbd"
+	},
+	"/System/Library/Frameworks/CloudKit.framework/Versions/A/CloudKit": {
+		"version": "2260.10.3",
+		"symbols": [],
+		"tbd": "System/Library/Frameworks/CloudKit.framework/CloudKit.tbd"
+	},
+	"/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio": {
+		"version": "1.0.0",
+		"symbols": [
+			"_AudioObjectGetPropertyData",
+			"_AudioObjectGetPropertyDataSize"
+		],
+		"tbd": "System/Library/Frameworks/CoreAudio.framework/CoreAudio.tbd"
+	},
+	"/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData": {
+		"version": "1447.3.0",
+		"symbols": [],
+		"tbd": "System/Library/Frameworks/CoreData.framework/CoreData.tbd"
+	},
+	"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation": {
+		"version": "3502.1.255",
+		"symbols": [
+			"_CFArrayGetCount",
+			"_CFArrayGetValueAtIndex",
+			"_CFDataGetBytePtr",
+			"_CFDictionaryCreate",
+			"_CFDictionaryGetValue",
+			"_CFNumberGetValue",
+			"_CFRelease",
+			"_CFRetain",
+			"_CFStringCreateWithBytes",
+			"_CFStringCreateWithBytesNoCopy",
+			"_CFStringGetCString",
+			"_kCFAllocatorNull",
+			"_kCFBooleanFalse",
+			"_kCFBooleanTrue",
+			"_kCFTypeDictionaryKeyCallBacks",
+			"_kCFTypeDictionaryValueCallBacks"
+		],
+		"tbd": "System/Library/Frameworks/CoreFoundation.framework/CoreFoundation.tbd"
+	},
+	"/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics": {
+		"version": "1889.5.3",
+		"symbols": [
+			"_CGBeginDisplayConfiguration",
+			"_CGBitmapContextCreate",
+			"_CGCancelDisplayConfiguration",
+			"_CGColorSpaceCreateDeviceRGB",
+			"_CGColorSpaceRelease",
+			"_CGCompleteDisplayConfiguration",
+			"_CGConfigureDisplayWithDisplayMode",
+			"_CGContextDrawImage",
+			"_CGContextRelease",
+			"_CGDisplayBounds",
+			"_CGDisplayCopyAllDisplayModes",
+			"_CGDisplayCopyDisplayMode",
+			"_CGDisplayIsMain",
+			"_CGDisplayModeGetHeight",
+			"_CGDisplayModeGetPixelWidth",
+			"_CGDisplayModeGetRefreshRate",
+			"_CGDisplayModeGetWidth",
+			"_CGDisplayModeIsUsableForDesktopGUI",
+			"_CGDisplayModeRelease",
+			"_CGEventCreateKeyboardEvent",
+			"_CGEventCreateMouseEvent",
+			"_CGEventCreateScrollWheelEvent2",
+			"_CGEventGetFlags",
+			"_CGEventKeyboardSetUnicodeString",
+			"_CGEventPost",
+			"_CGEventSetFlags",
+			"_CGEventSetIntegerValueField",
+			"_CGEventSetType",
+			"_CGEventSourceCreate",
+			"_CGGetActiveDisplayList",
+			"_CGMainDisplayID",
+			"_CGPreflightScreenCaptureAccess",
+			"_CGRectMakeWithDictionaryRepresentation",
+			"_CGRequestScreenCaptureAccess",
+			"_kCGColorSpaceSRGB",
+			"_kCGDisplayShowDuplicateLowResolutionModes",
+			"_kCGDisplayStreamYCbCrMatrix_ITU_R_601_4"
+		],
+		"tbd": "System/Library/Frameworks/CoreGraphics.framework/CoreGraphics.tbd"
+	},
+	"/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage": {
+		"version": "6.0.0",
+		"symbols": [],
+		"tbd": "System/Library/Frameworks/CoreImage.framework/CoreImage.tbd"
+	},
+	"/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia": {
+		"version": "3225.7.1",
+		"symbols": [
+			"_CMAudioFormatDescriptionGetStreamBasicDescription",
+			"_CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer",
+			"_CMSampleBufferGetFormatDescription",
+			"_CMSampleBufferGetImageBuffer",
+			"_CMSampleBufferGetSampleAttachmentsArray",
+			"_CMSampleBufferIsValid"
+		],
+		"tbd": "System/Library/Frameworks/CoreMedia.framework/CoreMedia.tbd"
+	},
+	"/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices": {
+		"version": "1226.0.0",
+		"symbols": ["_UCKeyTranslate"],
+		"tbd": "System/Library/Frameworks/CoreServices.framework/CoreServices.tbd"
+	},
+	"/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText": {
+		"version": "844.5.0",
+		"symbols": [],
+		"tbd": "System/Library/Frameworks/CoreText.framework/CoreText.tbd"
+	},
+	"/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo": {
+		"version": "1.5.0",
+		"symbols": [
+			"_CVPixelBufferGetBaseAddressOfPlane",
+			"_CVPixelBufferGetBytesPerRowOfPlane",
+			"_CVPixelBufferGetHeight",
+			"_CVPixelBufferGetWidth",
+			"_CVPixelBufferLockBaseAddress",
+			"_CVPixelBufferRelease",
+			"_CVPixelBufferRetain",
+			"_CVPixelBufferUnlockBaseAddress"
+		],
+		"tbd": "System/Library/Frameworks/CoreVideo.framework/CoreVideo.tbd"
+	},
+	"/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation": {
+		"version": "3502.1.255",
+		"symbols": [],
+		"tbd": "System/Library/Frameworks/Foundation.framework/Foundation.tbd"
+	},
+	"/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit": {
+		"version": "275.0.0",
+		"symbols": ["_IOPMAssertionDeclareUserActivity"],
+		"tbd": "System/Library/Frameworks/IOKit.framework/IOKit.tbd"
+	},
+	"/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore": {
+		"version": "1.11.0",
+		"symbols": [],
+		"tbd": "System/Library/Frameworks/QuartzCore.framework/QuartzCore.tbd"
+	},
+	"/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit": {
+		"version": "1.0.0",
+		"symbols": ["_SCStreamFrameInfoDirtyRects", "_SCStreamFrameInfoStatus"],
+		"tbd": "System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit.tbd"
+	},
+	"/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers": {
+		"version": "709.0.0",
+		"symbols": [],
+		"tbd": "System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers.tbd"
+	},
+	"/usr/lib/libiconv.2.dylib": {
+		"version": "7.0.0",
+		"symbols": [],
+		"tbd": "usr/lib/libiconv.tbd"
+	},
+	"/usr/lib/libobjc.A.dylib": {
+		"version": "228.0.0",
+		"symbols": [
+			"_class_addIvar",
+			"_class_addMethod",
+			"_class_addProtocol",
+			"_class_getInstanceVariable",
+			"_class_getName",
+			"_class_isMetaClass",
+			"_ivar_getOffset",
+			"_objc_alloc",
+			"_objc_allocateClassPair",
+			"_objc_autoreleasePoolPop",
+			"_objc_autoreleasePoolPush",
+			"_objc_getClass",
+			"_objc_getProtocol",
+			"_objc_msgSend",
+			"_objc_msgSendSuper",
+			"_objc_registerClassPair",
+			"_objc_release",
+			"_objc_retain",
+			"_objc_retainAutoreleasedReturnValue",
+			"_object_getClass",
+			"_sel_getName",
+			"_sel_registerName"
+		],
+		"tbd": "usr/lib/libobjc.tbd"
+	}
+}

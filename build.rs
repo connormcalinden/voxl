@@ -64,6 +64,7 @@ fn unix_libs(target: &str) -> Vec<std::path::PathBuf> {
     let dirs: Vec<_> = std::iter::once(&x264)
         .chain(others.iter())
         .flat_map(|lib| &lib.link_paths)
+        .filter(|dir| has_shared_lib(dir))
         .collect();
     for p in &dirs {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", p.display());
@@ -71,6 +72,17 @@ fn unix_libs(target: &str) -> Vec<std::path::PathBuf> {
     let rpath = std::env::join_paths(&dirs).expect("library dirs");
     println!("cargo:rpath={}", rpath.to_string_lossy());
     x264.include_paths
+}
+
+/// Whether a library dir is needed at run time: one with only static libraries isn't.
+fn has_shared_lib(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).map_or(true, |entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.contains(".so") || name.contains(".dylib")
+        })
+    })
 }
 
 /// x264, libyuv and Opus from vcpkg (`vcpkg install x264 libyuv opus`, triplet from

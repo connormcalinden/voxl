@@ -1,0 +1,3 @@
+#!/bin/sh
+# Links a macOS binary on Linux with lld and an ad-hoc signature.
+exec ld64.lld "$@" -framework CoreServices -adhoc_codesign -headerpad_max_install_names
