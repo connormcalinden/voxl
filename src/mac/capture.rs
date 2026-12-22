@@ -9,14 +9,17 @@
 //! CPU/GPU on an unwatched desktop.
 
 use super::ffi::*;
+use super::still::Still;
 use super::stream::{self, OutputType};
 use super::Geometry;
 use crate::encoder::Planes;
+use crate::exact::{agrees, Read, Rows};
 use crate::hub::Hub;
 use nix::unistd::{read, write};
 use objc2_core_foundation::CFString;
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCStreamFrameInfoDirtyRects, SCStreamFrameInfoStatus,
+    SCCaptureResolutionType, SCStreamConfiguration, SCStreamFrameInfoDirtyRects,
+    SCStreamFrameInfoStatus,
 };
 use parking_lot::Mutex;
 use std::ffi::c_void;
@@ -222,6 +225,11 @@ pub struct Capturer {
     rebuild: bool,
     /// Since when `current` lacks changes whose frame couldn't be read.
     lost: Option<Instant>,
+    /// Frames with changes so far, and the one that last changed each block.
+    changed: u64,
+    changed_at: Vec<u64>,
+    /// The screen in full colour, once `settled_rows` has asked for it.
+    still: Option<Still>,
 }
 
 /// 16x16 macroblock diff between two locked NV12 frames of size `w`x`h`, coalescing
@@ -285,6 +293,24 @@ unsafe fn dict_i64(dict: CFDictionaryRef, key: *const c_void) -> Option<i64> {
     let mut out = 0i64;
     (!v.is_null() && CFNumberGetValue(v, kCFNumberSInt64Type, &mut out as *mut i64 as *mut c_void))
         .then_some(out)
+}
+
+/// What the stream and a still of the screen (still.rs) have in common.
+///
+/// # Safety
+/// As for the setters of `cfg`.
+pub unsafe fn picture(cfg: &SCStreamConfiguration, w: usize, h: usize) {
+    cfg.setWidth(w);
+    cfg.setHeight(h);
+    // Convert to sRGB on the GPU: without this, wide-gamut displays (P3) are
+    // captured in their native space and shown desaturated as BT.709/sRGB.
+    cfg.setColorSpaceName(&*(kCGColorSpaceSRGB as *const CFString));
+    // Clients draw the cursor themselves (see desktop.rs), so pointer motion
+    // costs no encode and has no stream latency.
+    // If the system cursor can't be read, or --show-cursor is set (e.g. for viewers),
+    // it has to be in the video.
+    cfg.setShowsCursor(super::show_cursor() || !super::desktop::cursor_readable());
+    cfg.setCaptureResolution(SCCaptureResolutionType::Best);
 }
 
 fn open_stream(
@@ -363,25 +389,19 @@ fn open_stream(
         "capture",
         &[OutputType::Screen],
         |cfg| unsafe {
-            cfg.setWidth(width as usize);
-            cfg.setHeight(height as usize);
+            picture(cfg, width as usize, height as usize);
+            // ScreenCaptureKit skips a frame that comes sooner than this after the last, even
+            // by a hair, and the next is a whole refresh later. Asked for a tenth less than
+            // a frame's time (as OBS does), the screen's jitter costs nothing; the capture
+            // loop's Pacer holds the rate.
             cfg.setMinimumFrameInterval(objc2_core_media::CMTime {
-                value: 1,
-                timescale: fps as i32,
+                value: 9,
+                timescale: fps as i32 * 10,
                 flags: objc2_core_media::CMTimeFlags::Valid,
                 epoch: 0,
             });
             cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
             cfg.setColorMatrix(&*(kCGDisplayStreamYCbCrMatrix_ITU_R_601_4 as *const CFString));
-            // Convert to sRGB on the GPU: without this, wide-gamut displays (P3) are
-            // captured in their native space and shown desaturated as BT.709/sRGB.
-            cfg.setColorSpaceName(&*(kCGColorSpaceSRGB as *const CFString));
-            // Clients draw the cursor themselves (see desktop.rs), so pointer motion
-            // costs no encode and has no stream latency.
-            // If the system cursor can't be read, or --show-cursor is set (e.g. for viewers),
-            // it has to be in the video.
-            cfg.setShowsCursor(super::show_cursor() || !super::desktop::cursor_readable());
-            cfg.setCaptureResolution(SCCaptureResolutionType::Best);
             // ScreenCaptureKit misses frames while no surface of its pool is free. Up to 7
             // are held here: incoming, one being handed over, next, current, two with the
             // encoder and one VideoToolbox is late to release. 8 is the most allowed, and
@@ -441,6 +461,9 @@ impl Capturer {
             last_check: Instant::now(),
             rebuild: false,
             lost: None,
+            changed: 0,
+            changed_at: vec![0; (width as usize).div_ceil(16) * (height as usize).div_ceil(16)],
+            still: None,
         };
         // The stream opens with a full frame; have it before anything is encoded.
         let t = Instant::now();
@@ -597,11 +620,17 @@ impl Capturer {
                 }
             }
         }
+        if let Some(s) = &mut self.still {
+            s.poll();
+        }
+        self.changed += !rects.is_empty() as u64;
         for (x0, y0, x1, y1) in rects {
             DAMAGE_EVENTS.fetch_add(1, Ordering::Relaxed);
             let (c0, c1) = (x0 as usize / 16, (x1 as usize).div_ceil(16));
             for row in (y0 as usize / 16)..(y1 as usize).div_ceil(16) {
-                self.mb_dirty[row * self.mb_cols + c0..row * self.mb_cols + c1].fill(1);
+                let blocks = row * self.mb_cols + c0..row * self.mb_cols + c1;
+                self.mb_dirty[blocks.clone()].fill(1);
+                self.changed_at[blocks].fill(self.changed);
             }
             self.acc = Some(match self.acc {
                 Some((a, b)) => (a.min(y0), b.max(y1)),
@@ -728,6 +757,70 @@ impl Capturer {
             crate::convert::nv12_to_bgrx(y, f.stride_y, uv, f.stride_uv, w, h, &mut out);
         }
         Ok(out)
+    }
+
+    /// Rows [y0, y1) of the current frame in full colour (exact.rs). They come from a still,
+    /// which takes a moment and is asked for here.
+    pub fn settled_rows(&mut self, y0: usize, y1: usize) -> Read<'_> {
+        if self.stale.is_some() || self.lost.is_some() || self.next.is_some() {
+            return Ok(None);
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let Some(current) = self.current.as_deref().filter(|f| f.matches(w, h)) else {
+            return Ok(None);
+        };
+        let still = self
+            .still
+            .get_or_insert_with(|| Still::new(self.geometry.display, w, h, self.wake_w.clone()));
+        if let Some(e) = still.failed.take() {
+            return Err(e);
+        }
+        let blocks = y0 / 16 * self.mb_cols..y1.div_ceil(16) * self.mb_cols;
+        let ages = &self.changed_at[blocks];
+        // Of what changed after it was asked for, the still may show either side.
+        if still
+            .get()
+            .is_none_or(|(at, _)| ages.iter().any(|&t| t > at))
+        {
+            still.ask(self.changed);
+        }
+        let Some((at, picture)) = still.get() else {
+            return Ok(None);
+        };
+        let px = picture.pixels();
+        let (luma, chroma) = unsafe {
+            (
+                std::slice::from_raw_parts(current.y_ptr, current.stride_y * h),
+                std::slice::from_raw_parts(current.uv_ptr, current.stride_uv * h.div_ceil(2)),
+            )
+        };
+        let (mut unsure, mut later) = (Vec::new(), Vec::new());
+        for (k, &t) in ages.iter().enumerate() {
+            let block = (k % self.mb_cols, y0 / 16 + k / self.mb_cols);
+            if t > at {
+                later.push(k);
+            } else if !agrees(
+                (px, picture.stride),
+                (luma, current.stride_y),
+                (chroma, current.stride_uv),
+                (w, h),
+                block,
+            ) {
+                unsure.push(k);
+            }
+        }
+        log::debug!(
+            "exact text: of {} blocks, {} changed since the still and {} differ from the frame",
+            ages.len(),
+            later.len(),
+            unsure.len()
+        );
+        Ok(Some(Rows {
+            px: px[y0 * picture.stride..].into(),
+            stride: picture.stride,
+            unsure,
+            later,
+        }))
     }
 
     /// Frames are NV12 here, so the BGRX debug marker probe doesn't apply.

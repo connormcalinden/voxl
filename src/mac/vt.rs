@@ -174,6 +174,7 @@ impl Encoder {
         std::thread::Builder::new()
             .name("vt".into())
             .spawn(move || {
+                super::interactive_thread();
                 // This thread has no autorelease pool of its own.
                 let opened = objc2::rc::autoreleasepool(|_| Session::new(&config));
                 let mut session = match opened {
@@ -636,6 +637,7 @@ impl Session {
             encoded.keyframe = key;
             if let (Some((_, q)), Some((_, qp))) = (&mut self.frame_qp, qp) {
                 q.note(qp, data.len(), kind);
+                encoded.above = qp as f32 - (crf - CRF_TO_QP).max(1.0);
             }
         }
         Ok(encoded)

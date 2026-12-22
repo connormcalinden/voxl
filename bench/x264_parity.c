@@ -1,7 +1,13 @@
-// Bit-for-bit parity harness for patches/x264/*.patch.
+// Parity harness for patches/x264/*.patch.
 // Encodes deterministic 1-thread (CRF + VBV + tight VBV) and 4-thread sliced (CRF,
 // plus 4-thread lookahead) sequences exercising keyframes, paint-over CRF shifts,
 // non-mod-16 resolutions, and partial/corner/scroll/mixed macroblock damage maps.
+//
+// One line per case. Output must be stock x264's bit for bit, unless the line says "free": the
+// patches cut sliced threads' slices elsewhere, and code macroblocks a damage rectangle covers
+// but didn't change (mode 5) as unchanged. recon= is a hash of the pictures the encoder
+// reconstructed, for all but the last frame; with STREAM=file the stream goes there, and
+// x264_decode.c must decode it to the same.
 //
 // From tembo/voxl#149, extended with the desktop builds' settings. desktop/build runs it on
 // x86-64 and ARM against stock x264.
@@ -12,10 +18,12 @@
 #include <string.h>
 #include <time.h>
 #include <x264.h>
+#include "recon_hash.h"
 #include <sys/mman.h>
 #include <unistd.h>
 
 // Which case to run (-1: all), so slow targets can spread them over processes.
+enum { CASES = 46 };
 static int only = -1, next_case = 0;
 
 // A plane whose last byte is followed by an unmapped page: reading past it crashes.
@@ -43,13 +51,26 @@ static double now_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
-// `pad`: bytes of row padding, as capture buffers have. `nv12`: the macOS input format.
+// Text lines on a flat page (mode 5).
+static uint8_t page(int x, int y) {
+    int line = y / 20, row = y % 20;
+    if (row < 4 || row > 15 || x / 9 % 7 == line % 7 || x > 500 + line * 97 % 700) return 235;
+    return (uint8_t)(((x / 9 * 31 + line * 17 + (x % 9) * (row / 2)) >> 2) % 3 ? 235 : 40);
+}
+
+// `preset`: a trailing + adds voxl's subpixel search. `pad`: bytes of row padding, as capture
+// buffers have. `nv12`: the macOS input format.
 static void run(const char *name, const char *preset, int nv12, int pad, int w, int h,
                 int threads, int lookahead_threads, int max_kbps, int mode) {
     if (only >= 0 && only != next_case++) return;
     int csp = nv12 ? X264_CSP_NV12 : X264_CSP_I420;
     x264_param_t param;
-    x264_param_default_preset(&param, preset, "zerolatency");
+    char preset_name[32];
+    snprintf(preset_name, sizeof preset_name, "%s", preset);
+    int plus = preset[strlen(preset) - 1] == '+';
+    if (plus) preset_name[strlen(preset) - 1] = 0;
+    x264_param_default_preset(&param, preset_name, "zerolatency");
+    if (plus && param.analyse.i_subpel_refine < 1) param.analyse.i_subpel_refine = 1;
     param.i_width = w;
     param.i_height = h;
     param.i_csp = csp;
@@ -85,16 +106,8 @@ static void run(const char *name, const char *preset, int nv12, int pad, int w, 
         param.rc.i_vbv_buffer_size = (max_kbps * 5 + 239) / 240;
     }
     x264_param_apply_profile(&param, "high");
-    // DUMP=prefix: the stream and x264's own reconstruction, to compare with a decoder's.
-    FILE *stream = NULL;
-    const char *dump = getenv("DUMP");
-    char recon[512], path[512];
-    if (dump) {
-        snprintf(recon, sizeof recon, "%s-%s.yuv", dump, name);
-        snprintf(path, sizeof path, "%s-%s.h264", dump, name);
-        param.psz_dump_yuv = recon;
-        stream = fopen(path, "wb");
-    }
+    const char *path = getenv("STREAM");
+    FILE *stream = path ? fopen(path, "wb") : NULL;
 
     x264_t *enc = x264_encoder_open(&param);
     if (!enc) {
@@ -137,7 +150,9 @@ static void run(const char *name, const char *preset, int nv12, int pad, int w, 
     uint64_t hash = 14695981039346656037ULL;
     size_t total_bytes = 0;
     double t0 = 0;
-    int nframes = 80;
+    int nframes = 80, shift = 0;
+    uint64_t recon = RECON_SEED;
+    x264_image_t last = {0};
     for (int f = 0; f < nframes; f++) {
         if (f == 10) t0 = now_ms();
         memset(info, X264_MBINFO_CONSTANT, (size_t)mbs);
@@ -178,6 +193,24 @@ static void run(const char *name, const char *preset, int nv12, int pad, int w, 
             for (int ry = y0 / 16; ry < (y0 + bh + 15) / 16; ry++)
                 for (int rx = x0 / 16; rx < (x0 + bw + 15) / 16; rx++)
                     info[ry * mb_w + rx] = 0;
+        } else if (mode == 4) {
+            // A fade, which weighted prediction codes, beside a strip that stays, with frames
+            // without a damage map.
+            int k = f % 40 < 20 ? 64 - f % 40 * 2 : 26;
+            for (int r = 0; r < h; r++)
+                for (int c = f ? 96 : 0; c < w; c++)
+                    y[r * sy + c] = (uint8_t)(16 + page(c, r) * k / 64);
+            for (int i = 0; f % 40 < 20 && i < mbs; i++)
+                if (i % mb_w >= 6) info[i] = 0;
+        } else if (mode == 5) {
+            // A page scrolled in a window, reported as one rectangle.
+            shift += f % 25 < 20 ? f % 25 : 0;
+            int x1 = (w * 5 / 6) & ~15, y1 = (h * 5 / 6) & ~15;
+            for (int r = 32; r < y1; r++)
+                for (int c = 48; c < x1; c++)
+                    y[r * sy + c] = page(c, r + shift);
+            for (int ry = 2; ry < y1 / 16; ry++)
+                memset(info + ry * mb_w + 3, 0, (size_t)(x1 / 16 - 3));
         } else {
             // Mode 3: alternates full-screen changes with partial changes to exercise
             // transitions between all-changed rows and skipped rows.
@@ -198,7 +231,7 @@ static void run(const char *name, const char *preset, int nv12, int pad, int w, 
         }
 
         // Colour changes with the luma, inside the same macroblocks.
-        for (int my = 0; my < mb_h; my++)
+        for (int my = 0; my < mb_h && mode < 4; my++)
             for (int mx = 0; mx < mb_w; mx++) {
                 if (info[my * mb_w + mx]) continue;
                 for (int r = my * 8; r < my * 8 + 8 && r < ch; r++)
@@ -216,7 +249,7 @@ static void run(const char *name, const char *preset, int nv12, int pad, int w, 
 
         pic.i_type = force_idr ? X264_TYPE_IDR : X264_TYPE_AUTO;
         pic.i_pts = f * 16;
-        pic.prop.mb_info = force_idr ? NULL : info;
+        pic.prop.mb_info = force_idr || (mode == 4 && f % 7 == 3) ? NULL : info;
         pic.prop.mb_info_free = NULL;
 
         x264_nal_t *nals = NULL;
@@ -226,6 +259,12 @@ static void run(const char *name, const char *preset, int nv12, int pad, int w, 
             fprintf(stderr, "x264_encoder_encode failed on frame %d of %s\n", f, name);
             exit(1);
         }
+        // The frame before is finished only now: with sliced threads, x264 deblocks a frame after
+        // it has returned it. Its buffer isn't reused before the next frame.
+        if (f)
+            recon = recon_hash(recon, last.plane[0], last.i_stride[0], last.plane[1],
+                               last.plane[1] + 1, last.i_stride[1], 2, w, h);
+        last = pic_out.img;
         if (sz > 0) {
             hash = fnv1a(hash, nals[0].p_payload, (size_t)sz);
             total_bytes += (size_t)sz;
@@ -234,9 +273,9 @@ static void run(const char *name, const char *preset, int nv12, int pad, int w, 
     }
 
     double ms = (now_ms() - t0) / (nframes - 10);
-    printf("%-24s %4dx%-4d %dt la=%d vbv=%-5d hash=%016llx bytes=%-8zu %.3f ms/f\n",
-           name, w, h, threads, lookahead_threads, max_kbps,
-           (unsigned long long)hash, total_bytes, ms);
+    printf("%-24s %4dx%-4d %dt la=%d vbv=%-5d hash=%016llx bytes=%-8zu recon=%016llx%s %.3f ms/f\n",
+           name, w, h, threads, lookahead_threads, max_kbps, (unsigned long long)hash, total_bytes,
+           (unsigned long long)recon, threads > 1 || mode == 5 ? " free" : "", ms);
 
     x264_encoder_close(enc);
     if (stream) fclose(stream);
@@ -247,6 +286,7 @@ static void run(const char *name, const char *preset, int nv12, int pad, int w, 
 
 int main(int argc, char **argv) {
     if (argc > 1) only = atoi(argv[1]);
+    if (only >= CASES) return 1;
     // 1-thread deterministic cases (CRF, VBV, tight VBV, non-mod-16, mixed full+partial)
     run_case("small_crf_1t", 2560, 1600, 1, 0, 0, 0);
     run_case("small_vbv_1t", 2560, 1600, 1, 0, 30000, 0);
@@ -255,8 +295,8 @@ int main(int argc, char **argv) {
     run_case("scroll_vbv_1t", 1920, 1080, 1, 0, 15000, 2);
     run_case("mixed_vbv_1t", 1366, 770, 1, 0, 15000, 3);
 
-    // 4-thread sliced deterministic cases (VBV off: stock x264's cross-slice VBV
-    // estimation is unsynchronized and nondeterministic even without our patches).
+    // 4-thread sliced cases (VBV off: stock x264's cross-slice VBV estimation is
+    // unsynchronized and nondeterministic even without our patches).
     run_case("small_crf_4t_sliced", 2560, 1600, 4, 0, 0, 0);
     run_case("corners_crf_4t_sliced", 2560, 1600, 4, 0, 0, 1);
     run_case("scroll_crf_4t_sliced", 2560, 1600, 4, 0, 0, 2);
@@ -278,5 +318,32 @@ int main(int argc, char **argv) {
     run("sf_mixed_vbv_1t", "superfast", 0, 0, 1366, 770, 1, 0, 15000, 3);
     run("sf_corners_crf_8t", "superfast", 0, 0, 2560, 1440, 8, 0, 0, 1);
     run("sf_nv12_scroll_1t", "superfast", 1, 64, 1920, 1080, 1, 0, 15000, 2);
+    // Pictures taken in on lookahead threads, which one encoder thread leaves deterministic.
+    run("la_small_sf", "superfast", 0, 0, 2560, 1440, 1, 4, 100000, 0);
+    run("la_mixed_sf", "superfast", 0, 0, 1366, 768, 1, 3, 15000, 3);
+    run("la_scroll_sf", "superfast", 0, 64, 1920, 1080, 1, 4, 100000, 2);
+    run("la_nv12_mixed", "ultrafast+", 1, 26, 1366, 768, 1, 3, 15000, 3);
+    run("la_nv12_scroll", "ultrafast+", 1, 64, 1920, 1080, 1, 2, 60000, 2);
+    // Fades and frames without a damage map.
+    run("fade_uf", "ultrafast+", 1, 0, 1366, 768, 1, 1, 15000, 4);
+    run("fade_sf", "superfast", 0, 0, 1366, 768, 1, 1, 15000, 4);
+    run("fade_sf_la", "superfast", 0, 0, 1366, 768, 1, 4, 0, 4);
+    // Other presets, and a height with few macroblock rows.
+    run("vf_corners", "veryfast", 0, 0, 1366, 768, 1, 4, 15000, 1);
+    run("fast_mixed", "fast", 0, 0, 1366, 768, 1, 4, 15000, 3);
+    run("medium_corners", "medium", 0, 0, 1366, 768, 1, 1, 15000, 1);
+    run("small_height", "superfast", 0, 0, 640, 272, 1, 4, 5000, 3);
+    // As they are streamed: a scrolled page, sliced.
+    run("page_sf_1t", "superfast", 0, 0, 1920, 1080, 1, 1, 200000, 5);
+    run("page_sf_2t", "superfast", 0, 0, 1366, 768, 2, 0, 200000, 5);
+    run("page_sf_3t", "superfast", 0, 0, 1366, 768, 3, 0, 5000, 5);
+    run("page_sf_4t", "superfast", 0, 0, 1920, 1080, 4, 0, 200000, 5);
+    run("page_sf_8t", "superfast", 0, 0, 1366, 768, 8, 0, 200000, 5);
+    run("page_uf_2t", "ultrafast+", 1, 26, 1366, 768, 2, 0, 60000, 5);
+    run("page_uf_3t", "ultrafast+", 1, 64, 1920, 1080, 3, 0, 60000, 5);
+    run("page_uf_4t", "ultrafast", 1, 0, 1366, 768, 4, 0, 5000, 5);
+    run("corners_sf_4t", "superfast", 0, 0, 1366, 768, 4, 0, 15000, 1);
+    run("mixed_uf_8t", "ultrafast+", 1, 0, 1366, 768, 8, 0, 60000, 3);
+    run("fade_sf_4t", "superfast", 0, 0, 1366, 768, 4, 0, 15000, 4);
     return 0;
 }

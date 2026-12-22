@@ -2,6 +2,7 @@ import { uplink } from './uplink';
 // Owns the WebSocket, decodes H.264 with WebCodecs and paints straight onto an
 // OffscreenCanvas the moment each frame is decoded (no rAF queueing), or hands the
 // frames to the page when it presents them through <video>.
+import { exactLayer } from './exact';
 import { Bin, cmd, parseVideoHeader, VIDEO_HEADER_BYTES } from './protocol';
 import type {
 	FromWorker,
@@ -17,6 +18,7 @@ declare const self: DedicatedWorkerGlobalScope;
 
 const noDraw = /nodraw/.test(self.location.search);
 const media = uplink(post, send);
+const exact = exactLayer();
 let presentToMain = false;
 let ws: WebSocket | null = null;
 let url = '';
@@ -34,21 +36,34 @@ interface StripeState {
 	dec: VideoDecoder | null;
 	codec: string | null;
 	waitingKey: boolean;
+	/** This decoder has given a frame. */
+	works: boolean;
 	ts: number;
 	/** Decoder timestamp -> frame id. */
 	ids: Map<number, number>;
 }
 interface PendingFrame {
 	need: number;
+	/** Parts still to arrive. */
+	due: number;
 	got: StripeFrame[];
 	t0: number;
 }
 let layout: Stripe[] = [];
 const stripes: StripeState[] = [];
 const frames = new Map<number, PendingFrame>();
+let newest: PendingFrame | null = null;
 /** Frame ids awaiting presentation, oldest first. */
 const order: number[] = [];
 let kfRequested = 0;
+let kfTimer: ReturnType<typeof setTimeout> | undefined;
+/** Ask for the software decoder. */
+let software = false;
+/** The hardware decoder here is one that shows old frames (NVIDIA's on Linux). */
+let avoidHardware = false;
+let decoderErrorAt = -Infinity;
+/** A second decoder error within this long of the last isn't a passing glitch, ms. */
+const ERROR_AGAIN = 60_000;
 const st = {
 	frames: 0,
 	bytes: 0,
@@ -120,12 +135,16 @@ function connect() {
 	clearTimeout(retry);
 	idleLimit = 10_000;
 	lastTraffic = performance.now();
+	// Whatever upset the hardware decoder may be over: another try costs one keyframe.
+	software = avoidHardware;
+	decoderErrorAt = -Infinity;
 	const sock = new WebSocket(url);
 	ws = sock;
 	sock.binaryType = 'arraybuffer';
 	sock.addEventListener('open', () => {
 		if (sock !== ws) return;
 		post({ t: 'status', s: 'open' });
+		if (exact.on()) send(cmd.exact);
 		send(cmd.video(wantVideo));
 		send(cmd.audio(wantAudio));
 	});
@@ -139,6 +158,20 @@ function connect() {
 			case Bin.Video:
 				onVideo(b);
 				break;
+			case Bin.Clear:
+				exact.clear(b);
+				break;
+			case Bin.Patch: {
+				st.bytes += b.length;
+				void exact.patch(b);
+				const id = new DataView(e.data).getUint32(2);
+				send(cmd.received(id));
+				// Acknowledged in turn: an ack covers every frame before it.
+				frames.set(id, { need: 0, due: 0, got: [], t0: 0 });
+				order.push(id);
+				flush();
+				break;
+			}
 			case Bin.Audio:
 				onAudio(b);
 				break;
@@ -222,31 +255,44 @@ function onText(s: string) {
 			canvas.height = m.h;
 		}
 		ctx = get2dContext(canvas);
+		exact.reset(m.w, m.h);
 		layout = m.stripes && m.stripes.length ? m.stripes : [[0, m.h]];
 		resetDecoder();
+		endTracks();
 	}
+	if (m.t === 'hello') hellos++;
 	post(m);
 }
 
 function resetDecoder() {
+	// Only the stripes something came for are there.
 	for (const sd of stripes)
-		if (sd.dec && sd.dec.state !== 'closed') {
+		if (sd?.dec && sd.dec.state !== 'closed') {
 			try {
 				sd.dec.close();
 			} catch {}
 		}
 	stripes.length = 0;
 	for (const f of frames.values()) for (const g of f.got) g.frame.close();
+	for (const g of early.splice(0)) g.frame.close();
 	frames.clear();
 	order.length = 0;
 }
 
-function requestKeyframe() {
+function requestKeyframe(always = false) {
 	const now = performance.now();
-	if (now - kfRequested > 500) {
+	const wait = kfRequested + 500 - now;
+	if (always || wait < 0) {
 		kfRequested = now;
 		send(cmd.keyframe);
+		return;
 	}
+	// The screen may go still before another frame would ask again.
+	kfTimer ??= setTimeout(() => {
+		kfTimer = undefined;
+		if (!layout.every((_, i) => stripes[i] && !stripes[i].waitingKey))
+			requestKeyframe();
+	}, wait + 1);
 }
 
 const hex2 = (x: number) => x.toString(16).padStart(2, '0');
@@ -273,16 +319,44 @@ function stripeState(i: number): StripeState {
 			dec: null,
 			codec: null,
 			waitingKey: true,
+			works: false,
 			ts: 0,
 			ids: new Map(),
 		})
 	);
 }
 
+/**
+ * NVIDIA's driver for VA-API shows old frames. Chromium uses it only when told to with a
+ * flag, so look at the graphics card only if there is hardware decoding at all: other
+ * cards' saves a laptop's battery, and at 4K the picture needs it.
+ */
+async function checkHardware() {
+	const { platform } = navigator;
+	if (!platform.startsWith('Linux') || /Android/.test(navigator.userAgent))
+		return;
+	const { supported } = await VideoDecoder.isConfigSupported({
+		codec: 'avc1.640034',
+		hardwareAcceleration: 'prefer-hardware',
+	});
+	if (!supported) return;
+	const gl = new OffscreenCanvas(1, 1).getContext('webgl');
+	const info = gl?.getExtension('WEBGL_debug_renderer_info');
+	const card = String(info && gl?.getParameter(info.UNMASKED_RENDERER_WEBGL));
+	gl?.getExtension('WEBGL_lose_context')?.loseContext();
+	if (!/nvidia/i.test(card)) return;
+	avoidHardware = software = true;
+	if (!stripes.length) return;
+	resetDecoder();
+	requestKeyframe(true);
+}
+
 function makeDecoder(i: number, codec: string): VideoDecoder {
 	const sd = stripeState(i);
+	sd.works = false;
 	const dec = new VideoDecoder({
 		output: (frame) => {
+			sd.works = true;
 			const id = sd.ids.get(frame.timestamp);
 			sd.ids.delete(frame.timestamp);
 			const f = id === undefined ? undefined : frames.get(id);
@@ -295,6 +369,11 @@ function makeDecoder(i: number, codec: string): VideoDecoder {
 		},
 		error: (e) => {
 			post({ t: 'log', s: `stripe ${i} decoder error: ${e.message}` });
+			// A broken hardware decoder fails on every keyframe, for good. Try the other kind
+			// if this one never worked or keeps failing; a glitch only needs a keyframe.
+			const now = performance.now();
+			if (!sd.works || now - decoderErrorAt < ERROR_AGAIN) software = !software;
+			decoderErrorAt = now;
 			resetDecoder();
 			requestKeyframe();
 		},
@@ -302,9 +381,89 @@ function makeDecoder(i: number, codec: string): VideoDecoder {
 	dec.configure({
 		codec,
 		optimizeForLatency: true,
-		hardwareAcceleration: 'no-preference',
+		hardwareAcceleration: software ? 'prefer-software' : 'no-preference',
 	});
 	return dec;
+}
+
+interface Out {
+	writer: WritableStreamDefaultWriter<VideoFrame>;
+	writing: boolean;
+	next: VideoFrame | null;
+}
+/** One <video> track per stripe, once the page has built them for this layout. */
+let outs: Out[] = [];
+/** The newest frame of each stripe that came before them. */
+let early: StripeFrame[] = [];
+/** Hellos passed to the page, which answers each with its tracks. */
+let hellos = 0;
+
+/** The page is building new tracks: end the old ones. */
+function endTracks() {
+	for (const o of outs) {
+		o.next?.close();
+		o.next = null;
+		o.writer.close().catch(() => {});
+	}
+	outs = [];
+}
+
+/** The tracks can't be written from here: draw on the canvas instead. */
+function useCanvas(why: string) {
+	if (!presentToMain) return;
+	post({ t: 'log', s: 'drawing on the canvas: ' + why });
+	presentToMain = false;
+	endTracks();
+	draw(early.splice(0));
+	post({ t: 'canvas' });
+	requestKeyframe(true);
+}
+
+// At most one write in flight per track; a newer frame replaces a waiting one.
+function write(o: Out, frame: VideoFrame) {
+	if (o.writing) {
+		o.next?.close();
+		o.next = frame;
+		return;
+	}
+	o.writing = true;
+	o.writer
+		.write(frame)
+		.catch((e) => {
+			if (outs.includes(o)) useCanvas(String(e));
+		})
+		.finally(() => {
+			// The track closes frames it takes, but not ones it refuses or gets a copy of.
+			frame.close();
+			o.writing = false;
+			const next = o.next;
+			o.next = null;
+			if (next) write(o, next);
+		});
+}
+
+function draw(parts: StripeFrame[]) {
+	for (const g of parts) {
+		if (ctx && !noDraw) ctx.drawImage(g.frame, 0, g.y);
+		g.frame.close();
+	}
+}
+
+function present(parts: StripeFrame[]) {
+	if (!presentToMain) return draw(parts);
+	if (!outs.length) {
+		for (const g of parts) {
+			const at = early.findIndex((o) => o.i === g.i);
+			if (at >= 0) early.splice(at, 1)[0].frame.close();
+			early.push(g);
+		}
+		return;
+	}
+	for (const g of parts) {
+		const o = outs[g.i];
+		if (o) write(o, g.frame);
+		else g.frame.close();
+	}
 }
 
 /** Present every complete frame at the head of the queue. */
@@ -316,19 +475,9 @@ function flush() {
 		order.shift();
 		frames.delete(id);
 		if (!f) continue;
-		if (f.got.length) {
-			if (presentToMain)
-				post(
-					{ t: 'frames', parts: f.got },
-					f.got.map((g) => g.frame)
-				);
-			else
-				for (const g of f.got) {
-					if (ctx && !noDraw) ctx.drawImage(g.frame, 0, g.y);
-					g.frame.close();
-				}
-		}
+		if (f.got.length) present(f.got);
 		send(cmd.ack(id));
+		if (!f.t0) continue;
 		st.frames++;
 		st.decodeMs += performance.now() - f.t0;
 	}
@@ -340,11 +489,22 @@ function onVideo(b: Uint8Array) {
 	st.bytes += b.length;
 	let f = frames.get(h.frame);
 	if (!f) {
-		f = { need: h.parts, got: [], t0: performance.now() };
+		// Parts come in order: what an earlier frame still lacks was from before a reset.
+		if (newest) {
+			newest.need -= newest.due;
+			newest.due = 0;
+		}
+		newest = f = {
+			need: h.parts,
+			due: h.parts,
+			got: [],
+			t0: performance.now(),
+		};
 		frames.set(h.frame, f);
 		order.push(h.frame);
 		st.pipeMs += h.pipe / 10;
 	}
+	if (--f.due === 0) send(cmd.received(h.frame));
 	const sd = stripeState(h.stripe);
 	if (sd.waitingKey && !h.key) {
 		f.need--;
@@ -465,10 +625,30 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 	switch (m.t) {
 		case 'init':
 			canvas = m.canvas;
+			exact.attach(m.exact);
 			url = m.url;
 			presentToMain = m.presentToMain;
 			ctx = get2dContext(canvas);
 			connect();
+			checkHardware().catch(() => {});
+			break;
+		case 'tracks':
+			// Tracks for an earlier hello are for <video>s already gone.
+			if (m.hello !== hellos || !presentToMain) {
+				for (const t of m.tracks) t.close().catch(() => {});
+				break;
+			}
+			if (!m.tracks.length) {
+				useCanvas('the tracks could not be sent to the worker');
+				break;
+			}
+			endTracks();
+			outs = m.tracks.map((t) => ({
+				writer: t.getWriter(),
+				writing: false,
+				next: null,
+			}));
+			present(early.splice(0));
 			break;
 		case 'retry':
 			connect();
@@ -504,6 +684,8 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			if (wantVideo !== m.on) {
 				wantVideo = m.on;
 				if (m.on) resetDecoder();
+				// Clears don't come while the page is hidden.
+				exact.clear();
 				send(cmd.video(m.on));
 			}
 			break;
@@ -514,3 +696,8 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			break;
 	}
 });
+
+// Only the tracks are of a kind a browser may fail to receive.
+self.addEventListener('messageerror', () =>
+	useCanvas('the tracks could not be received')
+);

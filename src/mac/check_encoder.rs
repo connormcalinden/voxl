@@ -1,10 +1,9 @@
-//! `voxl --check-encoder`: encodes a synthetic desktop with x264 and with VideoToolbox the
-//! way the host does, and checks the streams. It captures nothing, so it needs no
-//! permission, viewer or running host.
-//!
-//! Linux compiles it for its tests only, which check x264's stream.
+//! `voxl --check-encoder`: encodes a synthetic desktop with x264 and with VideoToolbox (on
+//! Linux: NVENC) the way the host does, and checks the streams. It captures nothing, so it
+//! needs no permission, viewer or running host.
 
 use crate::encoder::{Csp, Encoder, EncoderConfig, Planes};
+use crate::hub::HARDWARE;
 use std::time::{Duration, Instant};
 
 const W: usize = 2560;
@@ -35,10 +34,9 @@ const PAGE_H: usize = WIN.3 + SCROLL * SCROLL_PX;
 const LETTER: (usize, usize) = (960, 800);
 
 /// Runs the check and ends the process: 0 if both encoders work, else 1.
-#[cfg(target_os = "macos")]
 pub fn run() -> ! {
     let (tx, rx) = std::sync::mpsc::channel();
-    // On its own thread, so a call into VideoToolbox that never returns can't keep the
+    // On its own thread, so a call into the encoder that never returns can't keep the
     // process alive.
     std::thread::spawn(move || tx.send(check()));
     let ok = rx
@@ -51,7 +49,6 @@ pub fn run() -> ! {
     unsafe { libc::_exit(!ok as i32) }
 }
 
-#[cfg(target_os = "macos")]
 fn check() -> bool {
     println!("Encoding {W}x{H} at {FPS} fps: a page scrolling, still, then a letter changing.");
     println!(
@@ -79,9 +76,14 @@ fn check() -> bool {
     };
     let memory = || Ok(vec![Canvas::memory()]);
     pass("x264", false, memory());
-    let surfaces = (0..3).map(|_| Canvas::surface()).collect();
-    pass("VideoToolbox, no copy", true, surfaces);
-    pass("VideoToolbox, copying", true, memory());
+    #[cfg(target_os = "macos")]
+    {
+        let surfaces = (0..3).map(|_| Canvas::surface()).collect();
+        pass("VideoToolbox, no copy", true, surfaces);
+        pass("VideoToolbox, copying", true, memory());
+    }
+    #[cfg(target_os = "linux")]
+    pass("NVENC", true, memory());
     println!("CPU ms is this process's per frame, without drawing the test picture.");
     if failures.is_empty() {
         println!("Encoder check passed.");
@@ -104,7 +106,6 @@ struct Report {
 }
 
 impl Report {
-    #[cfg(target_os = "macos")]
     fn print(&self, name: &str) {
         let mut ms = self.ms.clone();
         ms.sort_by(f64::total_cmp);
@@ -148,7 +149,9 @@ fn encode(
         hardware,
     })?;
     if enc.is_hardware() != hardware {
-        return Err("VideoToolbox isn't available (the reason is logged above)".into());
+        return Err(format!(
+            "{HARDWARE} isn't available (the reason is logged above)"
+        ));
     }
     let mut r = Report::default();
     let period = Duration::from_secs(1) / FPS;
@@ -179,9 +182,17 @@ fn encode(
             i as i64 * 1000 / FPS as i64
         };
         let mut out = Vec::new();
+        let picture = canvas.lock(false)?;
+        // Linux captures I420, the only format NVENC gets.
+        #[cfg(target_os = "linux")]
+        let split = Split::new(&picture.planes(), hardware);
+        #[cfg(target_os = "linux")]
+        let planes = split.as_ref().map_or(picture.planes(), |s| s.planes());
+        #[cfg(target_os = "macos")]
+        let planes = picture.planes();
         let (t, cpu) = (Instant::now(), cpu_ms());
         let e = enc.encode(
-            &canvas.lock(false)?.planes(),
+            &planes,
             ts,
             force,
             None,
@@ -227,6 +238,49 @@ impl Report {
         }
         self.delivered += force as usize;
         Ok(())
+    }
+}
+
+/// A canvas's chroma as two planes.
+#[cfg(target_os = "linux")]
+struct Split<'a> {
+    y: &'a [u8],
+    stride_y: usize,
+    uv: [Vec<u8>; 2],
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Split<'a> {
+    fn new(p: &Planes<'a>, wanted: bool) -> Option<Self> {
+        let Planes::Nv12 {
+            y,
+            uv,
+            stride_y,
+            stride_uv,
+        } = *p
+        else {
+            return None;
+        };
+        let every = |first: usize| {
+            uv.chunks(stride_uv)
+                .flat_map(|row| row[..W].iter().skip(first).step_by(2).copied())
+                .collect()
+        };
+        wanted.then(|| Split {
+            y,
+            stride_y,
+            uv: [every(0), every(1)],
+        })
+    }
+
+    fn planes(&self) -> Planes<'_> {
+        Planes::I420 {
+            y: self.y,
+            u: &self.uv[0],
+            v: &self.uv[1],
+            stride_y: self.stride_y,
+            stride_uv: W / 2,
+        }
     }
 }
 

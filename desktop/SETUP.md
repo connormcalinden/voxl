@@ -56,6 +56,8 @@ Equivalent commands for a fresh launch
 ./voxl --backend=portal --addr=127.0.0.1 --port=6902 --microphone-extension --camera-extension
 ```
 
+On Linux with an NVIDIA GPU, Voxl encodes on the GPU. `./voxl --check-encoder` tests it, and `--encoder=x264` turns it off.
+
 ## 4. Connect from the viewer
 
 Use a trusted HTTPS reverse proxy pointing to the host's port 6902, or use the following SSH tunnel. Use HTTPS or a loopback URL because the browser needs a [secure context to capture devices](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia). Do not expose unencrypted Voxl directly to the internet.

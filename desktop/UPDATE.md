@@ -1,14 +1,27 @@
-# Voxl desktop build 10
+# Voxl desktop build 11
 
 For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep the previous executable until you have tested remote control and a call. This build was compiled on Linux for macOS 14+ (Apple Silicon and Intel) and CachyOS x86-64. From build 10 the Mac executable is signed with one certificate that stays the same, so macOS keeps its permissions across updates (see [Mac permissions](#mac-permissions)). Its x264 and Opus are built in, so it no longer needs Homebrew, and removing or upgrading those formulas cannot stop it from starting.
 
-## Upgrading from builds 3–9
+## What's new in build 11
+
+- **Sharper text.** Text on a still screen now sharpens until it reaches full quality. Before, sharpening could stop early and leave it blurry.
+- **Pixel-perfect text.** Once text stops moving, Voxl sends it exactly as it is on the host, in full colour. If reading the screen for this fails or is slow, it takes a break by itself. `--exact-text=off` turns it off.
+- **Quicker reaction to the network.** When the connection slows down, Voxl drops the bitrate within a fraction of a second, so less delay builds up. When something else is using the connection, it keeps its share.
+- **Less work per frame.** The built-in x264 encodes changed parts of the screen faster. On KDE Plasma, Voxl converts frames on the GPU and falls back to the old way if that fails. `--portal-capture=shm` always uses the old way.
+- **Better on slow links and slow devices.** Sharpening goes out in smaller pieces, so new changes wait less behind it. A device that can't decode every frame gets each one as it is ready for it, so it lags less.
+- **Shorter audio delay**, and sound no longer stays late after a network hiccup.
+- **Fewer black screens.** The viewer recovers from more decoder and browser failures.
+- **NVIDIA encoding on Linux.** Computers with an NVIDIA GPU use it automatically, which frees most of the CPU time Voxl took (see [NVIDIA encoding on Linux](#nvidia-encoding-on-linux)).
+
+Refresh the viewer page after the host updates.
+
+## Upgrading from builds 3–10
 
 The Mac host serves the updated viewer. Keep the existing pairing key, password and LaunchAgent settings. No new driver or browser permission is required by the extension.
 
-1. **Update while disconnected.** If automatic updates are enabled, the next scheduled check can install build 10 on CachyOS. On a Mac, do the first upgrade to build 10 by hand, as below. Later ones can be automatic. To check and apply from a local Mac session, run `python3 ~/.local/share/voxl-updates/voxl-update apply`. Confirm the installed build in the output or updater log.
+1. **Update while disconnected.** If automatic updates are enabled, the next scheduled check can install this build, on a Mac only if it already runs build 10 or later. On a Mac with an older build, do this upgrade by hand, as below. Later ones can be automatic. To check and apply from a local Mac session, run `python3 ~/.local/share/voxl-updates/voxl-update apply`. Confirm the installed build in the output or updater log.
 2. **For a manual upgrade**, extract the Mac ZIP and run `./check-mac` before stopping the host. Back up the executable, replace it in place and restart the same service with both `--microphone-extension` and `--camera-extension`. Run `./setup-camera files` in the new folder. The first build signed with the certificate has to be approved once under [Mac permissions](#mac-permissions). Restore the backup and restart the original service if the new host fails.
-3. **Coming from build 5 or older, reload the Meet extension** (builds 6 to 9 already have the same version) in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.5.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
+3. **Coming from build 5 or older, reload the Meet extension** (builds 6 to 10 already have the same version) in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.5.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
 4. **Refresh the Voxl viewer** on CachyOS with **Ctrl+Shift+R**. Share both devices and select **Voxl Camera** and **Voxl Microphone** in Meet. Confirm video, speech and keyboard input.
 
 ### Check the media connections
@@ -98,6 +111,14 @@ for i in {1..30}; do sleep 1; launchctl bootstrap gui/$UID "$plist" && break; do
 
 Automatic updates and rollbacks replace only the executable and extension files. They never change the LaunchAgent, so the option stays on. Builds before 8 ignore it and use x264.
 
+## NVIDIA encoding on Linux
+
+On a computer with an NVIDIA GPU, Voxl encodes on the GPU instead of the CPU. Session settings show `NVENC (hardware)`. In the extracted folder on that computer, `./voxl --check-encoder` tests x264 and the GPU without capturing the screen.
+
+**Turn it off** by adding `--encoder=x264` to the options your service starts Voxl with, and restart it.
+
+**What happens if it fails.** Voxl uses x264 if the GPU is unavailable. If the encoder keeps failing, Voxl reopens it once, then uses x264. If it stops answering, the picture freezes for one to two seconds and Voxl continues with x264 until its next restart. The log names each case.
+
 ## First upgrade from build 1 or 2
 
 1. Extract the archive in a new folder. On Mac, run `./check-mac` as your desktop user. On Linux run `./voxl --version`. Stop if this fails. The CLI version is still 0.4.1.
@@ -108,7 +129,7 @@ Automatic updates and rollbacks replace only the executable and extension files.
 
 ## Automatic updates
 
-Enable once on the host after verifying build 10. Use Python 3.10 or newer and a user-owned standalone executable. On Mac, replace both placeholders with the actual executable path and the existing LaunchAgent's Label. The service must already be running.
+Enable once on the host after verifying build 10 or later. Use Python 3.10 or newer and a user-owned standalone executable. On Mac, replace both placeholders with the actual executable path and the existing LaunchAgent's Label. The service must already be running.
 
 ```sh
 python3 ./voxl-update enable --binary "/path/to/voxl" --service "your.launchagent.label"

@@ -4,7 +4,8 @@
 //! a `FrameQueue::buffer`, copies the BGRx pixels into it (keeping the stream's row
 //! stride, padding included), and `push`es a `Frame` with the buffer's damage
 //! rectangles (SPA_META_VideoDamage; None if the compositor sent none, which means
-//! everything changed). Cursor bitmaps (SPA_META_Cursor) go straight to clients with
+//! everything changed). A frame converted on the GPU (gpu.rs) comes as I420 instead; its
+//! BGRx stays there, and `read_rows` gets it for screenshots. Cursor bitmaps (SPA_META_Cursor) go straight to clients with
 //! `crate::desktop::publish_cursor`; positions aren't needed, clients draw the cursor
 //! where their own pointer is.
 //!
@@ -51,9 +52,10 @@ pub struct Rect {
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// Bytes per row, at least `width * 4` (PipeWire buffers may pad rows).
+    /// Bytes per row, at least `width * 4` (PipeWire buffers may pad rows); 0 for I420.
     pub stride: usize,
-    /// BGRx (or BGRA, alpha ignored) pixels: `stride * rows` bytes, B first.
+    /// BGRx (or BGRA, alpha ignored) pixels: `stride * rows` bytes, B first. Or I420 of the
+    /// size rounded down to even numbers, plane after plane without padding (`planes`).
     pub data: Vec<u8>,
     /// `Some((y0, y1))` if `data` holds only rows `[y0, y1)` to patch into the current frame.
     pub band: Option<(u32, u32)>,
@@ -62,6 +64,55 @@ pub struct Frame {
     /// The first frame after the stream was resumed: its damage doesn't count what
     /// changed while it was paused.
     pub resumed: bool,
+}
+
+impl Frame {
+    fn is_i420(&self) -> bool {
+        self.stride == 0
+    }
+
+    /// Bytes `data` has to hold for `rows` rows.
+    fn bytes(&self, rows: usize) -> usize {
+        match self.stride {
+            0 => (self.width as usize & !1) * (rows & !1) * 3 / 2,
+            stride => stride * rows,
+        }
+    }
+
+    /// I420: where rows [y0, y1) (even) are in data of `rows` rows, as (offset, length) for
+    /// each plane.
+    fn planes(&self, rows: usize, y0: usize, y1: usize) -> [(usize, usize); 3] {
+        let (w, rows) = (self.width as usize & !1, rows & !1);
+        let chroma = |plane: usize| {
+            let at = w * rows + plane * (w / 2) * (rows / 2);
+            (at + y0 / 2 * (w / 2), (y1 - y0) / 2 * (w / 2))
+        };
+        [(y0 * w, (y1 - y0) * w), chroma(0), chroma(1)]
+    }
+
+    /// Whether pixels [x0, x1) x [y0, y1) (from even ones) are the same in `other`, a whole
+    /// frame like this one of the same size and kind.
+    fn same(&self, other: &Frame, x0: usize, x1: usize, y0: usize, y1: usize) -> bool {
+        if !self.is_i420() {
+            return (y0..y1).all(|y| {
+                let (a, b) = (y * self.stride, y * other.stride);
+                self.data[a + x0 * 4..a + x1 * 4] == other.data[b + x0 * 4..b + x1 * 4]
+            });
+        }
+        let (w, h) = (self.width as usize & !1, self.height as usize & !1);
+        // The odd last column or row has no pixels here.
+        let (x1, y1) = (x1.min(w), y1.min(h));
+        if x1 <= x0 || y1 <= y0 {
+            return true;
+        }
+        let planes = self.planes(h, y0, y1);
+        planes.into_iter().zip([1, 2, 2]).all(|((at, len), sub)| {
+            let row = w / sub;
+            (at..at + len).step_by(row).all(|l| {
+                self.data[l + x0 / sub..l + x1 / sub] == other.data[l + x0 / sub..l + x1 / sub]
+            })
+        })
+    }
 }
 
 /// What the unconsumed frame slot holds for a given stream size, so the producer can
@@ -242,6 +293,12 @@ impl FrameQueue {
         }
     }
 
+    /// Takes the frame waiting, if it has this size.
+    pub(super) fn take(&self, size: (u32, u32)) -> Option<Frame> {
+        let next = &mut self.slot.lock().next;
+        next.take_if(|f| (f.width, f.height) == size)
+    }
+
     /// Size of the frame waiting, if any.
     fn next_size(&self) -> Option<(u32, u32)> {
         self.slot.lock().next.as_ref().map(|f| (f.width, f.height))
@@ -351,6 +408,8 @@ impl DamageAcc {
 const PAUSE_AFTER: Duration = Duration::from_secs(10);
 /// How long a screenshot waits for the first frame after a resume.
 const RESUME_WAIT: Duration = Duration::from_secs(1);
+/// How long `exact_rows` may hold up the capture thread: about 1 ms is usual.
+const EXACT_WAIT: Duration = Duration::from_millis(20);
 
 pub struct Capturer {
     /// The capture: the frame's size rounded down to even numbers (module docs).
@@ -378,8 +437,8 @@ impl Capturer {
     pub fn new(session: &Arc<Session>) -> Result<Self, String> {
         session.resume();
         let mut frame = session.frames.wait_full_frame(Duration::from_secs(10))?;
-        if frame.stride < frame.width as usize * 4
-            || frame.data.len() < frame.stride * frame.height as usize
+        if (!frame.is_i420() && frame.stride < frame.width as usize * 4)
+            || frame.data.len() < frame.bytes(frame.height as usize)
         {
             return Err(format!(
                 "portal: bad frame {}x{} stride {} ({} bytes)",
@@ -486,21 +545,27 @@ impl Capturer {
                 None => None,
             }
         };
-        let Some(mut f) = f else {
-            return Ok(());
-        };
+        if let Some(f) = f {
+            self.take_in(f);
+        }
+        Ok(())
+    }
+
+    /// Makes `f` (of the current size) the current frame and notes what changed.
+    fn take_in(&mut self, mut f: Frame) {
+        let q = &self.session.frames;
         if let Some((y0, y1)) = f.band {
             let valid = f.width == self.frame.width
                 && f.height == self.frame.height
                 && f.stride == self.frame.stride
                 && y0 <= y1
                 && y1 <= self.frame.height
-                && (y1 - y0) as usize * f.stride <= f.data.len()
-                && y1 as usize * self.frame.stride <= self.frame.data.len();
+                && f.bytes((y1 - y0) as usize) <= f.data.len()
+                && self.frame.bytes(y1 as usize) <= self.frame.data.len();
             if !valid {
                 q.recycle_band(f.data);
                 q.request_full();
-                return Ok(());
+                return;
             }
         }
         if f.resumed && f.band.is_none() {
@@ -522,7 +587,13 @@ impl Capturer {
             let y0 = y0 as usize;
             let y1 = y1 as usize;
             let bytes = (y1 - y0) * f.stride;
-            if bytes > 0 {
+            if f.is_i420() {
+                let from = f.planes(y1 - y0, 0, y1 - y0);
+                let to = f.planes(f.height as usize, y0, y1);
+                for ((a, n), (b, _)) in from.into_iter().zip(to) {
+                    self.frame.data[b..b + n].copy_from_slice(&f.data[a..a + n]);
+                }
+            } else if bytes > 0 {
                 let dst_off = y0 * self.frame.stride;
                 self.frame.data[dst_off..dst_off + bytes].copy_from_slice(&f.data[..bytes]);
             }
@@ -540,7 +611,6 @@ impl Capturer {
             self.state.changes.clear();
             a.set_stale(false);
         }
-        Ok(())
     }
 
     pub fn take_damage(&mut self) -> Result<Option<Band>, String> {
@@ -557,6 +627,16 @@ impl Capturer {
     }
 
     pub fn convert(&self, dst: &mut crate::convert::I420, y0: usize, y1: usize, threads: usize) {
+        if self.frame.is_i420() {
+            // Converted already.
+            let src = &self.frame.data;
+            let [y, u, v] = self.frame.planes(self.frame.height as usize, y0, y1);
+            let c = y0 / 2 * dst.stride_uv();
+            dst.y[y0 * dst.width..][..y.1].copy_from_slice(&src[y.0..][..y.1]);
+            dst.u[c..][..u.1].copy_from_slice(&src[u.0..][..u.1]);
+            dst.v[c..][..v.1].copy_from_slice(&src[v.0..][..v.1]);
+            return;
+        }
         crate::convert::convert_band(&self.frame.data, self.frame.stride, dst, y0, y1, threads);
     }
 
@@ -574,16 +654,66 @@ impl Capturer {
             self.pump()?;
         }
         self.pump()?;
-        let (row, h) = (self.state.width as usize * 4, self.state.height as usize);
-        let mut out = Vec::with_capacity(row * h);
-        for line in self.frame.data.chunks(self.frame.stride).take(h) {
+        self.read_rows(0, self.state.height)
+    }
+
+    /// Rows [y0, y1) of the current frame as BGRx, `width * 4` bytes each: the pixels as the
+    /// compositor drew them, also when the frame was converted on the GPU (about 1 ms for a
+    /// whole 1080p screen then). A newer frame may be taken in for that (`damaged`): the
+    /// rows are the current frame's, never newer than what `changes` and the damage say.
+    pub fn read_rows(&mut self, y0: u32, y1: u32) -> Result<Vec<u8>, String> {
+        let h = self.state.height;
+        let (y0, y1) = (y0.min(h) as usize, y1.min(h) as usize);
+        if y1 <= y0 {
+            return Ok(Vec::new());
+        }
+        let row = self.state.width as usize * 4;
+        // If the GPU fails, the stream goes on through shared memory: wait for that frame.
+        let until = Instant::now() + RESUME_WAIT;
+        while self.frame.is_i420() {
+            let left = until.saturating_duration_since(Instant::now());
+            let size = self.stream_size();
+            if let Some(rows) = self.session.read_rows(size, y0, y1, left) {
+                if let Some(f) = rows.pending {
+                    self.take_in(f);
+                }
+                return Ok(rows.data);
+            }
+            if left.is_zero() || self.resize_pending {
+                log::debug!("portal: no BGRx for this frame; from its I420");
+                let mut all = vec![0; row * h as usize];
+                let at = self.frame.planes(h as usize, 0, h as usize).map(|p| p.0);
+                crate::convert::i420_to_bgrx(&self.frame.data, at, &mut all, row / 4, h as usize);
+                return Ok(all[y0 * row..y1 * row].to_vec());
+            }
+            crate::hub::wait_any(&[self.fd()], 5);
+            self.pump()?;
+        }
+        let mut out = Vec::with_capacity(row * (y1 - y0));
+        let lines = self.frame.data.chunks(self.frame.stride);
+        for line in lines.skip(y0).take(y1 - y0) {
             out.extend_from_slice(&line[..row]);
         }
         Ok(out)
     }
 
+    /// `read_rows` for exact.rs, on the capture thread: it doesn't wait for a GPU that is
+    /// busy, nor make do with the I420 frame's colours.
+    pub fn exact_rows(&mut self, y0: usize, y1: usize) -> Result<Vec<u8>, String> {
+        if !self.frame.is_i420() {
+            return self.read_rows(y0 as u32, y1 as u32);
+        }
+        let size = self.stream_size();
+        let rows = self.session.read_rows(size, y0, y1, EXACT_WAIT);
+        let rows = rows.ok_or("the GPU doesn't answer in time")?;
+        if let Some(f) = rows.pending {
+            self.take_in(f);
+        }
+        Ok(rows.data)
+    }
+
     pub fn bgrx(&self) -> Option<(&[u8], usize)> {
-        Some((&self.frame.data, self.frame.stride))
+        (!self.frame.is_i420()).then_some((&self.frame.data, self.frame.stride))
     }
 
     pub fn needs_rebuild(&self) -> bool {
@@ -599,13 +729,12 @@ impl Capturer {
 }
 
 /// The 16x16 blocks that differ between two frames of the same size, as rectangles (runs
-/// of blocks along each row of blocks); the whole frame if the sizes differ.
+/// of blocks along each row of blocks); the whole frame if they can't be compared.
 fn diff(old: &Frame, new: &Frame) -> Vec<Rect> {
     let (w, h) = (new.width, new.height);
-    if (old.width, old.height) != (w, h) {
+    if (old.width, old.height, old.is_i420()) != (w, h, new.is_i420()) {
         return vec![Rect { x: 0, y: 0, w, h }];
     }
-    let row = w as usize * 4;
     let mut out = Vec::new();
     for by in (0..h).step_by(16) {
         let bh = 16.min(h - by);
@@ -621,11 +750,8 @@ fn diff(old: &Frame, new: &Frame) -> Vec<Rect> {
             }
         };
         for bx in (0..w).step_by(16) {
-            let (x0, x1) = (bx as usize * 4, (bx as usize * 4 + 64).min(row));
-            let changed = (by..by + bh).any(|y| {
-                let (o, n) = (y as usize * old.stride, y as usize * new.stride);
-                old.data[o + x0..o + x1] != new.data[n + x0..n + x1]
-            });
+            let (x1, y1) = ((bx + 16).min(w), by + bh);
+            let changed = !new.same(old, bx as usize, x1 as usize, by as usize, y1 as usize);
             if changed {
                 run.get_or_insert(bx);
             } else {
@@ -893,6 +1019,150 @@ mod tests {
             c.take_damage().unwrap().map(|b| (b.y0, b.y1)),
             Some((16, 24))
         );
+    }
+
+    /// An I420 frame of a size, all of it (or the rows of `band`) filled per plane.
+    fn i420(w: u32, h: u32, fill: [u8; 3], band: Option<(u32, u32)>) -> Frame {
+        let mut f = Frame {
+            width: w,
+            height: h,
+            stride: 0,
+            data: Vec::new(),
+            band,
+            damage: band.map(|(y0, y1)| {
+                vec![Rect {
+                    x: 0,
+                    y: y0 as i32,
+                    w,
+                    h: y1 - y0,
+                }]
+            }),
+            resumed: false,
+        };
+        let rows = band.map_or(h, |(a, b)| b - a) as usize & !1;
+        for ((_, n), v) in f.planes(rows, 0, rows).into_iter().zip(fill) {
+            f.data.extend(std::iter::repeat_n(v, n));
+        }
+        assert_eq!(f.data.len(), f.bytes(rows));
+        f
+    }
+
+    #[test]
+    fn frames_converted_on_the_gpu_are_patched_compared_and_handed_on() {
+        let s = Session::for_test(crate::hub::Hub::new());
+        // An odd size: the planes are those of the even one.
+        s.frames.push(i420(65, 49, [10, 20, 30], None));
+        let mut c = Capturer::new(&s).unwrap();
+        assert_eq!((c.state.width, c.state.height), (64, 48));
+        s.frames.push(i420(65, 49, [40, 50, 60], Some((16, 20))));
+        c.pump().unwrap();
+        let mut out = crate::convert::I420::new(64, 48);
+        c.convert(&mut out, 0, 48, 4);
+        for (y, line) in out.y.chunks(64).enumerate() {
+            let want = if (16..20).contains(&y) { 40 } else { 10 };
+            assert!(line.iter().all(|&v| v == want), "row {y}");
+        }
+        for (y, (u, v)) in out.u.chunks(32).zip(out.v.chunks(32)).enumerate() {
+            let want = if (8..10).contains(&y) {
+                (50, 60)
+            } else {
+                (20, 30)
+            };
+            assert!(u.iter().zip(v).all(|(&u, &v)| (u, v) == want), "row {y}");
+        }
+        // After a resume, only what differs counts, in luma or in chroma.
+        c.take_damage().unwrap();
+        let mut f = i420(65, 49, [10, 20, 30], None);
+        for ((at, n), v) in f.planes(48, 16, 20).into_iter().zip([40, 50, 60]) {
+            f.data[at..at + n].fill(v);
+        }
+        f.resumed = true;
+        let blue = f.planes(48, 40, 48)[1].0 + 16;
+        f.data[blue] = 21; // x 32, y 40
+        assert_eq!(
+            diff(&c.frame, &f),
+            vec![Rect {
+                x: 32,
+                y: 32,
+                w: 16,
+                h: 16
+            }]
+        );
+        // The stream went on through shared memory: everything is new, and screenshots
+        // come from it.
+        s.frames.push(full(65, 49, 7, false));
+        c.pump().unwrap();
+        let b = c.take_damage().unwrap().unwrap();
+        assert_eq!((b.y0, b.y1), (0, 48));
+        assert_eq!(c.read_rows(4, 6).unwrap(), vec![7; 2 * 64 * 4]);
+    }
+
+    #[test]
+    fn rows_that_come_too_late_leave_the_waiting_frame_alone() {
+        use super::super::{Control, StreamInfo, StreamStatus};
+        let frames = Arc::new(FrameQueue::new().unwrap());
+        let (slow, asked) = std::sync::mpsc::channel();
+        let s = Session {
+            hub: crate::hub::Hub::new(),
+            frames: frames.clone(),
+            stream: StreamInfo::default(),
+            eis: Mutex::new(None),
+            control: Box::new(move |c| {
+                if let Control::Read(r) = c {
+                    let _ = slow.send(r);
+                }
+                true
+            }),
+            resizable: false,
+            status: Arc::new(StreamStatus::new()),
+            close: Mutex::new(None),
+        };
+        frames.push(i420(64, 48, [2, 2, 2], Some((8, 10))));
+        let rows = s.read_rows((64, 48), 0, 48, Duration::from_millis(5));
+        assert!(rows.is_none());
+        asked.recv().unwrap().answer(Some(vec![9]), &frames);
+        assert!(frames.next_size().is_some());
+    }
+
+    #[test]
+    fn rows_from_the_gpu_come_with_the_changes_in_them() {
+        use super::super::{Control, StreamInfo, StreamStatus};
+        let frames = Arc::new(FrameQueue::new().unwrap());
+        let gpu = frames.clone();
+        let s = Arc::new(Session {
+            hub: crate::hub::Hub::new(),
+            frames: frames.clone(),
+            stream: StreamInfo::default(),
+            eis: Mutex::new(None),
+            // The stream thread: a change it has taken in is waiting, and another follows.
+            control: Box::new(move |c| {
+                if let Control::Read(r) = c {
+                    let data = vec![9; (r.y1 - r.y0) * 64 * 4];
+                    r.answer(Some(data), &gpu);
+                    gpu.push(i420(64, 48, [2, 2, 2], Some((32, 34))));
+                }
+                true
+            }),
+            resizable: false,
+            status: Arc::new(StreamStatus::new()),
+            close: Mutex::new(None),
+        });
+        frames.push(i420(64, 48, [1, 1, 1], None));
+        let mut c = Capturer::new(&s).unwrap();
+        c.state.changes.clear();
+        frames.push(i420(64, 48, [2, 2, 2], Some((8, 10))));
+        assert_eq!(c.read_rows(0, 48).unwrap(), vec![9; 64 * 48 * 4]);
+        // The waiting change is in the rows and noted; the later one is neither.
+        assert_eq!(c.state.changes, vec![(0, 8, 64, 10)]);
+        assert!(c.state.damaged);
+        assert!(frames.next_size().is_some());
+        // A stream thread that has nothing: from the I420, rather than nothing.
+        let s = Session::for_test(crate::hub::Hub::new());
+        s.frames.push(i420(64, 48, [235, 128, 128], None));
+        let mut c = Capturer::new(&s).unwrap();
+        assert_eq!(c.read_rows(0, 2).unwrap(), vec![255; 2 * 64 * 4]);
+        // Which isn't exact.
+        assert!(c.exact_rows(0, 2).is_err());
     }
 
     #[test]

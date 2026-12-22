@@ -1,58 +1,37 @@
 // Presenting decoded frames and fitting the desktop to the window.
-import type { Stripe, StripeFrame } from '../protocol';
+import type { Stripe } from '../protocol';
 import type { App } from './app';
 
-interface StripeOut {
-	video: HTMLVideoElement;
-	writer: WritableStreamDefaultWriter<VideoFrame>;
-	writing: boolean;
-	next: VideoFrame | null;
-}
+const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
 
 /**
  * Prefer handing decoded frames to a <video> via MediaStreamTrackGenerator: the
  * compositor scans YUV out directly instead of rasterizing into a 2D canvas. One
- * <video> per encoded stripe, stacked; the worker hands over every stripe of a frame
- * in one message so they are written to their tracks together.
+ * <video> per encoded stripe, stacked; the worker writes every stripe of a frame to its
+ * track itself, so nothing this thread does holds a frame up.
  */
-// At most one write in flight per track; a newer frame replaces a waiting one.
-function write(o: StripeOut, frame: VideoFrame) {
-	if (o.writing) {
-		o.next?.close();
-		o.next = frame;
-		return;
-	}
-	o.writing = true;
-	o.writer
-		.write(frame)
-		.catch(() => {})
-		.finally(() => {
-			o.writing = false;
-			const next = o.next;
-			if (next) {
-				o.next = null;
-				write(o, next);
-			}
-		});
-}
-
-const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
-
 export function createVideo(
 	app: App,
 	canvas: HTMLCanvasElement,
 	useVideo: boolean,
 	onLayout: () => void
 ) {
-	let outs: StripeOut[] = [];
+	let videos: HTMLVideoElement[] = [];
 	let stripes: Stripe[] = [[0, 1]];
+	let hellos = 0;
 	if (useVideo) canvas.style.display = 'none';
+
+	function clear() {
+		for (const v of videos) v.remove();
+		videos = [];
+	}
 
 	function build(list: Stripe[]) {
 		stripes = list;
-		for (const o of outs) o.video.remove();
-		outs = [];
+		hellos++;
+		clear();
 		if (!useVideo) return;
+		const tracks: WritableStream<VideoFrame>[] = [];
 		for (const [y, h] of list) {
 			const gen = new MediaStreamTrackGenerator({ kind: 'video' });
 			const video = document.createElement('video');
@@ -66,21 +45,21 @@ export function createVideo(
 			video.srcObject = new MediaStream([gen]);
 			app.surface.appendChild(video);
 			video.play().catch(() => {});
-			outs.push({
-				video,
-				writer: gen.writable.getWriter(),
-				writing: false,
-				next: null,
-			});
+			videos.push(video);
+			tracks.push(gen.writable);
+		}
+		try {
+			app.post({ t: 'tracks', hello: hellos, tracks }, tracks);
+		} catch {
+			app.post({ t: 'tracks', hello: hellos, tracks: [] });
 		}
 	}
 
-	function present(parts: StripeFrame[]) {
-		for (const p of parts) {
-			const o = outs[p.i];
-			if (o) write(o, p.frame);
-			else p.frame.close();
-		}
+	/** The worker can't write to the tracks and draws on the canvas. */
+	function showCanvas() {
+		useVideo = false;
+		clear();
+		canvas.style.display = '';
 	}
 
 	function layout() {
@@ -102,5 +81,5 @@ export function createVideo(
 		onLayout();
 	}
 
-	return { build, present, layout };
+	return { build, layout, showCanvas };
 }

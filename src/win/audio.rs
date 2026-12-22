@@ -40,6 +40,8 @@ extern "C" {
 
 const RATE: u32 = 48000;
 const FRAME: usize = 480;
+/// Silent frames still sent after sound stops (see audio.rs).
+const SILENT_TAIL: u32 = 100;
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
@@ -48,6 +50,8 @@ struct Encoder {
     /// Interleaved stereo samples waiting for a whole frame.
     pending: Vec<i16>,
     out: Vec<u8>,
+    /// Silent frames in a row.
+    silent: u32,
 }
 
 impl Encoder {
@@ -59,7 +63,12 @@ impl Encoder {
         );
         while self.pending.len() >= FRAME * 2 {
             let pcm: Vec<i16> = self.pending.drain(..FRAME * 2).collect();
-            if pcm.iter().all(|&s| s == 0) {
+            self.silent = if pcm.iter().all(|&s| s == 0) {
+                self.silent.saturating_add(1)
+            } else {
+                0
+            };
+            if self.silent > SILENT_TAIL {
                 continue;
             }
             let n = unsafe {
@@ -246,6 +255,7 @@ pub fn spawn(device_name: String, bitrate: i32, hub: Arc<Hub>) {
                 enc,
                 pending: Vec::with_capacity(FRAME * 4),
                 out: vec![0u8; 4000],
+                silent: SILENT_TAIL,
             };
             let want = || {
                 hub.clients

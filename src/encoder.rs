@@ -1,5 +1,6 @@
 //! The H.264 encoder: libx264 tuned for low-latency desktop streaming, or with
-//! `--encoder=videotoolbox` on a Mac, its media engine (`mac::vt`).
+//! `--encoder=videotoolbox` on a Mac, its media engine (`mac::vt`), or with
+//! `--encoder=nvenc` on Linux, an NVIDIA GPU's encoder (`nvenc`).
 
 #![allow(
     non_camel_case_types,
@@ -31,7 +32,7 @@ pub struct EncoderConfig {
     /// VBV cap in kbit/s (0 = uncapped).
     pub max_kbps: u32,
     pub csp: Csp,
-    /// Encode on the media engine if this machine has one (macOS: VideoToolbox).
+    /// Encode in hardware if this machine can (macOS: VideoToolbox, Linux: NVENC).
     pub hardware: bool,
 }
 
@@ -40,6 +41,8 @@ pub enum Encoder {
     X264(Box<X264>),
     #[cfg(target_os = "macos")]
     VideoToolbox(crate::mac::vt::Encoder),
+    #[cfg(target_os = "linux")]
+    Nvenc(crate::nvenc::Encoder),
     #[cfg(test)]
     Fake(fake::Fake),
 }
@@ -59,13 +62,59 @@ impl Encoder {
                 Err(e) => log::warn!("VideoToolbox unavailable ({e}); encoding with x264"),
             }
         }
+        #[cfg(all(target_os = "linux", not(test)))]
+        if cfg.hardware {
+            match crate::nvenc::Encoder::new(cfg) {
+                Ok(e) => return Ok(Encoder::Nvenc(e)),
+                // The default, so nothing to warn of where there is no NVIDIA GPU.
+                Err(e) => log::info!("NVENC unavailable ({e}); encoding with x264"),
+            }
+        }
         X264::new(cfg).map(|e| Encoder::X264(Box::new(e)))
     }
 
-    /// Encodes on the media engine: x264's threads, macroblock hints and per-frame QPs
-    /// don't apply, and a frame may be dropped (no output).
+    /// Encodes in hardware: x264's threads and per-frame QPs don't apply, and a frame may
+    /// be dropped (no output).
     pub fn is_hardware(&self) -> bool {
         !matches!(self, Encoder::X264(_))
+    }
+
+    /// Whether `encode` has a use for `mb_info`.
+    pub fn takes_hints(&self) -> bool {
+        match self {
+            Encoder::X264(_) => true,
+            #[cfg(target_os = "linux")]
+            Encoder::Nvenc(_) => true,
+            #[cfg(any(target_os = "macos", test))]
+            _ => false,
+        }
+    }
+
+    /// Whether `release` has something to free.
+    pub fn can_release(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Encoder::Nvenc(e) => e.is_open(),
+            _ => false,
+        }
+    }
+
+    /// Frees what a hardware encoder holds while nobody watches. The next frame opens it
+    /// again, and is a keyframe.
+    pub fn release(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Encoder::Nvenc(e) = self {
+            e.release();
+        }
+    }
+
+    /// The most bits a frame that isn't a keyframe should take, for NVENC, which gets them
+    /// here instead of from `set_rate`.
+    pub fn set_frame_bits(&mut self, #[allow(unused)] bits: f64) {
+        #[cfg(target_os = "linux")]
+        if let Encoder::Nvenc(e) = self {
+            e.set_frame_bits(bits, false);
+        }
     }
 
     /// See `X264::set_rate`.
@@ -74,6 +123,8 @@ impl Encoder {
             Encoder::X264(e) => e.set_rate(crf, max_kbps),
             #[cfg(target_os = "macos")]
             Encoder::VideoToolbox(e) => e.set_rate(crf, max_kbps),
+            #[cfg(target_os = "linux")]
+            Encoder::Nvenc(e) => e.set_quality(crf),
             #[cfg(test)]
             Encoder::Fake(_) => {}
         }
@@ -85,12 +136,17 @@ impl Encoder {
             Encoder::X264(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
             #[cfg(target_os = "macos")]
             Encoder::VideoToolbox(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
+            #[cfg(target_os = "linux")]
+            Encoder::Nvenc(e) => {
+                e.set_quality(crf);
+                e.set_frame_bits(buf_kbit as f64 * 1000.0, true);
+            }
             #[cfg(test)]
             Encoder::Fake(_) => {}
         }
     }
 
-    /// See `X264::encode`. A hardware encoder ignores `qp` and `mb_info`.
+    /// See `X264::encode`. A hardware encoder ignores `qp`, VideoToolbox `mb_info` too.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -106,6 +162,8 @@ impl Encoder {
             Encoder::X264(e) => e.encode(p, ts_ms, force_idr, qp, mb_info, header, out),
             #[cfg(target_os = "macos")]
             Encoder::VideoToolbox(e) => e.encode(p, ts_ms, force_idr, header, out),
+            #[cfg(target_os = "linux")]
+            Encoder::Nvenc(e) => e.encode(p, ts_ms, force_idr, mb_info.as_deref(), header, out),
             #[cfg(test)]
             Encoder::Fake(e) => e.encode(p, force_idr, header, out),
         }
@@ -117,6 +175,10 @@ pub struct X264 {
     param: ffi::x264_param_t,
     pic: ffi::x264_picture_t,
     pts: i64,
+    /// The macroblock hints of this frame and the last. With sliced threads x264 deblocks a
+    /// frame after `encode` has returned it, going by its hints, and is done with it only
+    /// once the next `encode` returns.
+    mb_info: [Vec<u8>; 2],
     debug_marker: bool,
     pub width: u32,
     pub height: u32,
@@ -192,6 +254,10 @@ impl X264 {
             // those shifts (a third of the bits for a window drag) for about the same CPU.
             param.analyse.i_me_method = ffi::X264_ME_UMH as i32;
             param.analyse.i_me_range = 64;
+            // ultrafast searches whole pixels only, which suits text and windows. Subpixel vectors
+            // halve the bits of video. Most of their cost, the interpolated reference, is paid
+            // after the frame is out.
+            param.analyse.i_subpel_refine = param.analyse.i_subpel_refine.max(1);
             // Per-macroblock "unchanged" hints from X damage let x264 skip analysis.
             param.analyse.b_mb_info = (std::env::var("VOXL_NO_MBINFO").is_err()) as i32;
             param.i_sync_lookahead = 0;
@@ -226,6 +292,7 @@ impl X264 {
                 param,
                 pic,
                 pts: 0,
+                mb_info: Default::default(),
                 debug_marker: std::env::var("VOXL_DEBUG_MARKER").is_ok(),
                 width: cfg.width,
                 height: cfg.height,
@@ -258,7 +325,7 @@ impl X264 {
     /// Appends Annex-B output to `out` (reserving `header` leading zero bytes first when `out` is
     /// empty and output is produced, so callers avoid over-allocating before x264 reports `size`).
     /// `mb_info` (one byte per macroblock, X264_MBINFO_CONSTANT for unchanged ones) lets
-    /// x264 skip analysis of static areas; it is consumed before this returns.
+    /// x264 skip analysis of static areas; x264 gets a copy.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -307,7 +374,16 @@ impl X264 {
                 ffi::X264_TYPE_AUTO as i32
             };
             self.pic.i_qpplus1 = qp.map(|q| q + 1).unwrap_or(0);
-            self.pic.prop.mb_info = mb_info.map(|m| m.as_mut_ptr()).unwrap_or(ptr::null_mut());
+            self.pic.prop.mb_info = match mb_info {
+                Some(m) => {
+                    self.mb_info.swap(0, 1);
+                    let info = &mut self.mb_info[0];
+                    info.clear();
+                    info.extend_from_slice(m);
+                    info.as_mut_ptr()
+                }
+                None => ptr::null_mut(),
+            };
             self.pic.prop.mb_info_free = None;
             // Strictly increasing pts even if the wall clock stalls.
             self.pts = ts_ms.max(self.pts + 1);
@@ -348,6 +424,7 @@ impl X264 {
                 // FFmpeg's libx264 wrapper reads it the same way.
                 qp: (pic_out.i_qpplus1 > 0).then(|| (pic_out.i_qpplus1 - 1) as f32),
                 crf_avg: pic_out.prop.f_crf_avg as f32,
+                above: 0.0,
             })
         }
     }
@@ -370,6 +447,8 @@ pub struct Encoded {
     /// x264's "average effective CRF": the CRF the frame was encoded with plus what VBV
     /// added to its average QP, before the frame and within it.
     pub crf_avg: f32,
+    /// Hardware: QP steps its bitrate cap put this frame above the quality asked for.
+    pub above: f32,
 }
 
 impl Drop for X264 {
@@ -570,6 +649,51 @@ mod bench {
             .encode(&stripe_planes, 33, true, None, None, 16, &mut out2)
             .unwrap();
         assert!(e2.keyframe && out2.len() > 16);
+    }
+
+    /// x264 deblocks a frame of sliced threads after `encode` returns, going by its hints: they
+    /// must still be there while the next frame's come in.
+    #[test]
+    fn hints_outlive_the_frame_they_came_with() {
+        let (w, h) = (640usize, 256usize);
+        let mut enc = X264::new(&EncoderConfig {
+            width: w as u32,
+            height: h as u32,
+            fps: 60,
+            preset: "superfast".into(),
+            threads: 4,
+            crf: 24.0,
+            max_kbps: 0,
+            csp: Csp::I420,
+            hardware: false,
+        })
+        .unwrap();
+        let (y, uv) = (vec![60u8; w * h], vec![128u8; w * h / 4]);
+        let planes = Planes::I420 {
+            y: &y,
+            u: &uv,
+            v: &uv,
+            stride_y: w,
+            stride_uv: w / 2,
+        };
+        let mut before = Vec::new();
+        for f in 0..4 {
+            let mut hints = vec![1u8; w / 16 * h / 16];
+            hints[f] = 0;
+            let mut out = Vec::new();
+            enc.encode(
+                &planes,
+                f as i64,
+                f == 0,
+                None,
+                Some(&mut hints),
+                0,
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(enc.mb_info[1], before);
+            before = enc.mb_info[0].clone();
+        }
     }
 
     /// cargo test --release encode_cost -- --ignored --nocapture

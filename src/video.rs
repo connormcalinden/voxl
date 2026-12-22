@@ -4,8 +4,10 @@ use crate::capture::{Band, Capturer};
 #[cfg(not(target_os = "macos"))]
 use crate::convert::I420;
 use crate::encoder::{Csp, Encoded, Encoder, EncoderConfig, Planes};
+use crate::exact::Exact;
 use crate::hub::wait_any;
-use crate::hub::{Hub, Inflight, Out};
+use crate::hub::{Hub, Inflight, Out, HARDWARE};
+use crate::rate::RateCtl;
 use bytes::Bytes;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -63,13 +65,15 @@ pub struct VideoConfig {
     pub crf: f32,
     pub max_kbps: u32,
     pub paintover_crf: f32,
+    /// Send settled text losslessly to viewers that can show it (exact.rs).
+    pub exact_text: bool,
     pub paintover_burst: u32,
     pub paintover_delay_ms: u64,
     pub min_kbps: u32,
     pub coalesce: Duration,
     pub stripes: u32,
     pub adaptive_threads: bool,
-    /// Encode on the media engine where there is one (--encoder=videotoolbox on a Mac).
+    /// Encode in hardware where possible (--encoder).
     pub hardware: bool,
 }
 
@@ -78,6 +82,10 @@ struct Job {
     idx: usize,
     force_idr: bool,
     paintover: bool,
+    /// A paint-over of a screen that went still.
+    still: bool,
+    /// What a paint-over or refinement gets the blocks to.
+    po_crf: f32,
     /// Last pass of a paint-over burst.
     paintover_final: bool,
     /// Rows that changed in this capture.
@@ -88,9 +96,18 @@ struct Job {
     marker_ms: i64,
 }
 
-/// A slot the encoder is done with, its buffer, and whether a stripe had no output: its
-/// changes haven't reached any viewer.
-type Returned = (usize, Option<FrameBuf>, bool);
+/// A slot the encoder is done with, its buffer, and what became of the frame.
+type Returned = (usize, Option<FrameBuf>, Outcome);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Outcome {
+    /// A stripe had no output: its changes haven't reached any viewer.
+    lost: bool,
+    /// A sharpening pass came out coarser than asked, because of the bitrate cap.
+    coarse: bool,
+    /// How long encoding took (zero: nothing to do).
+    worked: Duration,
+}
 
 fn union(a: Option<Band>, b: Band) -> Band {
     match a {
@@ -125,6 +142,7 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || loop {
+            crate::rt::promote_family();
             let Pipeline {
                 mut cap,
                 job_tx,
@@ -219,6 +237,51 @@ fn switch_display(
     Ok(pipeline)
 }
 
+/// An encoder for each stripe of `layout`.
+fn open_stripes(
+    cfg: &VideoConfig,
+    layout: &[(u32, u32)],
+    w: u32,
+    csp: Csp,
+    hardware: bool,
+) -> Result<Vec<Stripe>, String> {
+    let _rt = crate::rt::opening_encoder(cfg.threads);
+    let mut stripes = Vec::new();
+    for &(y, sh) in layout {
+        let fixed = if cfg.adaptive_threads {
+            1
+        } else {
+            (cfg.threads / layout.len() as u32).max(1)
+        };
+        let ecfg = EncoderConfig {
+            width: w,
+            height: sh,
+            fps: cfg.fps,
+            preset: cfg.preset.clone(),
+            threads: fixed,
+            crf: cfg.crf,
+            max_kbps: cfg.max_kbps,
+            csp,
+            hardware,
+        };
+        let max_threads = if cfg.adaptive_threads {
+            (cfg.threads / layout.len() as u32).max(1)
+        } else {
+            1
+        };
+        stripes.push(Stripe {
+            y: y as usize,
+            h: sh as usize,
+            enc: Encoder::new(&ecfg)?,
+            cfg: ecfg,
+            max_threads,
+            applied_kbps: 0,
+            applied_crf: -1.0,
+        });
+    }
+    Ok(stripes)
+}
+
 fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     #[cfg(target_os = "linux")]
     let cap = Capturer::new(&cfg.backend)?;
@@ -241,58 +304,32 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
 
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
     let (ret_tx, ret_rx) = mpsc::channel::<Returned>();
-    // The media engine takes the whole screen as captured, without a copy.
-    let layout = stripe_layout(h, if cfg.hardware { 1 } else { cfg.stripes });
     let csp = if cfg!(target_os = "macos") {
         Csp::Nv12
     } else {
         Csp::I420
     };
-    let mut stripes = Vec::new();
-    for &(y, sh) in &layout {
-        let fixed = if cfg.adaptive_threads {
-            1
-        } else {
-            (cfg.threads / layout.len() as u32).max(1)
-        };
-        let ecfg = EncoderConfig {
-            width: w,
-            height: sh,
-            fps: cfg.fps,
-            preset: cfg.preset.clone(),
-            threads: fixed,
-            crf: cfg.crf,
-            max_kbps: cfg.max_kbps,
-            csp,
-            hardware: cfg.hardware,
-        };
-        let max_threads = if cfg.adaptive_threads {
-            (cfg.threads / layout.len() as u32).max(1)
-        } else {
-            1
-        };
-        stripes.push(Stripe {
-            y: y as usize,
-            h: sh as usize,
-            enc: Encoder::new(&ecfg)?,
-            cfg: ecfg,
-            max_threads,
-            applied_kbps: 0,
-            applied_crf: -1.0,
-        });
+    // A hardware encoder takes the whole screen in one piece.
+    let mut layout = stripe_layout(h, if cfg.hardware { 1 } else { cfg.stripes });
+    let mut stripes = open_stripes(cfg, &layout, w, csp, cfg.hardware)?;
+    if cfg.stripes > 1 && !stripes.iter().any(|s| s.enc.is_hardware()) && cfg.hardware {
+        // There is none after all.
+        drop(stripes);
+        layout = stripe_layout(h, cfg.stripes);
+        stripes = open_stripes(cfg, &layout, w, csp, false)?;
     }
     let hardware = stripes.iter().filter(|s| s.enc.is_hardware()).count();
     if hardware > 0 {
-        log::info!("encoding {hardware} stripe(s) with VideoToolbox");
+        log::info!("encoding {hardware} stripe(s) with {HARDWARE}");
     }
     hub.hardware_stripes
         .store(hardware as u32, Ordering::Relaxed);
     *hub.stripes.lock() = layout;
     let hub2 = hub.clone();
-    let (crf, po_crf) = (cfg.crf, cfg.paintover_crf);
+    let crf = cfg.crf;
     let encode = std::thread::Builder::new()
         .name("encode".into())
-        .spawn(move || encode_loop(stripes, job_rx, ret_tx, hub2, crf, po_crf))
+        .spawn(move || encode_loop(stripes, job_rx, ret_tx, hub2, crf))
         .unwrap();
     #[cfg(target_os = "macos")]
     {
@@ -319,169 +356,72 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
 }
 
 fn flow_ok(hub: &Hub, interval_ms: f64) -> bool {
+    let target = hub.target_kbps.load(Ordering::Relaxed) as f64;
     for c in hub.video_clients() {
-        let (n, age) = c.backlog();
-        if n == 0 {
-            continue;
-        }
-        let rtt = match c.min_rtt_ms.load(Ordering::Relaxed) {
-            0 => 40,
-            r => r,
-        } as f64;
-        // Enough frames in flight to cover one RTT plus decode, but never more than ~rtt+120ms of queue.
-        let max_n = (((rtt + 40.0) / interval_ms).ceil() as usize + 2).clamp(3, 40);
-        let max_age = rtt as u128 + 120;
-        if age > 4000 {
+        let pipe = c.pipe();
+        if pipe.age > 4000.0 {
             // Stalled client (hidden tab, dead socket): stop letting it gate everyone.
             log::warn!(
-                "client {} stalled ({} frames, {} ms); resyncing",
+                "client {} stalled ({} frames, {:.0} ms); going on without it",
                 c.id,
-                n,
-                age
+                pipe.frames,
+                pipe.age
             );
-            c.inflight.lock().clear();
-            c.needs_keyframe.store(true, Ordering::Relaxed);
-            c.started.store(false, Ordering::Relaxed);
+            c.stall();
             continue;
         }
-        if n >= max_n || age > max_age {
+        if pipe.full(c.path.lock().trip(c.rtt()), target, interval_ms) {
             return false;
         }
     }
     true
 }
 
-/// Delay-based bitrate adaptation: back off toward the measured delivery rate when
-/// acks show queueing, probe upward slowly when the path is clear.
-struct RateCtl {
-    target: f64,
-    max: f64,
-    min: f64,
-    last_eval: Instant,
-    last_dec: Instant,
-    last_inc: Instant,
-    /// Ramp multiplicatively until the first sign of congestion (like TCP slow start),
-    /// so a session neither starts by flooding a slow link nor crawls up on a fast one.
-    slow_start: bool,
-    /// Delivery rate observed at the last congestion: the path's likely capacity.
-    ceiling: f64,
-    ceiling_at: Instant,
+/// Fits the bitrate cap to what the viewers' paths carry.
+fn update_rate(rc: &mut RateCtl, hub: &Hub, clients: &[Arc<crate::hub::Client>], interval_ms: f64) {
+    let started = clients.iter().filter(|c| c.started.load(Ordering::Relaxed));
+    let mut paths: Vec<_> = started
+        .map(|c| (c.pipe(), c.rtt(), c.path.lock()))
+        .collect();
+    let views = paths.iter_mut().map(|(pipe, rtt, path)| crate::rate::View {
+        path,
+        pipe: *pipe,
+        rtt: *rtt,
+    });
+    rc.update(Instant::now(), interval_ms, &mut views.collect::<Vec<_>>());
+    hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
 }
 
-/// Starting point for a new session's bitrate cap (kbit/s).
-const START_KBPS: f64 = 8000.0;
-
-impl RateCtl {
-    fn new(max: f64, min: f64) -> Self {
-        let past = Instant::now() - Duration::from_secs(10);
-        RateCtl {
-            target: START_KBPS.min(max),
-            max,
-            min,
-            last_eval: past,
-            last_dec: past,
-            last_inc: past,
-            slow_start: true,
-            ceiling: f64::MAX,
-            ceiling_at: past,
-        }
-    }
-
-    fn update(&mut self, hub: &Hub, clients: &[Arc<crate::hub::Client>]) {
-        if self.last_eval.elapsed() < Duration::from_millis(100) {
-            return;
-        }
-        self.last_eval = Instant::now();
-        let mut congested = false;
-        let mut clear = true;
-        let mut rate = f64::MAX;
-        let mut delivered = 0f64;
-        for c in clients {
-            if !c.started.load(Ordering::Relaxed) {
-                continue;
-            }
-            let q = c.delay.lock().queue_ms;
-            let (_, age) = c.backlog();
-            let rtt = match c.min_rtt_ms.load(Ordering::Relaxed) {
-                0 => 40,
-                r => r,
-            } as f64;
-            if q > 30.0 || age as f64 > rtt + 80.0 {
-                congested = true;
-                let r = c.delivered.lock().rate_bps / 1000.0;
-                if r > 0.0 {
-                    rate = rate.min(r);
-                }
-            }
-            if q > 15.0 {
-                clear = false;
-            }
-            delivered = delivered.max(c.delivered.lock().rate_bps / 1000.0);
-        }
-        let now = Instant::now();
-        if congested && self.last_dec.elapsed() >= Duration::from_millis(300) {
-            let mut t = self.target * 0.85;
-            // Delivery rate only says something about capacity when we were actually
-            // pushing near the target; congestion from one big frame on an idle screen
-            // would otherwise pin the ceiling at a few kbps.
-            if rate.is_finite() && rate >= self.target * 0.5 {
-                self.ceiling = rate;
-                self.ceiling_at = now;
-                t = t.min(rate * 0.85);
-            }
-            self.target = t.max(self.min);
-            self.last_dec = now;
-            self.slow_start = false;
-            log::debug!(
-                "rate: congested, target {:.0} kbps (delivered {:.0})",
-                self.target,
-                rate
-            );
-        } else if self.slow_start
-            && !congested
-            && clear
-            && self.last_inc.elapsed() >= Duration::from_millis(250)
-        {
-            // Only probe upward once the content actually presses against the cap.
-            if delivered >= self.target * 0.5 {
-                self.target = (self.target * 1.5).min(self.max);
-                self.last_inc = now;
-                log::debug!(
-                    "rate: slow start, target {:.0} kbps (delivered {:.0})",
-                    self.target,
-                    delivered
-                );
-            }
-        } else if !congested
-            && clear
-            && self.last_dec.elapsed() >= Duration::from_secs(1)
-            && delivered >= self.target * 0.5
-        {
-            // Only raise the cap while the content actually uses it: an idle screen says
-            // nothing about the path, and an inflated cap overshoots the next burst.
-            // Paths change; forget a capacity estimate that hasn't been confirmed lately.
-            if self.ceiling_at.elapsed() >= Duration::from_secs(15) {
-                self.ceiling = f64::MAX;
-            }
-            // Recover quickly to just under the known capacity, then probe past it gently
-            // so a busy link isn't driven into the queue every couple of seconds.
-            if self.target < self.ceiling * 0.9
-                && self.last_inc.elapsed() >= Duration::from_millis(200)
-            {
-                self.target = (self.target * 1.06 + 100.0)
-                    .min(self.ceiling * 0.9)
-                    .min(self.max);
-                self.last_inc = now;
-            } else if self.target >= self.ceiling * 0.9
-                && self.last_inc.elapsed() >= Duration::from_millis(1000)
-            {
-                self.target = (self.target * 1.02).min(self.max);
-                self.last_inc = now;
-            }
-        }
-        hub.target_kbps.store(self.target as u32, Ordering::Relaxed);
-    }
+/// Whether what is sent now goes right out: every viewer (that answers) has all it was sent, or
+/// the rest fills no more than the path's own round trip.
+fn has_room(hub: &Hub, interval_ms: f64) -> bool {
+    let target = hub.target_kbps.load(Ordering::Relaxed) as f64;
+    hub.video_clients().iter().all(|c| {
+        let pipe = c.pipe();
+        let fits = pipe.bytes as f64 * 8.0 <= target * c.rtt() * ROOM;
+        pipe.frames == 0
+            || pipe.age > 4000.0
+            || (fits && !pipe.full(c.path.lock().trip(c.rtt()), target, interval_ms))
+    })
 }
+
+/// How much of the path's round trip may be filled when a sharpening pass goes out.
+const ROOM: f64 = 0.75;
+
+/// How long the link may be busy (at the bitrate cap) with one sharpening pass of a still
+/// screen. The next pass waits until this one is about through (`has_room`), so it's also about
+/// the most that a change on screen can find ahead of it.
+const PASS_MS: f64 = 12.0;
+
+/// How long the link may be busy with the first frame after a pause. Sharing the bitrate
+/// out per frame leaves a page that opens on a still screen a fraction of a second behind,
+/// and the more so the higher the frame rate; more than this only delays the first picture
+/// on a slow link (at 50 Mbit/s a page is as readable as soon with 16 ms, but not with 12).
+const BURST_MS: f64 = 20.0;
+
+/// Sharpening passes over a still screen at most: a pass that can't reach its quality for
+/// some other reason than the bitrate cap mustn't repeat for ever.
+const MAX_PASSES: u32 = 400;
 
 /// Regional sharpening. Blocks encoded while they changed carry motion-level quality;
 /// once a block has been still for a while it is re-encoded at paint-over quality,
@@ -491,9 +431,14 @@ struct Refiner {
     epoch: Instant,
     changed_ms: Vec<u32>,
     pending: Vec<bool>,
+    /// Times a block was refined too coarsely since it changed.
+    tries: Vec<u8>,
     last_refine: Instant,
     cols: usize,
 }
+
+/// Refinements of a block beside motion; then it waits for the whole screen to be still.
+const REFINE_TRIES: u8 = 6;
 
 const REFINE_STILL_MS: u32 = 300;
 const REFINE_EVERY: Duration = Duration::from_millis(250);
@@ -504,6 +449,7 @@ impl Refiner {
             epoch: Instant::now(),
             changed_ms: vec![0; blocks],
             pending: vec![false; blocks],
+            tries: vec![0; blocks],
             last_refine: Instant::now(),
             cols,
         }
@@ -516,6 +462,7 @@ impl Refiner {
         for (i, &d) in dirty.iter().enumerate() {
             if d != 0 {
                 self.pending[i] = true;
+                self.tries[i] = 0;
                 self.changed_ms[i] = now;
             }
         }
@@ -523,7 +470,23 @@ impl Refiner {
     fn mark_all(&mut self) {
         let now = self.now();
         self.pending.fill(true);
+        self.tries.fill(0);
         self.changed_ms.fill(now);
+    }
+    /// The blocks of `map` came out coarse: refine them again, unless they changed since
+    /// (then they are pending anyway).
+    fn retry(&mut self, map: &[u8]) {
+        for (i, _) in map.iter().enumerate().filter(|(_, &r)| r != 0) {
+            if !self.pending[i] {
+                self.pending[i] = true;
+                self.tries[i] = self.tries[i].saturating_add(1);
+            }
+        }
+    }
+    fn is_due(&self, i: usize, now: u32) -> bool {
+        self.pending[i]
+            && self.tries[i] < REFINE_TRIES
+            && now.saturating_sub(self.changed_ms[i]) >= REFINE_STILL_MS
     }
     fn clear_all(&mut self) {
         self.pending.fill(false);
@@ -554,24 +517,19 @@ impl Refiner {
         })
     }
     /// Blocks due for sharpening (1 = refine) and the row band they span.
-    fn due(&mut self) -> Option<(Vec<u8>, Band)> {
+    fn due(&mut self, skip: impl Fn(usize) -> bool) -> Option<(Vec<u8>, Band)> {
         if self.last_refine.elapsed() < REFINE_EVERY {
             return None;
         }
         let now = self.now();
         // Avoid allocating a full macroblock map when no block is ready to sharpen.
-        if !self
-            .pending
-            .iter()
-            .zip(&self.changed_ms)
-            .any(|(&p, &t)| p && now.saturating_sub(t) >= REFINE_STILL_MS)
-        {
+        if !(0..self.pending.len()).any(|i| self.is_due(i, now) && !skip(i)) {
             return None;
         }
         let mut map = vec![0u8; self.pending.len()];
         let (mut r0, mut r1) = (usize::MAX, 0);
         for (i, m) in map.iter_mut().enumerate() {
-            if self.pending[i] && now.saturating_sub(self.changed_ms[i]) >= REFINE_STILL_MS {
+            if self.is_due(i, now) && !skip(i) {
                 *m = 1;
                 self.pending[i] = false;
                 let row = i / self.cols;
@@ -587,6 +545,71 @@ impl Refiner {
                 y1: (r1 * 16) as u32,
             },
         ))
+    }
+}
+
+/// A sharpening pass the encoder has.
+enum Pass {
+    /// Of a still screen: everything not sharp yet.
+    Still,
+    /// Of these blocks, beside motion elsewhere.
+    Beside(Vec<u8>),
+}
+
+impl Pass {
+    /// Takes note of how the pass came out.
+    fn done(self, o: Outcome, refiner: &mut Refiner, paintover_left: &mut u32) {
+        match self {
+            Pass::Beside(map) if o.coarse => refiner.retry(&map),
+            Pass::Beside(_) => {}
+            // Under a bitrate cap one pass gets the picture only part of the way.
+            Pass::Still if o.coarse => *paintover_left = (*paintover_left).max(1),
+            Pass::Still if *paintover_left == 0 => refiner.clear_all(),
+            Pass::Still => {}
+        }
+    }
+}
+
+/// When to capture while the encoder is still busy. A frame captured at once only waits for
+/// the encoder and shows an older screen by the time it is encoded; captured too late, the
+/// encoder idles. So a capture starts to be ready just as the encoder is, or an eighth of
+/// a frame's encoding before: the frame rate matters more than the last of the delay.
+#[derive(Default)]
+struct Latch {
+    /// Average time from the start of a capture to handing it over, and to encode it.
+    prepare: Duration,
+    encode: Duration,
+    /// Frames with the encoder, and when it should be through with them.
+    queued: u32,
+    free_at: Option<Instant>,
+}
+
+impl Latch {
+    fn average(a: &mut Duration, b: Duration) {
+        *a = if a.is_zero() { b } else { (*a * 7 + b) / 8 };
+    }
+
+    /// Notes a frame handed to the encoder at `now`, its capture `started` before.
+    fn sent(&mut self, started: Instant, now: Instant) {
+        Self::average(&mut self.prepare, now - started);
+        self.queued += 1;
+        self.free_at = Some(self.free_at.map_or(now, |t| t.max(now)) + self.encode);
+    }
+
+    /// Notes a frame the encoder is done with, after `worked`.
+    fn returned(&mut self, worked: Duration, now: Instant) {
+        self.queued = self.queued.saturating_sub(1);
+        if !worked.is_zero() {
+            Self::average(&mut self.encode, worked);
+        }
+        self.free_at = (self.queued > 0).then(|| now + self.encode);
+    }
+
+    /// How long the next capture can wait without holding the encoder up.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        self.free_at?
+            .checked_duration_since(now + self.prepare + self.encode / 8)
+            .filter(|d| !d.is_zero())
     }
 }
 
@@ -656,7 +679,7 @@ struct Pacer {
     max: u32,
     rate: u32,
     last: Option<Instant>,
-    /// When the next frame is due on average, below `max`.
+    /// When the next frame is due on average.
     due: Option<Instant>,
 }
 
@@ -695,11 +718,11 @@ impl Pacer {
 
     fn captured(&mut self, now: Instant) {
         self.last = Some(now);
-        // The capturer delivers up to `max`, so at a lower rate the slack above would let
+        // The capturer may deliver more than `rate`, and then the slack above would let
         // about 15% too many through. Hold the average to the rate, plus 2% so a source
         // that runs a touch fast isn't held back a little longer on every frame.
-        self.due = (self.rate < self.max)
-            .then(|| self.due.map_or(now, |due| due.max(now)) + self.interval().div_f64(1.02));
+        let from = self.due.map_or(now, |due| due.max(now));
+        self.due = Some(from + self.interval().div_f64(1.02));
     }
 }
 
@@ -728,12 +751,19 @@ fn capture_loop(
     let mut last_motion = Instant::now();
     let mut paintover_left = 0u32;
     let mut lost = false;
-    let mut rc = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64);
+    let mut passes = 0u32;
+    // The sharpening pass each slot carries.
+    let mut sharpening: [Option<Pass>; 2] = [None, None];
+    let mut rc = RateCtl::new(Instant::now(), cfg.max_kbps as f64, cfg.min_kbps as f64);
     hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
     let mut had_clients = false;
     let mut full_next = true;
     let mut refiner = Refiner::new(mb_cols * mb_rows, mb_cols);
+    let mut exact = Exact::new(cfg.exact_text, w, h, &hub);
+    let still = Duration::from_millis(cfg.paintover_delay_ms);
     let debug_marker = std::env::var("VOXL_DEBUG_MARKER").is_ok();
+    let mut latch = Latch::default();
+    let mut returned = None;
 
     loop {
         #[cfg(target_os = "macos")]
@@ -782,8 +812,12 @@ fn capture_loop(
                 let _ = tx.send(shot.clone());
             }
         }
-        while let Ok((i, b, l)) = ret_rx.try_recv() {
-            lost |= l;
+        while let Some((i, b, o)) = returned.take().or_else(|| ret_rx.try_recv().ok()) {
+            lost |= o.lost;
+            latch.returned(o.worked, Instant::now());
+            if let Some(p) = sharpening[i].take() {
+                p.done(o, &mut refiner, &mut paintover_left);
+            }
             #[cfg(not(target_os = "macos"))]
             {
                 pool[i] = b;
@@ -804,7 +838,7 @@ fn capture_loop(
         let clients = hub.video_clients();
         if clients.is_empty() {
             if had_clients {
-                rc = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64);
+                rc = RateCtl::new(Instant::now(), cfg.max_kbps as f64, cfg.min_kbps as f64);
                 hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
             }
             had_clients = false;
@@ -827,7 +861,7 @@ fn capture_loop(
             wait_any(&[cap.fd(), hub.waker.waitable()], 20);
             continue;
         }
-        rc.update(&hub, &clients);
+        update_rate(&mut rc, &hub, &clients, pacer.interval_ms());
         let rate = crate::hub::shared_frame_rate(&clients, cfg.fps.max(1));
         if rate != pacer.rate {
             log::info!("sending at most {rate} fps, as the viewers can use");
@@ -851,10 +885,28 @@ fn capture_loop(
             cap.damaged_at = None;
             full_next = true;
         }
-        let paintover_due = paintover_left > 0
-            && last_motion.elapsed() >= Duration::from_millis(cfg.paintover_delay_ms);
+        // Settled text goes ahead of the video's own sharpening.
+        let room = !cap.damaged && has_room(&hub, pacer.interval_ms());
+        exact.step(still, &hub, &clients, room, |y0, y1| {
+            cap.settled_rows(y0, y1)
+        });
+        let exact_waits = exact.waiting();
+        let in_pass = sharpening.iter().any(|p| matches!(p, Some(Pass::Still)));
+        let paintover_due = paintover_left > 0 && last_motion.elapsed() >= still && !exact_waits;
+        if paintover_due
+            && !cap.damaged
+            && !want_key
+            && (in_pass || !has_room(&hub, pacer.interval_ms()))
+        {
+            wait_any(&[cap.fd(), hub.waker.waitable()], 4);
+            continue;
+        }
         if !cap.damaged && !want_key && !paintover_due {
-            let timeout = if paintover_left == 0 {
+            let timeout = if in_pass {
+                4
+            } else if exact_waits {
+                10
+            } else if paintover_left == 0 {
                 100
             } else {
                 cfg.paintover_delay_ms
@@ -886,6 +938,11 @@ fn capture_loop(
             wait_any(&[cap.fd(), hub.waker.waitable()], 4);
             continue;
         }
+        // Then take the damage that arrived meanwhile. The encoder finishing early ends it.
+        if let Some(rem) = latch.wait(Instant::now()) {
+            returned = ret_rx.recv_timeout(rem).ok();
+            continue;
+        }
         // Need a free slot (the encoder may still hold the other).
         #[cfg(not(target_os = "macos"))]
         let slot_busy = pool[next_idx].is_none();
@@ -893,8 +950,12 @@ fn capture_loop(
         let slot_busy = !slot_free[next_idx];
         if slot_busy {
             match ret_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok((i, b, l)) => {
-                    lost |= l;
+                Ok((i, b, o)) => {
+                    lost |= o.lost;
+                    latch.returned(o.worked, Instant::now());
+                    if let Some(p) = sharpening[i].take() {
+                        p.done(o, &mut refiner, &mut paintover_left);
+                    }
                     #[cfg(not(target_os = "macos"))]
                     {
                         pool[i] = b;
@@ -938,6 +999,7 @@ fn capture_loop(
                 cap.grab(b)?;
             }
         }
+        exact.changed(mb_dirty.as_deref().filter(|_| !want_key), cap.bgrx(), &hub);
         let t1 = Instant::now();
         if debug_marker {
             log::info!(
@@ -1003,11 +1065,21 @@ fn capture_loop(
         let paintover = if is_motion {
             last_motion = Instant::now();
             paintover_left = cfg.paintover_burst;
+            passes = 0;
             // Piggyback sharpening of blocks that have gone still on this frame.
-            refine = if want_key { None } else { refiner.due() };
+            refine = if want_key {
+                None
+            } else {
+                refiner.due(|i| exact.takes(i))
+            };
             refine.is_some()
         } else if paintover_due {
-            paintover_left -= 1;
+            passes += 1;
+            paintover_left = if passes < MAX_PASSES {
+                paintover_left - 1
+            } else {
+                0
+            };
             hub.stats.paintovers.fetch_add(1, Ordering::Relaxed);
             true
         } else {
@@ -1020,12 +1092,26 @@ fn capture_loop(
             // A keyframe is squeezed into the rate cap; sharpen all of it once still.
             refiner.mark_all();
             paintover_left = cfg.paintover_burst;
+            passes = 0;
             last_motion = Instant::now();
         }
         let frame_paintover = paintover && refine.is_none();
-        if frame_paintover && paintover_left == 0 {
-            refiner.clear_all();
+        if is_motion || want_key {
+            // What a pass under way was sharpening may have changed.
+            for p in &mut sharpening {
+                p.take_if(|p| matches!(p, Pass::Still));
+            }
         }
+        sharpening[idx] = match &refine {
+            _ if want_key => None,
+            Some((m, _)) => Some(Pass::Beside(m.clone())),
+            // The last one allowed isn't followed up, or it would ask for another.
+            None => (frame_paintover && passes < MAX_PASSES).then_some(Pass::Still),
+        };
+        let po_crf = match &paint_map {
+            Some((m, _)) if exact.covers(m) => cfg.crf.max(cfg.paintover_crf),
+            _ => cfg.paintover_crf,
+        };
         // A refinement frame encodes what moved plus what is due; everything else stays skipped.
         let mb_map = if want_key {
             None
@@ -1052,6 +1138,7 @@ fn capture_loop(
             mb_dirty.take().map(Arc::new)
         };
         last_capture = t0;
+        latch.sent(t0, Instant::now());
         pacer.captured(t0);
         next_idx = 1 - idx;
         if job_tx
@@ -1060,6 +1147,8 @@ fn capture_loop(
                 idx,
                 force_idr: want_key,
                 paintover,
+                still: frame_paintover,
+                po_crf,
                 paintover_final: frame_paintover && paintover_left == 0,
                 mb_dirty: mb_map,
                 band,
@@ -1124,11 +1213,15 @@ struct StripeJob {
     cap: u32,
     /// Frames per second sent at most now.
     rate: u32,
+    /// How long the link may be busy with this frame at `cap`.
+    ms: f64,
     mb_dirty: Option<Arc<Vec<u8>>>,
     mb_cols: usize,
 }
 
-type StripeResult = (usize, Option<(bool, Vec<u8>)>);
+/// The stripe, its output (keyframe, message), and whether the bitrate cap kept a
+/// sharpening pass from its quality.
+type StripeResult = (usize, Option<(bool, Vec<u8>)>, bool);
 
 /// x264's sliced threading costs ~3x the CPU of one thread on desktop content (and on
 /// small updates is even slower), so a stripe encodes single-threaded and only fans out
@@ -1236,6 +1329,9 @@ struct MotionQuality {
     applied: f32,
 }
 
+/// QP steps above the paint-over quality at which a pass counts as cut short by the cap.
+const COARSE: f32 = 1.5;
+
 /// Most QP steps taken off a motion frame's CRF.
 const MAX_MOTION_EXCESS: f32 = 12.0;
 
@@ -1258,6 +1354,12 @@ impl MotionQuality {
             self.applied = want.round();
         }
         (crf - self.applied).max(0.0)
+    }
+
+    /// The CRF that makes a sharpening pass come out at QP `crf`: right after a new page,
+    /// x264 would still raise it for the complexity of that.
+    fn sharp_crf(&self, crf: f32) -> f32 {
+        (crf - self.complexity.max(0.0).round()).max(0.0)
     }
 
     /// Notes what x264 made of a frame it was given `crf` for. `size` is set for a
@@ -1384,12 +1486,28 @@ impl HardwareFailures {
     }
 }
 
-/// The bitrate to give x264, which counts `fps` frames a second, so that `rate` frames a
-/// second come to `kbps`.
-fn per_frame_cap(kbps: u32, fps: u32, rate: u32) -> u32 {
-    let scaled = kbps as u64 * fps.max(1) as u64 / rate.clamp(1, fps.max(1)) as u64;
-    // Room for the boost keyframes get, within x264's signed kbit/s.
-    scaled.min(i32::MAX as u64 / 8) as u32
+/// The bitrate to give x264, which counts `fps` frames a second, so that a frame may take
+/// `ms` of a link of `kbps`.
+fn per_frame_cap(kbps: u32, fps: u32, ms: f64) -> u32 {
+    let scaled = kbps as f64 * fps.max(1) as f64 * ms / 1000.0;
+    // Room for the boost keyframes get, within the bit/s x264 keeps in an int.
+    scaled.min((i32::MAX / 1000 / 4) as f64) as u32
+}
+
+/// The next frame to encode; None once the pipeline ends. A hardware encoder is freed when
+/// nobody has watched for a while.
+fn next_job(rx: &mpsc::Receiver<StripeJob>, enc: &mut Encoder, hub: &Hub) -> Option<StripeJob> {
+    while enc.can_release() {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Err(mpsc::RecvTimeoutError::Timeout) if hub.video_clients().is_empty() => {
+                enc.release();
+                log::info!("nobody is watching: {HARDWARE} session closed");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            job => return job.ok(),
+        }
+    }
+    rx.recv().ok()
 }
 
 fn stripe_worker(
@@ -1400,6 +1518,9 @@ fn stripe_worker(
     debug: bool,
     hub: Arc<Hub>,
 ) {
+    crate::rt::promote_encoder(
+        s.cfg.threads.max(s.max_threads) * (hub.stripes.lock().len() as u32),
+    );
     let mut failures = HardwareFailures::default();
     let mut gov = ThreadGovernor {
         threads: 1,
@@ -1412,7 +1533,7 @@ fn stripe_worker(
     };
     let mut motion = MotionQuality::default();
     let mut info_buf: Vec<u8> = Vec::new();
-    while let Ok(job) = rx.recv() {
+    while let Some(job) = next_job(&rx, &mut s.enc, &hub) {
         let rate = match job.rate {
             0 => s.cfg.fps.max(1),
             r => r,
@@ -1423,12 +1544,14 @@ fn stripe_worker(
         let cap = if s.enc.is_hardware() {
             job.cap
         } else {
-            per_frame_cap(job.cap, s.cfg.fps, rate)
+            per_frame_cap(job.cap, s.cfg.fps, job.ms)
         };
         let buf = unsafe { &*job.buf.0 };
         let is_motion = !job.force_idr && !job.paintover;
         let crf = if is_motion {
             motion.crf(job.crf)
+        } else if job.paintover {
+            motion.sharp_crf(job.crf)
         } else {
             job.crf
         };
@@ -1448,11 +1571,12 @@ fn stripe_worker(
                 s.applied_kbps = cap;
             }
         }
+        s.enc.set_frame_bits(job.cap as f64 * job.ms);
         let planes = frame_planes(buf, s.y);
         let mut out = Vec::new();
         // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
         let stripe_mbs = s.h.div_ceil(16) * job.mb_cols;
-        let hints = job.mb_dirty.as_ref().filter(|_| !s.enc.is_hardware());
+        let hints = job.mb_dirty.as_ref().filter(|_| s.enc.takes_hints());
         let (info, changed) = if let Some(d) = hints {
             let start = (s.y / 16) * job.mb_cols;
             let slice = &d[start..start + stripe_mbs];
@@ -1526,16 +1650,16 @@ fn stripe_worker(
             let failing = failures.note(&r, job.force_idr, now);
             if failures.note_output(out.is_empty(), now) || failing {
                 s.cfg.hardware = failures.replace(now);
+                // NVENC opens one session at a time.
+                s.enc.release();
                 match Encoder::new(&s.cfg) {
                     Ok(e) => {
                         // Without a hardware encoder to be had, it is x264 after all.
                         s.cfg.hardware = e.is_hardware();
                         if s.cfg.hardware {
-                            log::warn!("stripe {i}: VideoToolbox kept failing; reopened it");
+                            log::warn!("stripe {i}: {HARDWARE} kept failing; reopened it");
                         } else {
-                            log::warn!(
-                                "stripe {i}: VideoToolbox keeps failing; encoding with x264"
-                            );
+                            log::warn!("stripe {i}: {HARDWARE} keeps failing; encoding with x264");
                             hub.hardware_stripes.fetch_sub(1, Ordering::Relaxed);
                         }
                         s.enc = e;
@@ -1549,8 +1673,15 @@ fn stripe_worker(
                 }
             }
         }
+        let mut coarse = false;
         let res = match r {
             Ok(e) => {
+                // Hardware reports the steps, x264 its starting QP and what it added.
+                let above = match e.qp {
+                    Some(qp) => qp + (e.crf_avg - crf) - job.crf,
+                    None => e.above,
+                };
+                coarse = job.paintover && !e.keyframe && above > COARSE;
                 let payload = out.len().saturating_sub(HDR);
                 let size = is_motion.then(|| MotionSize {
                     bits: payload * 8,
@@ -1566,7 +1697,7 @@ fn stripe_worker(
                 None
             }
         };
-        if done.send((i, res)).is_err() {
+        if done.send((i, res, coarse)).is_err() {
             return;
         }
     }
@@ -1578,15 +1709,15 @@ fn stripe_has_dirty(y: usize, h: usize, mb_cols: usize, mb_dirty: &[u8]) -> bool
     start < end && mb_dirty[start..end].iter().any(|&x| x != 0)
 }
 
-fn return_buf(ret: &mpsc::Sender<Returned>, idx: usize, buf: FrameBuf, lost: bool) {
+fn return_buf(ret: &mpsc::Sender<Returned>, idx: usize, buf: FrameBuf, o: Outcome) {
     #[cfg(target_os = "macos")]
     {
         drop(buf);
-        let _ = ret.send((idx, None, lost));
+        let _ = ret.send((idx, None, o));
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = ret.send((idx, Some(buf), lost));
+        let _ = ret.send((idx, Some(buf), o));
     }
 }
 
@@ -1596,10 +1727,10 @@ fn encode_loop(
     ret: mpsc::Sender<Returned>,
     hub: Arc<Hub>,
     crf: f32,
-    po_crf: f32,
 ) {
+    crate::rt::promote();
     let epoch = Instant::now();
-    let mut frame_id: u32 = 0;
+    let mut last_sent = epoch;
     let n = stripes_in.len();
     let debug_stripes = std::env::var("VOXL_DEBUG_STRIPES").is_ok();
     // Geometry and paint-over bookkeeping stay here; encoders move to their workers.
@@ -1638,20 +1769,36 @@ fn encode_loop(
             })
             .collect();
         if !selected.iter().any(|&x| x) {
-            return_buf(&ret, job.idx, job.buf, false);
+            return_buf(&ret, job.idx, job.buf, Outcome::default());
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
         let rate = hub.frame_rate.load(Ordering::Relaxed);
-        let want_crf = if job.paintover { po_crf } else { crf };
+        let want_crf = if job.paintover { job.po_crf } else { crf };
         // Each stripe may use up to twice its area share of the budget; the delay-based
         // controller reins the total in if several stripes move at once.
         let share = ((target as u64 * 2) / n as u64).max(target as u64 / n as u64 + 1) as u32;
         // A hardware encoder's rate is an average rather than a ceiling, so twice the target
         // would settle at twice the link.
         let hardware = hub.hardware_stripes.load(Ordering::Relaxed) > 0;
-        let share = if hardware { share.min(target) } else { share };
+        // And one stripe is the whole screen: twice the target would overrun what the path was
+        // measured to carry.
+        let share = if hardware || n == 1 {
+            share.min(target)
+        } else {
+            share
+        };
         let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
+        let frame_ms = 1000.0 / rate.max(1) as f64;
+        // `share` may be a multiple of the target, and a sharpening pass gets twice that.
+        let times = (share as f64 * n as f64 / target.max(1) as f64).max(1.0);
+        let ms = if job.still {
+            (PASS_MS / times).max(frame_ms) / 2.0
+        } else {
+            let paused = last_sent.elapsed().as_secs_f64() * 1000.0;
+            paused.min(BURST_MS / times).max(frame_ms)
+        };
+        last_sent = Instant::now();
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
         let buf_ptr = SendPtr(&job.buf as *const FrameBuf);
         let mut pending = 0;
@@ -1670,6 +1817,7 @@ fn encode_loop(
                     crf: want_crf,
                     cap,
                     rate,
+                    ms,
                     mb_dirty: job.mb_dirty.clone(),
                     mb_cols,
                 });
@@ -1677,9 +1825,11 @@ fn encode_loop(
             }
         }
         let mut results: Vec<Option<(bool, Vec<u8>)>> = (0..n).map(|_| None).collect();
+        let mut coarse = false;
         for _ in 0..pending {
-            if let Ok((i, r)) = done_rx.recv() {
+            if let Ok((i, r, c)) = done_rx.recv() {
                 results[i] = r;
+                coarse |= c;
             }
         }
         let lost = hardware
@@ -1687,7 +1837,17 @@ fn encode_loop(
                 .iter()
                 .zip(&results)
                 .any(|(&on, r)| on && r.is_none());
-        return_buf(&ret, job.idx, job.buf, lost);
+        let worked = t0.elapsed();
+        return_buf(
+            &ret,
+            job.idx,
+            job.buf,
+            Outcome {
+                lost,
+                coarse,
+                worked,
+            },
+        );
         for (y, h, touched) in stripes.iter_mut() {
             if job.paintover_final {
                 *touched = false;
@@ -1716,7 +1876,10 @@ fn encode_loop(
         if all_key {
             hub.stats.keyframes.fetch_add(1, Ordering::Relaxed);
         }
-        frame_id = frame_id.wrapping_add(1);
+        // Held until the frame is out.
+        let mut last_id = hub.frame_id.lock();
+        *last_id = last_id.wrapping_add(1);
+        let frame_id = *last_id;
         // Server-side pipeline latency (capture -> sent) in 1/10 ms, for client stats.
         let mut pipe = (job.captured_at.elapsed().as_micros() / 100).min(u32::MAX as u128) as u32;
         if job.marker_ms >= 0 {
@@ -1764,6 +1927,7 @@ fn encode_loop(
                     id: frame_id,
                     sent: now,
                     bytes: total,
+                    received: None,
                 });
             }
             for m in &msgs {
@@ -1872,6 +2036,9 @@ mod tests {
     fn captures_keep_to_the_rate_viewers_can_use() {
         for (max, rate, source, want) in [
             (120, 120, 120.0, 1190..=1201),
+            // KWin's capture isn't held to `max`.
+            (120, 120, 240.0, 1190..=1226),
+            (144, 144, 600.0, 1430..=1470),
             // Slack for jitter, but no more than about 2% too many.
             (120, 60, 120.0, 595..=615),
             (144, 60, 144.0, 595..=615),
@@ -1888,6 +2055,46 @@ mod tests {
         }
     }
 
+    /// Frames sent in ten seconds from a jittery `display` (Hz) through ScreenCaptureKit
+    /// at `--framerate=60`, which skips updates closer together than `min_ms`.
+    fn through_screen_capture_kit(display: f64, min_ms: f64) -> usize {
+        let start = Instant::now();
+        let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
+        let mut pacer = Pacer::new(60);
+        let (mut sent, mut free, mut last, mut seed) = (0, 0.0, f64::MIN, 1u32);
+        for i in 1..(display * 10.0) as u32 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let jitter = (seed >> 16) as f64 / 65536.0 * 2.0 - 1.0;
+            let shown = i as f64 * 1000.0 / display + jitter;
+            if shown - last < min_ms {
+                continue;
+            }
+            last = shown;
+            // Still held back: this one replaces the frame that waits.
+            if shown < free {
+                continue;
+            }
+            let hold = pacer.wait(at(shown)).unwrap_or_default();
+            free = shown + hold.as_secs_f64() * 1000.0;
+            pacer.captured(at(free));
+            sent += 1;
+        }
+        sent
+    }
+
+    #[test]
+    fn a_mac_sends_every_frame_and_no_more_than_the_rate() {
+        assert!(through_screen_capture_kit(60.0, 1000.0 / 60.0) < 450);
+        for display in [60.0, 120.0, 240.0] {
+            let sent = through_screen_capture_kit(display, 15.0);
+            assert!((590..=612).contains(&sent), "{display}: {sent}");
+        }
+        for display in [62.0, 65.0, 75.0, 100.0, 144.0] {
+            let sent = through_screen_capture_kit(display, 15.0);
+            assert!(sent <= 613, "{display}: {sent}");
+        }
+    }
+
     #[test]
     fn a_source_near_the_rate_is_never_held_back() {
         // A 60 Hz screen's clock and a "60 fps" app's differ a little. Holding frames to an
@@ -1899,6 +2106,27 @@ mod tests {
             assert!(held < 0.01, "{source}: held {held:.2} ms");
             assert!(sent as f64 >= source * 10.0 - 2.0, "{source}: {sent}");
         }
+    }
+
+    #[test]
+    fn captures_wait_for_a_busy_encoder_only() {
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        let mut l = Latch::default();
+        assert_eq!(l.wait(t), None, "nothing encoding");
+        // The first frame's encoding time isn't known yet.
+        l.sent(t, t + ms(2));
+        assert_eq!(l.wait(t + ms(2)), None);
+        l.returned(ms(16), t + ms(18));
+        assert_eq!(l.wait(t + ms(18)), None, "encoder idle");
+        // Ready 2 ms (an eighth of 16) before the encoder is, after 2 ms of capturing.
+        l.sent(t + ms(18), t + ms(20));
+        assert_eq!(l.wait(t + ms(20)), Some(ms(12)));
+        assert_eq!(l.wait(t + ms(32)), None);
+        // An encoder that runs over never makes the wait start again.
+        assert_eq!(l.wait(t + ms(60)), None);
+        l.returned(ms(16), t + ms(61));
+        assert_eq!(l.wait(t + ms(61)), None);
     }
 
     #[test]
@@ -1920,11 +2148,15 @@ mod tests {
 
     #[test]
     fn fewer_frames_share_the_same_bitrate() {
-        assert_eq!(per_frame_cap(8000, 120, 120), 8000);
-        assert_eq!(per_frame_cap(8000, 120, 60), 16000);
-        assert_eq!(per_frame_cap(8000, 60, 144), 8000);
-        assert_eq!(per_frame_cap(8000, 0, 0), 8000);
-        assert!(per_frame_cap(u32::MAX, 240, 1) as u64 * 8 <= i32::MAX as u64);
+        assert_eq!(per_frame_cap(8000, 120, 1000.0 / 120.0), 8000);
+        assert_eq!(per_frame_cap(8000, 120, 1000.0 / 60.0), 16000);
+        // A pass over a still screen may take the same time at any --framerate.
+        assert_eq!(
+            per_frame_cap(8000, 60, PASS_MS) * 2,
+            per_frame_cap(8000, 120, PASS_MS)
+        );
+        // In bit/s, with the boost keyframes get, it has to fit an int.
+        assert!(per_frame_cap(u32::MAX, 240, 1000.0) as u64 * 4000 <= i32::MAX as u64);
     }
 
     const W: usize = 1280;
@@ -2362,7 +2594,7 @@ mod recovery {
             let (jobs, rx) = mpsc::sync_channel(1);
             let (tx, ret) = mpsc::channel();
             let (hub2, n) = (hub.clone(), stripes.len());
-            let encode = std::thread::spawn(move || encode_loop(stripes, rx, tx, hub2, 24.0, 16.0));
+            let encode = std::thread::spawn(move || encode_loop(stripes, rx, tx, hub2, 24.0));
             Rig {
                 hub,
                 jobs,
@@ -2399,6 +2631,8 @@ mod recovery {
                     idx: 0,
                     force_idr,
                     paintover,
+                    still: paintover,
+                    po_crf: 16.0,
                     paintover_final: paintover,
                     band: None,
                     mb_dirty,
@@ -2406,7 +2640,7 @@ mod recovery {
                     marker_ms: -1,
                 };
                 self.jobs.send(job).unwrap();
-                let (_, buf, lost) = self.ret.recv().unwrap();
+                let (_, buf, Outcome { lost, .. }) = self.ret.recv().unwrap();
                 self.buf = buf;
                 lost
             };
@@ -2874,6 +3108,7 @@ mod recovery {
             crf: 24.0,
             max_kbps: 8000,
             paintover_crf: 16.0,
+            exact_text: false,
             paintover_burst: 3,
             paintover_delay_ms: 150,
             min_kbps: 1000,

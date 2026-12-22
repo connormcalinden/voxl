@@ -19,7 +19,8 @@ const MARK: &str = "voxl.pid=";
 /// The module this voxl loaded, unloaded at exit.
 static LOADED: Mutex<Option<u32>> = Mutex::new(None);
 
-extern "C" fn unload_at_exit() {
+/// Also called by nvenc's exit handler when it has to cut the others short.
+pub extern "C" fn unload_at_exit() {
     // try_lock: never hang exit on a thread that holds it mid-setup.
     let Some(idx) = LOADED.try_lock().and_then(|mut l| l.take()) else {
         return;

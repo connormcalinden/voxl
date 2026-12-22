@@ -140,7 +140,25 @@ impl Capturer {
         delegate!(self, snapshot)
     }
 
-    /// The current frame as BGRX pixels and their stride (debug marker probe).
+    /// Rows [y0, y1) of the last captured frame in full colour, for exact.rs: about 1 ms for
+    /// all of a 1080p screen converted on the GPU. Changes since that frame are taken in
+    /// first. None: not now, as there were some.
+    pub fn settled_rows(&mut self, y0: usize, y1: usize) -> crate::exact::Read<'_> {
+        let px = match self {
+            Capturer::X11(c) => c.read_rows(y0 as u32, y1 as u32)?,
+            #[cfg(feature = "portal")]
+            Capturer::Portal(c) => c.exact_rows(y0, y1)?,
+        };
+        Ok((!self.damaged).then(|| crate::exact::Rows {
+            px: px.into(),
+            stride: self.width as usize * 4,
+            unsure: Vec::new(),
+            later: Vec::new(),
+        }))
+    }
+
+    /// The current frame as BGRX pixels and their stride, if it is in memory (debug marker
+    /// probe).
     pub fn bgrx(&self) -> Option<(&[u8], usize)> {
         delegate!(self, bgrx)
     }

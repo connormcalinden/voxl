@@ -1,5 +1,6 @@
 // As for camera-extension.mjs, use an isolated X display and free relay port.
 // Only loopback, fake devices and a temporary profile are used.
+import { listening } from './private-display.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -34,6 +35,7 @@ function launch(...extra) {
 	);
 }
 let app = launch();
+await listening(origin);
 let browser;
 async function shutdown() {
 	const done = once(app, 'exit');
@@ -110,8 +112,10 @@ try {
 		document.querySelector('#rtt').textContent.includes('ms')
 	);
 	assert.equal(await page.isVisible('#upgrade'), false);
-	await page.waitForFunction(
-		() => document.querySelector('#encoder').textContent === 'x264 (software)'
+	await page.waitForFunction(() =>
+		['x264 (software)', 'NVENC (hardware)'].includes(
+			document.querySelector('#encoder').textContent
+		)
 	);
 	await visible('#encoder');
 	// What a Mac reports, one stripe falling back, and an older host.

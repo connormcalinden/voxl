@@ -1,6 +1,7 @@
 // The stream's frame rate follows the viewer's screen, or the viewer's own choice, up to
 // the host's --framerate. Linux, on a throwaway X server such as Xvfb; needs python-xlib.
 // BROWSER_BIN=/path/to/chrome xvfb-run node tests/frame-rate.mjs ./target/debug/voxl
+import './private-display.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -34,7 +35,9 @@ const motion = spawn(
 	[
 		'-c',
 		`
-import itertools, time
+import itertools, os, sys, threading, time
+# However the test ends, this goes with it.
+threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
 from Xlib import X, display
 d = display.Display()
 s = d.screen()
@@ -49,7 +52,7 @@ for i in itertools.count():
     time.sleep(max(0, start + i / 200 - time.monotonic()))
 `,
 	],
-	{ stdio: ['ignore', 'ignore', 'inherit'] }
+	{ stdio: ['pipe', 'ignore', 'inherit'] }
 );
 
 async function until(what, check) {

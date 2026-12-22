@@ -17,6 +17,7 @@ pub mod ffi;
 pub mod input;
 pub mod mic;
 pub mod screen;
+mod still;
 pub mod stream;
 pub mod vt;
 
@@ -24,6 +25,21 @@ use ffi::*;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+extern "C" {
+    fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+}
+
+/// Schedules the calling thread like those that draw an app's interface. macOS starts threads
+/// in the default class, where frames wait behind every busy app. For threads that carry
+/// frames to viewers only; they sleep while nobody is watching.
+pub fn interactive_thread() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    let e = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    if e != 0 {
+        log::debug!("interactive scheduling refused ({e})");
+    }
+}
 
 /// The captured display and how its points map to the desktop pixels voxl streams.
 #[derive(Clone, Copy, Debug)]

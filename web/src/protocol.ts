@@ -13,6 +13,10 @@ export const Bin = {
 	Cursor: 0x03,
 	/** Server: clipboard image (PNG). */
 	ClipImage: 0x04,
+	/** Server: exact blocks to take back, all or runs of (first u32, count u16). */
+	Clear: 0x06,
+	/** Server: exact pixels of settled text (src/exact.rs has the layout), shown over the video. */
+	Patch: 0x07,
 	/** Intermediate parts of a PNG. The usual image type ends the transfer. */
 	ClipPart: 0x05,
 	ClipPartUp: 0x15,
@@ -98,6 +102,8 @@ export type ServerMessage =
 /** Text commands to the server. */
 export const cmd = {
 	ack: (frame: number) => `a,${frame}`,
+	/** A frame has arrived whole; `ack` follows once it's decoded. */
+	received: (frame: number) => `g,${frame}`,
 	move: (x: number, y: number) => `m,${x},${y}`,
 	button: (button: number, down: boolean) => `b,${button},${down ? 1 : 0}`,
 	/** Scroll in desktop pixels; the server turns it into smooth scrolling or wheel clicks. */
@@ -114,6 +120,8 @@ export const cmd = {
 	/** Ask for a desktop of this size (dynamic resolution). */
 	resize: (w: number, h: number) => `sz,${w},${h}`,
 	display: (id: number) => `ds,${id}`,
+	/** This viewer shows exact patches. */
+	exact: 'px,1',
 	keyframe: 'kf',
 	clipChunks: 'cc',
 	renewVoice: 'vr',
@@ -178,17 +186,27 @@ export interface Stats {
 /** Worker -> page. Server messages other than ping and close are forwarded as is. */
 export type FromWorker =
 	| { t: 'cameraRate'; factor: number }
-	| { t: 'frames'; parts: StripeFrame[] }
 	| { t: 'status'; s: 'open' | 'closed' }
 	| { t: 'cursor'; buf: ArrayBuffer }
 	| { t: 'clipImage'; buf: ArrayBuffer }
 	| { t: 'log'; s: string }
+	/** The worker draws on the canvas from now on instead of writing to the tracks. */
+	| { t: 'canvas' }
 	| Stats
 	| Exclude<ServerMessage, { t: 'ping' } | { t: 'close' }>;
 
 /** Page -> worker. */
 export type ToWorker =
-	| { t: 'init'; canvas: OffscreenCanvas; url: string; presentToMain: boolean }
+	| {
+			t: 'init';
+			canvas: OffscreenCanvas;
+			exact: OffscreenCanvas;
+			url: string;
+			presentToMain: boolean;
+	  }
+	/** Where to write each stripe's frames: the tracks of the <video>s built for the
+	 * `hello`th hello. None if this browser can't transfer them. */
+	| { t: 'tracks'; hello: number; tracks: WritableStream<VideoFrame>[] }
 	| { t: 'retry' }
 	| { t: 'send'; d: string }
 	| { t: 'sendBin'; d: ArrayBuffer; at?: number; head?: number }

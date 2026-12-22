@@ -9,6 +9,8 @@ import type { Zoom } from './zoom';
 const BUTTONS = [1, 2, 3, 8, 9];
 /** Trackpad mode keeps the cursor this far (CSS px) inside the window in a zoomed-in view. */
 const EDGE = 32;
+/** At most this often (ms) between frames is the pointer's position sent. */
+const RAW_MS = 4;
 
 /** How far (dx) to move the view so that `at` is EDGE inside [0, size]. */
 const inside = (at: number, size: number) =>
@@ -147,6 +149,18 @@ export function setupPointer(
 			if (!e.buttons) lost(e);
 			move(e);
 		}
+	});
+	// Browsers hold pointermove back until the next frame. The raw event comes at once, as
+	// often as the mouse reports: send the first of each RAW_MS, and leave the rest to
+	// pointermove, which always follows with the final position.
+	let rawAt = 0;
+	surface.addEventListener('pointerrawupdate', (ev) => {
+		const e = ev as PointerEvent;
+		if (e.pointerType === 'touch' || e.timeStamp - rawAt < RAW_MS) return;
+		// A button let go unseen: pointermove releases it here before moving on.
+		if (pressed !== null && !e.buttons) return;
+		rawAt = e.timeStamp;
+		move(e);
 	});
 	surface.addEventListener('pointerdown', (e) => {
 		invalidateRect();

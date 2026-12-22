@@ -46,6 +46,8 @@ Video:
   --paintover-crf, --paintover-burst, --paintover-delay-ms
                                 sharpening once the screen goes still
                                 (default 16, 3, 150)
+  --exact-text                  send settled text losslessly, over the video, to
+                                viewers that can show it (default on)
   --stripes                     encode the screen as N independent streams
                                 (experimental, default 1)
   --convert-threads, --coalesce-us
@@ -55,6 +57,9 @@ Video:
 #[cfg(not(any(target_os = "macos", windows)))]
 const DESKTOP: &str = "
 Desktop (the X11 display in $DISPLAY):
+  --encoder                     auto (default: an NVIDIA GPU's encoder if there is one,
+                                else x264), nvenc or x264 (never the GPU)
+  --check-encoder               test x264 and NVENC, without capturing, and exit
   --enable-clipboard            true, in, out or false (default true)
   --audio-enabled               desktop audio (default true)
   --audio-device-name           PulseAudio source (default output.monitor)
@@ -95,6 +100,8 @@ A Wayland desktop through the XDG desktop portal (experimental):
                                 name (DP-1) or index from the left (default: all)
   --show-cursor                 with portal: draw the cursor into the video
                                 (default: true with --read-only, else false)
+  --portal-capture              auto: convert frames on the GPU where that works,
+                                shm: always go through shared memory (default: auto)
   With portal, voxl listens on 127.0.0.1 unless --addr says otherwise and asks the
   desktop once for permission (the grant is kept in $XDG_STATE_HOME/voxl).
   --enable-resize adds a virtual screen (KDE Plasma); without --audio-device-name,

@@ -36,7 +36,9 @@
 pub mod audio;
 pub mod capture;
 pub mod clipboard;
+mod compositor;
 mod eis;
+mod gpu;
 pub mod input;
 #[cfg(feature = "pulseaudio")]
 pub mod mic;
@@ -77,6 +79,9 @@ pub struct Config {
     /// --resize-scale: the virtual output's scale (desktop pixels per logical pixel), so
     /// apps on it are drawn as big as in the viewer's window.
     pub virtual_scale: f64,
+    /// --portal-capture: take frames as DMA-BUFs and convert them on the GPU where that
+    /// works (auto), rather than always through shared memory (shm).
+    pub gpu: bool,
     /// Which monitor to stream (`monitor_flag`); None streams the whole workspace.
     pub monitor: Option<String>,
 }
@@ -107,6 +112,7 @@ impl Config {
             virtual_output: crate::truthy(a.get("enable-resize"), false) && !read_only,
             // As lib.rs reads it for the viewers' `resize.scale`, so the two agree.
             virtual_scale: crate::range_max(a.get("resize-scale"), 1.5),
+            gpu: a.get("portal-capture").map(String::as_str) != Some("shm"),
             monitor: monitor_flag(a),
             token_path: token_path(
                 std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
@@ -229,6 +235,40 @@ pub(crate) enum Control {
     /// only a resizable session sends it (`Session::request_size`). While the stream is
     /// paused the renegotiation waits for the next resume.
     Size(u32, u32),
+    /// Read rows of the last frame back from the GPU.
+    Read(Read),
+}
+
+/// A request for rows [y0, y1) of the last frame taken in, if it is still kept on the GPU
+/// and has this size (the stream's own).
+pub(crate) struct Read {
+    pub size: (u32, u32),
+    pub y0: usize,
+    pub y1: usize,
+    pub to: std::sync::mpsc::SyncSender<Option<Rows>>,
+    /// Whoever asked doesn't wait any more.
+    pub given_up: Arc<Mutex<bool>>,
+}
+
+impl Read {
+    /// Answers with the pixels, if there are any. The frame waiting in the queue leaves it
+    /// only for someone who still waits: its changes would be lost.
+    pub fn answer(self, data: Option<Vec<u8>>, frames: &capture::FrameQueue) {
+        let given_up = self.given_up.lock();
+        if !*given_up {
+            let _ = self.to.send(data.map(|data| Rows {
+                data,
+                pending: frames.take(self.size),
+            }));
+        }
+    }
+}
+
+/// The answer: BGRx pixels, `size.0 & !1` to a row, and the frame that was waiting for the
+/// video thread, whose changes are in them (one that comes later is still in the queue).
+pub(crate) struct Rows {
+    pub data: Vec<u8>,
+    pub pending: Option<capture::Frame>,
 }
 
 impl Session {
@@ -321,6 +361,38 @@ impl Session {
     /// request couldn't be sent.
     pub(crate) fn request_size(&self, w: u32, h: u32) -> bool {
         self.resizable && (self.control)(Control::Size(w, h))
+    }
+
+    /// Rows [y0, y1) of the last frame from the GPU (`Read`); None if it isn't there (any
+    /// more) or doesn't answer within `timeout`.
+    pub(crate) fn read_rows(
+        &self,
+        size: (u32, u32),
+        y0: usize,
+        y1: usize,
+        timeout: Duration,
+    ) -> Option<Rows> {
+        let (to, rows) = std::sync::mpsc::sync_channel(1);
+        let given_up = Arc::new(Mutex::new(false));
+        let want = Read {
+            size,
+            y0,
+            y1,
+            to,
+            given_up: given_up.clone(),
+        };
+        if !(self.control)(Control::Read(want)) {
+            return None;
+        }
+        rows.recv_timeout(timeout)
+            .or_else(|_| {
+                // From here on nothing is sent, but it may just have been.
+                let mut given_up = given_up.lock();
+                *given_up = true;
+                rows.try_recv()
+            })
+            .ok()
+            .flatten()
     }
 
     /// The frame size the stream last negotiated, if it has.

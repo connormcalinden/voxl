@@ -1,6 +1,7 @@
 // The desktop's clipboard reaching the viewer, and two viewers of different sizes sharing
 // one desktop. Linux, on a throwaway X server with RandR such as Xvfb; needs python-xlib.
 // BROWSER_BIN=/path/to/chrome xvfb-run node tests/clipboard-resize.mjs ./target/debug/voxl
+import './private-display.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';

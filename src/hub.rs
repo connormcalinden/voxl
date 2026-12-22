@@ -1,5 +1,6 @@
 //! Shared state between media producers (video/audio/cursor/clipboard) and websocket clients.
 
+use crate::rate::{Batch, Decoder, Path, Pipe};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
@@ -17,6 +18,8 @@ pub struct Inflight {
     pub id: u32,
     pub sent: Instant,
     pub bytes: usize,
+    /// When the viewer had it, though it may still be decoding it.
+    pub received: Option<Instant>,
 }
 
 pub struct Client {
@@ -32,17 +35,15 @@ pub struct Client {
     pub needs_keyframe: AtomicBool,
     /// Has received a keyframe since (re)starting video.
     pub started: AtomicBool,
+    /// Nothing came from this viewer for so long that it may be gone. It counts as not
+    /// watching until something does.
+    stalled: AtomicBool,
     /// Most frames per second this viewer can use (`fr`), 0 until it says.
     pub frame_rate: AtomicU32,
-    pub delay: Mutex<DelayEst>,
-}
-
-/// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
-/// it is queueing somewhere on the path (network buffers or a slow decoder).
-pub struct DelayEst {
-    pub base_ms: f64,
-    pub base_at: Instant,
-    pub queue_ms: f64,
+    pub path: Mutex<Path>,
+    pub decoder: Mutex<Decoder>,
+    /// Shows exact patches over the video (exact.rs).
+    pub exact: AtomicBool,
 }
 
 pub struct RateEst {
@@ -56,30 +57,68 @@ impl Client {
         (self.deliver)(m);
     }
 
-    pub fn on_ack(&self, id: u32) {
+    /// Stops waiting for a viewer that doesn't answer, so it can't hold up the others.
+    pub fn stall(&self) {
+        self.stalled.store(true, Ordering::Relaxed);
+    }
+
+    /// Something came from this viewer. True if it had stalled: it needs a new keyframe.
+    pub fn alive(&self) -> bool {
+        if !self.stalled.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.inflight.lock().clear();
+        self.started.store(false, Ordering::Relaxed);
+        self.needs_keyframe.store(true, Ordering::Relaxed);
+        self.stalled.store(false, Ordering::Relaxed);
+        true
+    }
+
+    /// Frame `id` has arrived whole, though it isn't decoded yet: how fast the path is,
+    /// whatever the viewer's decoder takes.
+    pub fn on_received(&self, id: u32) {
+        let now = Instant::now();
         let mut q = self.inflight.lock();
-        let mut acked = 0;
-        let mut sample = None;
+        let mut new: Option<Batch> = None;
+        for f in q.iter_mut().filter(|f| f.received.is_none()) {
+            if !wrapping_le(f.id, id) {
+                break;
+            }
+            f.received = Some(now);
+            let new = new.get_or_insert(Batch {
+                first_sent: f.sent,
+                last_sent: f.sent,
+                frames: 0,
+                bytes: 0,
+            });
+            new.last_sent = f.sent;
+            new.frames += 1;
+            new.bytes += f.bytes;
+        }
+        drop(q);
+        let rtt = self.min_rtt_ms.load(Ordering::Relaxed);
+        if let (Some(new), 1..) = (new, rtt) {
+            self.path.lock().received(now, new, rtt as f64);
+        }
+    }
+
+    pub fn on_ack(&self, id: u32) {
+        self.alive();
+        let mut q = self.inflight.lock();
+        let (mut acked, mut frames, mut received) = (0, 0, None);
         while let Some(f) = q.front() {
             if wrapping_le(f.id, id) {
                 acked += f.bytes;
-                if f.id == id {
-                    sample = Some(f.sent.elapsed().as_secs_f64() * 1000.0);
-                }
+                frames += 1;
+                received = received.or(f.received);
                 q.pop_front();
             } else {
                 break;
             }
         }
         drop(q);
-        if let Some(ms) = sample {
-            let mut e = self.delay.lock();
-            if ms < e.base_ms || e.base_at.elapsed().as_secs() >= 10 {
-                e.base_ms = ms;
-                e.base_at = Instant::now();
-            }
-            let qd = ms - e.base_ms;
-            e.queue_ms = e.queue_ms * 0.7 + qd * 0.3;
+        if let Some(received) = received {
+            self.decoder.lock().shown(Instant::now(), received, frames);
         }
         let mut d = self.delivered.lock();
         d.bytes += acked;
@@ -93,6 +132,32 @@ impl Client {
             };
             d.bytes = 0;
             d.window_start = Instant::now();
+        }
+    }
+
+    /// Shortest round trip seen lately (ms), a guess until the first ping is back.
+    pub fn rtt(&self) -> f64 {
+        match self.min_rtt_ms.load(Ordering::Relaxed) {
+            0 => 40.0,
+            r => r as f64,
+        }
+    }
+
+    pub fn pipe(&self) -> Pipe {
+        let q = self.inflight.lock();
+        let since = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let on_the_way = || q.iter().filter(|f| f.received.is_none());
+        let decoding = || q.iter().filter_map(|f| f.received);
+        let decoder = self.decoder.lock();
+        Pipe {
+            frames: q.len(),
+            age: q.front().map_or(0.0, |f| since(f.sent)),
+            bytes: on_the_way().map(|f| f.bytes).sum(),
+            bytes_age: on_the_way().next().map_or(0.0, |f| since(f.sent)),
+            decoding: decoding().count(),
+            decoding_age: decoding().next().map_or(0.0, since),
+            decode: decoder.took,
+            decoder_busy: decoder.busy(Instant::now(), decoding().next(), q.len()),
         }
     }
 
@@ -283,12 +348,16 @@ pub struct Hub {
     pub height: AtomicU32,
     /// Encoded stripes as (y, height).
     pub stripes: Mutex<Vec<(u32, u32)>>,
-    /// Stripes encoded on the media engine (--encoder=videotoolbox) rather than by x264.
+    /// Stripes encoded in hardware (--encoder) rather than by x264.
     pub hardware_stripes: AtomicU32,
     /// Adaptive bitrate cap applied by the encoder (kbit/s).
     pub target_kbps: AtomicU32,
     /// Frames per second sent at most now: what the viewers can use, up to --framerate.
     pub frame_rate: AtomicU32,
+    /// The last frame's id. Held while a frame goes out, so viewers get ids in order.
+    pub frame_id: Mutex<u32>,
+    /// Exact text (exact.rs) turned out not to work here.
+    pub exact_off: AtomicBool,
     /// Last cursor message, replayed to new clients.
     pub cursor: Mutex<Option<Bytes>>,
     /// Wakes the capture thread (acks, joins, keyframe requests).
@@ -334,6 +403,13 @@ impl PasteEcho {
     }
 }
 
+/// The hardware encoder of this platform.
+pub const HARDWARE: &str = if cfg!(target_os = "macos") {
+    "VideoToolbox"
+} else {
+    "NVENC"
+};
+
 impl Hub {
     pub fn new() -> Arc<Self> {
         Arc::new(Hub {
@@ -353,6 +429,8 @@ impl Hub {
             frame_rate: AtomicU32::new(0),
             hardware_stripes: AtomicU32::new(0),
             stripes: Mutex::new(Vec::new()),
+            frame_id: Mutex::new(0),
+            exact_off: AtomicBool::new(false),
             cursor: Mutex::new(None),
             waker: Wake::new().expect("wake"),
             input: Mutex::new(None),
@@ -396,12 +474,11 @@ impl Hub {
             }),
             needs_keyframe: AtomicBool::new(true),
             started: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
             frame_rate: AtomicU32::new(0),
-            delay: Mutex::new(DelayEst {
-                base_ms: f64::MAX,
-                base_at: Instant::now(),
-                queue_ms: 0.0,
-            }),
+            path: Mutex::new(Path::new(Instant::now())),
+            decoder: Mutex::new(Decoder::new(Instant::now())),
+            exact: AtomicBool::new(false),
         });
         self.clients.lock().push(c.clone());
         self.clients_cv.notify_all();
@@ -438,11 +515,12 @@ impl Hub {
         }
     }
 
+    /// The viewers watching now.
     pub fn video_clients(&self) -> Vec<Arc<Client>> {
         self.clients
             .lock()
             .iter()
-            .filter(|c| c.video.load(Ordering::Relaxed))
+            .filter(|c| c.video.load(Ordering::Relaxed) && !c.stalled.load(Ordering::Relaxed))
             .cloned()
             .collect()
     }
@@ -466,8 +544,28 @@ impl Hub {
         match self.hardware_stripes.load(Ordering::Relaxed) {
             _ if total == 0 => None,
             0 => Some("x264 (software)".into()),
-            n if n >= total => Some("VideoToolbox (hardware)".into()),
-            n => Some(format!("VideoToolbox + x264 ({n}/{total} hardware)")),
+            n if n >= total => Some(format!("{HARDWARE} (hardware)")),
+            n => Some(format!("{HARDWARE} + x264 ({n}/{total} hardware)")),
+        }
+    }
+
+    /// Sends `clients` a message with a frame id of its own, which they acknowledge like a
+    /// video frame.
+    pub fn send_frame(&self, clients: &[Arc<Client>], message: impl FnOnce(u32) -> Bytes) {
+        let mut id = self.frame_id.lock();
+        *id = id.wrapping_add(1);
+        let m = message(*id);
+        self.stats
+            .bytes
+            .fetch_add(m.len() as u64, Ordering::Relaxed);
+        for c in clients {
+            c.inflight.lock().push_back(Inflight {
+                id: *id,
+                sent: Instant::now(),
+                bytes: m.len(),
+                received: None,
+            });
+            c.send(Out::Bin(m.clone()));
         }
     }
 
@@ -534,7 +632,7 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::{shared_frame_rate, Hub, Ordering, PasteEcho};
+    use super::{shared_frame_rate, Hub, Ordering, PasteEcho, HARDWARE};
 
     #[test]
     fn the_fastest_viewer_sets_the_frame_rate() {
@@ -565,17 +663,37 @@ mod tests {
     }
 
     #[test]
+    fn a_viewer_that_stalls_is_not_waited_for_until_it_answers() {
+        let hub = Hub::new();
+        let [gone, other] = [(); 2].map(|_| hub.subscribe(|_| {}));
+        for c in [&gone, &other] {
+            c.video.store(true, Ordering::Relaxed);
+            c.started.store(true, Ordering::Relaxed);
+            c.needs_keyframe.store(false, Ordering::Relaxed);
+        }
+        assert!(!gone.alive(), "it never stalled");
+        gone.stall();
+        let watching: Vec<_> = hub.video_clients().iter().map(|c| c.id).collect();
+        assert_eq!(watching, [other.id]);
+        assert!(gone.alive());
+        assert_eq!(hub.video_clients().len(), 2);
+        assert!(gone.needs_keyframe.load(Ordering::Relaxed));
+        assert!(!gone.started.load(Ordering::Relaxed));
+        assert!(!other.needs_keyframe.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn encoder_follows_the_stripes_in_hardware() {
         let hub = Hub::new();
         assert_eq!(hub.encoder(), None);
         *hub.stripes.lock() = vec![(0, 400), (400, 400)];
         for (hardware, name) in [
-            (2, "VideoToolbox (hardware)"),
-            (1, "VideoToolbox + x264 (1/2 hardware)"),
-            (0, "x264 (software)"),
+            (2, format!("{HARDWARE} (hardware)")),
+            (1, format!("{HARDWARE} + x264 (1/2 hardware)")),
+            (0, "x264 (software)".to_string()),
         ] {
             hub.hardware_stripes.store(hardware, Ordering::Relaxed);
-            assert_eq!(hub.encoder().as_deref(), Some(name));
+            assert_eq!(hub.encoder(), Some(name));
         }
     }
 

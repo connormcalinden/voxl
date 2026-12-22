@@ -250,6 +250,7 @@ fn run(
     ));
     let context = pw::context::ContextRc::new(mainloop, None)
         .map_err(|e| format!("PipeWire context: {e}"))?;
+    crate::rt::keep_guard();
     let core = context
         .connect_rc(None)
         .map_err(|e| format!("no PipeWire to connect to ({e})"))?;

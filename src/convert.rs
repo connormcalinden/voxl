@@ -17,6 +17,45 @@ extern "C" {
     ) -> i32;
 }
 
+#[cfg(all(target_os = "linux", feature = "portal"))]
+extern "C" {
+    fn I420ToARGB(
+        src_y: *const u8,
+        src_stride_y: i32,
+        src_u: *const u8,
+        src_stride_u: i32,
+        src_v: *const u8,
+        src_stride_v: i32,
+        dst_argb: *mut u8,
+        dst_stride_argb: i32,
+        width: i32,
+        height: i32,
+    ) -> i32;
+}
+
+/// `w` x `h` (even) pixels of I420, whose planes are at `at` in `src`, as packed BGRX.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+pub fn i420_to_bgrx(src: &[u8], at: [usize; 3], out: &mut [u8], w: usize, h: usize) {
+    let (y, u, v) = (&src[at[0]..], &src[at[1]..], &src[at[2]..]);
+    let c = w / 2 * (h / 2);
+    assert!(y.len() >= w * h && u.len() >= c && v.len() >= c && out.len() >= w * h * 4);
+    let (w, h) = (w as i32, h as i32);
+    unsafe {
+        I420ToARGB(
+            y.as_ptr(),
+            w,
+            u.as_ptr(),
+            w / 2,
+            v.as_ptr(),
+            w / 2,
+            out.as_mut_ptr(),
+            w * 4,
+            w,
+            h,
+        );
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub struct I420 {
     pub width: usize,

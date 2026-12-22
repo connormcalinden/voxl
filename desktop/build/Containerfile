@@ -1,4 +1,4 @@
 # Compilers for the static codecs the desktop builds link (codecs.sh).
 FROM docker.io/library/archlinux:base
-RUN pacman -Syu --noconfirm --needed nasm gcc make git patch pkgconf clang llvm lld aarch64-linux-gnu-gcc qemu-user \
+RUN pacman -Syu --noconfirm --needed nasm gcc make git patch pkgconf clang llvm lld aarch64-linux-gnu-gcc qemu-user openh264 \
 	&& pacman -Scc --noconfirm

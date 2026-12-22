@@ -85,7 +85,12 @@
 				/* Pinch zoom (zoom.ts) scales from the top left corner. */
 				transform-origin: 0 0;
 			}
-			#screen {
+			/* Exact patches (exact.ts), over the video. */
+			#exact {
+				z-index: 1;
+			}
+			#screen,
+			#exact {
 				position: absolute;
 				inset: 0;
 				width: 100%;
@@ -1042,6 +1047,7 @@
 		<div id="pad" hidden></div>
 		<div id="surface" tabindex="0">
 			<canvas id="screen"></canvas>
+			<canvas id="exact"></canvas>
 			<div id="pointer" class="none"></div>
 		</div>
 		<textarea

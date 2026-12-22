@@ -20,7 +20,7 @@ up = runpy.run_path(str(Path(__file__).resolve().parents[1] / "desktop/voxl-upda
 # Any certificate will do as an authority here.
 AUTHORITY = Path(__file__).resolve().parents[1] / "desktop/build/signing-cert.pem"
 OLD = "desktop-0.4.1-4"
-NEW = "desktop-0.4.1-10"
+NEW = "desktop-0.4.1-11"
 
 
 class Updates(unittest.TestCase):
@@ -198,9 +198,9 @@ class Updates(unittest.TestCase):
                     steps.reload.assert_not_called()
 
     def test_versions(self):
-        self.assertGreater(up["version"](NEW), up["version"]("desktop-0.4.1-9"))
+        self.assertGreater(up["version"](NEW), up["version"]("desktop-0.4.1-10"))
         with self.assertRaises(ValueError):
-            up["version"]("desktop-0.4.1-10-rc")
+            up["version"]("desktop-0.4.1-11-rc")
 
 
 if __name__ == "__main__":

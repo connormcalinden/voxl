@@ -136,7 +136,7 @@ PipeWire (the camera portal) don't see it then.
 `nix-shell` and `default.nix` build x264 with the patches in
 [`patches/x264`](patches/x264) ([`x264.nix`](x264.nix)), which skip the work x264 does
 on macroblocks voxl's damage map marks unchanged: a frame where a small window changed
-encodes in about 40% less time, and the stream comes out bit for bit the same. voxl
+encodes in about 40% less time. They also share the work out better between threads. voxl
 builds against a stock x264 too, without the savings.
 
 Or install it from [crates.io](https://crates.io/crates/voxl-server) with the same
@@ -180,11 +180,13 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--basic-auth-user`                                            | any                                | the user name a browser's sign-in has to give                                                                     |
 | `--framerate`                                                  | `60`                               | max frames per second (`60-60` style ranges accepted); viewers ask for fewer when their screen shows fewer        |
 | `--preset`                                                     | `ultrafast`                        | x264 preset                                                                                                       |
+| `--encoder`                                                    | `auto`                             | Linux: an NVIDIA GPU if there is one ([NVENC](#nvidia-gpus)), else x264; `x264` never uses the GPU                |
 | `--encoder-threads`                                            | `min(4, ncpu/4)`                   | x264 sliced threads                                                                                               |
 | `--crf`                                                        | `24`                               | base quality                                                                                                      |
 | `--max-kbps` / `--video-bitrate`                               | `30000`                            | adaptive bitrate ceiling                                                                                          |
 | `--min-kbps`                                                   | `2000`                             | adaptive bitrate floor                                                                                            |
 | `--paintover-crf`, `--paintover-burst`, `--paintover-delay-ms` | `16`, `3`, `150`                   | sharpening when the screen goes still                                                                             |
+| `--exact-text`                                                 | `on`                               | send settled text losslessly, over the video, to viewers that can show it                                         |
 | `--enable-clipboard`                                           | `true`                             | `true`, `in`, `out` or `false`                                                                                    |
 | `--audio-enabled`, `--audio-device-name`, `--audio-bitrate`    | `true`, `output.monitor`, `128000` | desktop audio                                                                                                     |
 | `--enable-resize`, `--resize-scale`                            | `false`, `1.5`                     | desktop follows the viewer's window; desktop pixels per CSS pixel                                                 |
@@ -365,6 +367,23 @@ blinking text caret redraws about twice a second, so keep `idle` under 500 ms or
 the caret out of `region`. voxl already knows which parts of the screen change (XDamage,
 ScreenCaptureKit and DXGI report them), so waiting needs no screenshots or polling.
 
+### NVIDIA GPUs
+
+On Linux, voxl encodes on an NVIDIA GPU (NVENC) wherever that works; `--encoder=x264` turns it
+off. It needs driver 470 or newer with its CUDA and encoder libraries, which voxl loads at run
+time, and an even desktop size up to 4096 pixels a side. `voxl --check-encoder` tests it
+without capturing anything.
+
+It mainly saves CPU time and keeps full-screen motion at high frame rates; small updates such
+as typing take about a millisecond longer than with x264. Starting the encoder takes about
+0.1 s, which the first viewer after a while sees; a resize takes 0.05 s. Voxl closes it once
+nobody has watched for 10 seconds, as it holds about 250 MB of GPU memory.
+
+If the encoder can't start, voxl uses x264. If it keeps failing, voxl reopens it once, and
+goes on with x264 if it fails again within ten minutes or stops answering. A voxl that crashes
+five times within five minutes uses x264 too. `--preset`, `--encoder-threads` and
+`--adaptive-threads` only affect x264, and the screen is always one stripe.
+
 ### macOS
 
 voxl also streams a Mac's own screen, with every feature of the Linux version
@@ -475,6 +494,11 @@ Before sharing a desktop this way, know that:
   of them that follows the viewer's window. Your own mouse can move onto it and new
   windows may open there; it goes away when voxl exits.
 
+Frames stay on the GPU until voxl has converted them there, which takes load off the
+compositor and saves a few milliseconds per frame. It needs EGL and OpenGL 4.5 on the GPU
+the compositor uses; where that is missing or fails, also while streaming, voxl logs it and
+goes on through shared memory. `--portal-capture=shm` always uses shared memory.
+
 Dropping files into apps and the rounded-corner flags need X11 (uploads work). When the
 portal ends the session, voxl exits.
 
@@ -552,10 +576,10 @@ Xvfb (E2B's and Daytona's do too), and X11 lets voxl capture them without a perm
 prompt, with damage events that keep a still screen at no CPU and power `/wait`. There is
 an experimental, opt-in backend for Wayland desktops; see [Wayland](#wayland-experimental).
 
-**Does it use the GPU?** Not by default. voxl encodes H.264 on the CPU with x264: 1.3–1.7
-cores for a busy 2560x1600 desktop, X server included (see the CPU table above). On a Mac,
-`--encoder=videotoolbox` encodes on the media engine instead (experimental; see
-[macOS](#macos)).
+**Does it use the GPU?** On Linux with an NVIDIA GPU, yes (see [NVIDIA GPUs](#nvidia-gpus)).
+Elsewhere voxl encodes H.264 on the CPU with x264: 1.3–1.7 cores for a busy 2560x1600
+desktop, X server included (see the CPU table above). On a Mac, `--encoder=videotoolbox`
+encodes on the media engine instead (experimental; see [macOS](#macos)).
 
 **What's the license?** voxl's code is MIT. It links x264, which is GPL-2.0, so a voxl
 binary, and anything that bundles one, is distributed under the GPL.

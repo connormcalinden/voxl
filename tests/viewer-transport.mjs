@@ -39,8 +39,8 @@ function testTransport() {
 	runInNewContext(bundle, {
 		self: {
 			location: { search: '' },
-			addEventListener: (_, listener) => {
-				fromPage = listener;
+			addEventListener: (type, listener) => {
+				if (type === 'message') fromPage = listener;
 			},
 			postMessage: (m) => received.push(m),
 		},

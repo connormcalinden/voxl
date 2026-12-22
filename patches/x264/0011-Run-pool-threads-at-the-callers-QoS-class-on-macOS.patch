@@ -1,0 +1,75 @@
+From: voxl
+Subject: [PATCH] Run pool threads at the QoS class of the caller on macOS
+
+Threads do not inherit it there, so slices ran in the default class however
+urgent the thread was that waits for them.
+
+---
+diff --git a/common/threadpool.c b/common/threadpool.c
+index fadd02ae..3772e387 100644
+--- a/common/threadpool.c
++++ b/common/threadpool.c
+@@ -25,6 +25,10 @@
+ 
+ #include "common.h"
+ 
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
++
+ typedef struct
+ {
+     void *(*func)(void *);
+@@ -35,6 +39,10 @@ typedef struct
+ struct x264_threadpool_t
+ {
+     volatile int   exit;
++#ifdef __APPLE__
++    /* What the caller runs at, which new threads do not inherit on macOS. */
++    qos_class_t    qos;
++#endif
+     int            threads;
+     x264_pthread_t *thread_handle;
+ 
+@@ -47,6 +55,9 @@ struct x264_threadpool_t
+ 
+ REALIGN_STACK static void *threadpool_thread( x264_threadpool_t *pool )
+ {
++#ifdef __APPLE__
++    qos_class_t qos = QOS_CLASS_UNSPECIFIED;
++#endif
+     while( !pool->exit )
+     {
+         x264_threadpool_job_t *job = NULL;
+@@ -58,9 +69,19 @@ REALIGN_STACK static void *threadpool_thread( x264_threadpool_t *pool )
+             job = (void*)x264_frame_shift( pool->run.list );
+             pool->run.i_size--;
+         }
++#ifdef __APPLE__
++        qos_class_t want = pool->qos;
++#endif
+         x264_pthread_mutex_unlock( &pool->run.mutex );
+         if( !job )
+             continue;
++#ifdef __APPLE__
++        if( want != qos && want != QOS_CLASS_UNSPECIFIED )
++        {
++            pthread_set_qos_class_self_np( want, 0 );
++            qos = want;
++        }
++#endif
+         job->ret = job->func( job->arg );
+         x264_sync_frame_list_push( &pool->done, (void*)job );
+     }
+@@ -108,6 +129,11 @@ void x264_threadpool_run( x264_threadpool_t *pool, void *(*func)(void *), void *
+     x264_threadpool_job_t *job = (void*)x264_sync_frame_list_pop( &pool->uninit );
+     job->func = func;
+     job->arg  = arg;
++#ifdef __APPLE__
++    x264_pthread_mutex_lock( &pool->run.mutex );
++    pool->qos = qos_class_self();
++    x264_pthread_mutex_unlock( &pool->run.mutex );
++#endif
+     x264_sync_frame_list_push( &pool->run, (void*)job );
+ }
+ 

@@ -308,6 +308,21 @@ impl Capturer {
         Ok(out)
     }
 
+    /// Rows [y0, y1) of the screen as packed BGRX (`width * 4` bytes per row).
+    pub fn read_rows(&mut self, y0: u32, y1: u32) -> Result<Vec<u8>, String> {
+        let y1 = y1.min(self.state.height);
+        let y0 = y0.min(y1);
+        self.grab(Band { y0, y1 })?;
+        let (row, n) = (self.state.width as usize * 4, (y1 - y0) as usize);
+        let lines = self.pixels().chunks_exact(self.stride);
+        Ok(lines
+            .skip(y0 as usize)
+            .take(n)
+            .flat_map(|line| &line[..row])
+            .copied()
+            .collect())
+    }
+
     /// The current frame as BGRX pixels and their stride (debug marker probe).
     pub fn bgrx(&self) -> Option<(&[u8], usize)> {
         Some((self.pixels(), self.stride))

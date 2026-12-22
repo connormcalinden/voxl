@@ -25,7 +25,16 @@ import { createZoom } from './zoom';
  * (READ_ONLY_COMMANDS in server.rs), so a page that ignores the hello flag cannot
  * drive the desktop either; this keeps it from sending what would be dropped.
  */
-const READ_ONLY_COMMANDS = new Set(['a', 'v', 'au', 'fr', 'kf', 'po']);
+const READ_ONLY_COMMANDS = new Set([
+	'a',
+	'g',
+	'v',
+	'au',
+	'fr',
+	'kf',
+	'po',
+	'px',
+]);
 
 function blocksInput(app: App, command: string): boolean {
 	return (
@@ -147,9 +156,16 @@ function main() {
 	let reconnecting = false;
 
 	const offscreen = canvas.transferControlToOffscreen();
+	const exact = el<HTMLCanvasElement>('exact').transferControlToOffscreen();
 	post(
-		{ t: 'init', canvas: offscreen, url: wsUrl.href, presentToMain: useVideo },
-		[offscreen]
+		{
+			t: 'init',
+			canvas: offscreen,
+			exact,
+			url: wsUrl.href,
+			presentToMain: useVideo,
+		},
+		[offscreen, exact]
 	);
 
 	// Stop video when nobody can see it.
@@ -175,9 +191,6 @@ function main() {
 	worker.addEventListener('message', (e: MessageEvent<FromWorker>) => {
 		const m = e.data;
 		switch (m.t) {
-			case 'frames':
-				video.present(m.parts);
-				break;
 			case 'hello':
 				app.desk.w = m.w;
 				app.desk.h = m.h;
@@ -240,6 +253,9 @@ function main() {
 				window.fps = Math.round(m.fps);
 				window.voxlStats = m;
 				settings.stats(m);
+				break;
+			case 'canvas':
+				video.showCanvas();
 				break;
 			case 'log':
 				console.warn('[voxl]', m.s);

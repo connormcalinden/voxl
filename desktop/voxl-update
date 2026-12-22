@@ -389,7 +389,7 @@ def main():
     )
     parser.add_argument("--binary", type=Path, default=Path.home() / ".local/bin/voxl")
     parser.add_argument("--service", default=None if MAC else "voxl-desktop.service")
-    parser.add_argument("--current", default="desktop-0.4.1-10")
+    parser.add_argument("--current", default="desktop-0.4.1-11")
     parser.add_argument("--port", type=int, default=6901)
     parser.add_argument(
         "--addr",

@@ -8,7 +8,7 @@
 		"lint": "oxlint",
 		"typecheck": "tsc -p web && tsc -p web/tsconfig.worker.json && tsc -p web/tsconfig.worklet.json",
 		"check": "npm run fmt:check && npm run lint && npm run typecheck",
-		"test:browser": "node tests/viewer-transport.mjs && node tests/microphone-clock.mjs && node tests/clipboard-resize.mjs && node tests/frame-rate.mjs && node tests/session-settings.mjs && node tests/camera-extension.mjs"
+		"test:browser": "node tests/viewer-transport.mjs && node tests/microphone-clock.mjs && node tests/viewer-video.mjs && node tests/audio-player.mjs && node tests/clipboard-resize.mjs && node tests/frame-rate.mjs && node tests/session-settings.mjs && node tests/exact-text.mjs && node tests/camera-extension.mjs"
 	},
 	"devDependencies": {
 		"oxfmt": "0.83.0",

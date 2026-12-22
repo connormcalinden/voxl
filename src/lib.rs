@@ -17,7 +17,7 @@ mod camera;
 mod capture;
 #[cfg(target_os = "linux")]
 mod capture_x11;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[path = "mac/check_encoder.rs"]
 mod check_encoder;
 mod convert;
@@ -28,6 +28,7 @@ mod desktop;
 #[cfg(target_os = "linux")]
 mod desktop_x11;
 mod encoder;
+mod exact;
 mod extension;
 #[cfg(target_os = "linux")]
 mod file_drop;
@@ -43,11 +44,15 @@ mod login;
 mod mac;
 mod mic;
 mod mp4;
+#[cfg(target_os = "linux")]
+mod nvenc;
 #[cfg(all(target_os = "linux", feature = "portal"))]
 mod portal;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod qp;
+mod rate;
 mod record;
+mod rt;
 #[cfg(target_os = "linux")]
 mod screen;
 #[cfg(target_os = "linux")]
@@ -103,11 +108,19 @@ fn range_max(v: Option<&String>, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-/// --encoder: `x264` (the default) or `videotoolbox`, the Mac's media engine.
+/// --encoder: on Linux `nvenc`, an NVIDIA GPU's encoder, wherever it works (the default, also
+/// called `auto`), else and with `x264` that; on a Mac `x264` or `videotoolbox`, its media
+/// engine, which is slower to answer.
 fn hardware_encoder(v: Option<&String>) -> bool {
     match v.map(|s| s.as_str()) {
-        None | Some("x264") => false,
+        None | Some("auto") => cfg!(target_os = "linux"),
+        Some("x264") => false,
         Some("videotoolbox") if cfg!(target_os = "macos") => true,
+        Some("nvenc") if cfg!(target_os = "linux") => true,
+        Some("nvenc") => {
+            log::warn!("--encoder=nvenc is Linux only; encoding with x264");
+            false
+        }
         Some("videotoolbox") => {
             log::warn!("--encoder=videotoolbox is macOS only; encoding with x264");
             false
@@ -119,14 +132,24 @@ fn hardware_encoder(v: Option<&String>) -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn encoder_starts() -> std::path::PathBuf {
+    // Linux: every user's temporary directory is the same.
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return std::path::Path::new(&dir).join("voxl-encoder-starts");
+    }
     std::env::temp_dir().join("voxl-encoder-starts")
 }
 
-/// Notes a start with --encoder=videotoolbox in `file`, one time per line. True if there
+#[cfg(target_os = "linux")]
+extern "C" fn forget_starts() {
+    let _ = std::fs::remove_file(encoder_starts());
+}
+
+/// Notes a start with a hardware encoder in `file`, one time per line. True if there
 /// were too many lately: voxl keeps crashing or being killed, so it should try x264.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn restarting(file: &std::path::Path, now: u64) -> bool {
     let mut starts: Vec<u64> = std::fs::read_to_string(file)
         .unwrap_or_default()
@@ -164,13 +187,16 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         }
         return;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if args.iter().any(|a| a == "--check-encoder") {
-        // Why VideoToolbox isn't available is a warning.
+        // Why the hardware encoder isn't available is a warning.
         let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
             .format_timestamp(None)
             .try_init();
+        #[cfg(target_os = "macos")]
         mac::check_encoder::run();
+        #[cfg(target_os = "linux")]
+        check_encoder::run();
     }
     let a = parse_args(args);
     if let Some(browser) = a.get("install-camera-extension") {
@@ -192,8 +218,10 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             std::process::abort();
         }));
     }
+    rt::init();
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(rt::WORKERS)
+        .on_thread_start(rt::server_thread)
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -251,12 +279,17 @@ async fn serve(a: HashMap<String, String>) {
         .map(|n| n.get())
         .unwrap_or(4) as u32;
     let hardware = hardware_encoder(a.get("encoder"));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let hardware = hardware && {
         let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
         let again = restarting(&encoder_starts(), now);
         if again {
             log::warn!("voxl restarted 4 times within 5 minutes; encoding with x264");
+        }
+        // An orderly exit, for whatever reason, is no crash.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::atexit(forget_starts);
         }
         !again
     };
@@ -287,6 +320,7 @@ async fn serve(a: HashMap<String, String>) {
         // Selkies' --video-bitrate becomes the ceiling for adaptive bitrate.
         max_kbps: range_max(a.get("max-kbps").or(a.get("video-bitrate")), 30000.0) as u32,
         paintover_crf: range_max(a.get("paintover-crf"), 16.0) as f32,
+        exact_text: truthy(a.get("exact-text"), true),
         paintover_burst: range_max(a.get("paintover-burst"), 3.0) as u32,
         paintover_delay_ms: range_max(a.get("paintover-delay-ms"), 150.0) as u64,
         min_kbps: range_max(a.get("min-kbps"), 2000.0) as u32,

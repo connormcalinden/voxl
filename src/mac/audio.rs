@@ -32,11 +32,15 @@ extern "C" {
 
 const RATE: u32 = 48000;
 const FRAME: usize = 480;
+/// Silent frames still sent after sound stops (see audio.rs).
+const SILENT_TAIL: u32 = 100;
 
 struct Encoder {
     enc: *mut c_void,
     /// Interleaved stereo samples waiting for a whole frame.
     pending: VecDeque<i16>,
+    /// Silent frames in a row.
+    silent: u32,
     /// Reusable PCM frame buffer (avoids per-10 ms Vec allocation).
     pcm: [i16; FRAME * 2],
     /// `[0x02][Opus payload]` reusable output buffer.
@@ -60,7 +64,12 @@ impl Encoder {
                     silent = false;
                 }
             }
-            if silent {
+            self.silent = if silent {
+                self.silent.saturating_add(1)
+            } else {
+                0
+            };
+            if self.silent > SILENT_TAIL {
                 continue;
             }
             let n = unsafe {
@@ -170,6 +179,7 @@ pub fn spawn(_device: String, bitrate: i32, hub: Arc<Hub>) {
             let encoder = Arc::new(Mutex::new(Encoder {
                 enc,
                 pending: VecDeque::with_capacity(FRAME * 4),
+                silent: SILENT_TAIL,
                 pcm: [0i16; FRAME * 2],
                 out,
             }));

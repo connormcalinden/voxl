@@ -6,6 +6,7 @@
 //! cursor out, so clients draw it themselves (see desktop.rs).
 
 use super::Geometry;
+use crate::exact::{Read, Rows};
 use crate::hub::{Waitable, Wake};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -510,6 +511,17 @@ impl Capturer {
             out.extend_from_slice(&line[..row]);
         }
         Ok(out)
+    }
+
+    /// Rows [y0, y1) of the last captured frame in full colour (exact.rs). None: not now.
+    pub fn settled_rows(&mut self, y0: usize, y1: usize) -> Read<'_> {
+        let stride = self.geometry.width as usize * 4;
+        Ok(Some(Rows {
+            px: self.frame[y0 * stride..y1 * stride].into(),
+            stride,
+            unsure: Vec::new(),
+            later: Vec::new(),
+        }))
     }
 
     /// The current frame as BGRX (BGRA, alpha unused) and its stride.

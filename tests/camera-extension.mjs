@@ -1,6 +1,7 @@
 // Linux smoke test. Use an isolated X display, Chrome for Testing or Brave,
 // and npm ci.
 // BROWSER_BIN=/path/to/chrome gamescope --backend headless -- node tests/camera-extension.mjs ./target/debug/voxl
+import { listening } from './private-display.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -50,6 +51,7 @@ try {
 		httpCredentials: { username: 'test', password: env.VOXL_PASSWORD, origin },
 	});
 	context.setDefaultTimeout(10000);
+	await listening(origin);
 	assert.equal(app.exitCode, null);
 	const viewer = await context.newPage();
 	const click = () =>

@@ -199,8 +199,12 @@ async fn stats(State(s): State<AppState>) -> Response {
         .iter()
         .map(|c| {
             let (n, age) = c.backlog();
+            let (queue, others) = {
+                let path = c.path.lock();
+                (path.own_queue(std::time::Instant::now()) as u64, path.standing() as u64)
+            };
             serde_json::json!({"id": c.id, "video": c.video.load(Ordering::Relaxed), "inflight": n, "oldest_ms": age,
-                "min_rtt_ms": c.min_rtt_ms.load(Ordering::Relaxed), "queue_ms": c.delay.lock().queue_ms as u64, "delivered_kbps": (c.delivered.lock().rate_bps / 1000.0) as u64})
+                "min_rtt_ms": c.min_rtt_ms.load(Ordering::Relaxed), "queue_ms": queue, "others_queue_ms": others, "delivered_kbps": (c.delivered.lock().rate_bps / 1000.0) as u64})
         })
         .collect();
     let body = serde_json::json!({
@@ -345,6 +349,9 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         // Pongs can be queued behind a large clipboard paste. Every
         // received message proves the other end is still making progress.
         last_traffic = tokio::time::Instant::now();
+        if client.alive() {
+            s.hub.wake();
+        }
         match msg {
             // A viewer can opt into chunked downloads even in read-only mode.
             // It repeats the acknowledgement as each download part arrives.
@@ -421,7 +428,7 @@ fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
 /// Commands a --read-only viewer may send: acks, video and audio on/off, its frame rate,
 /// keyframe requests and ping replies. Everything else acts on the desktop (input, clipboard,
 /// microphone, camera, resizing) and is dropped. The web client keeps the same list.
-const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "fr", "kf", "po"];
+const READ_ONLY_COMMANDS: &[&str] = &["a", "g", "v", "au", "fr", "kf", "po", "px"];
 
 fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collections::VecDeque<u32>) {
     let (cmd, rest) = t.split_once(',').unwrap_or((t, ""));
@@ -454,7 +461,15 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         }
         "a" => {
             if let Some(id) = num::<u32>(&mut it) {
+                c.on_received(id); // a page from before `g`
                 c.on_ack(id);
+                s.hub.wake();
+            }
+        }
+        // g,id: a frame has arrived whole and goes to the decoder (its `a` follows).
+        "g" => {
+            if let Some(id) = num::<u32>(&mut it) {
+                c.on_received(id);
                 s.hub.wake();
             }
         }
@@ -503,6 +518,8 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
             s.hub.wake();
         }
+        // px,1: this viewer shows exact patches over the video.
+        "px" => c.exact.store(rest == "1", Ordering::Relaxed),
         // fr,n: the most frames per second this viewer can use. The host never sends more
         // than --framerate, nor fewer than another viewer needs.
         "fr" => {
@@ -580,6 +597,8 @@ mod tests {
     /// Every command the web client sends (web/src/protocol.ts), with arguments.
     const ALL: &[&str] = &[
         "a,1",
+        "g,1",
+        "px,1",
         "m,10,20",
         "b,1,1",
         "b,1,0",

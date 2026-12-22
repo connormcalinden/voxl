@@ -57,6 +57,9 @@ extern "C" {
 
 const RATE: u32 = 48000;
 const FRAME: usize = 480;
+/// Silent frames still sent after sound stops (1 s): they carry a sound shorter than the
+/// viewer's buffer out of it, and tell the viewer silence from a network gap.
+const SILENT_TAIL: u32 = 100;
 
 /// What to capture.
 enum Source {
@@ -144,6 +147,7 @@ fn start(source: Source, bitrate: i32, hub: Arc<Hub>) {
                 }
                 log::info!("audio capture started");
                 let mut checked = 0u32;
+                let mut silent = SILENT_TAIL;
                 loop {
                     if pa_simple_read(s, pcm.as_mut_ptr() as *mut c_void, pcm.len() * 2, &mut err)
                         < 0
@@ -160,7 +164,12 @@ fn start(source: Source, bitrate: i32, hub: Arc<Hub>) {
                     if checked % 100 == 0 && watch.as_mut().is_some_and(|w| w.changed()) {
                         break;
                     }
-                    if pcm.iter().all(|&s| s == 0) {
+                    silent = if pcm.iter().all(|&s| s == 0) {
+                        silent.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    if silent > SILENT_TAIL {
                         continue;
                     }
                     let n = opus_encode(
