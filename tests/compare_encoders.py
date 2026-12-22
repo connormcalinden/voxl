@@ -436,7 +436,8 @@ class Normal(unittest.TestCase):
         with Mac() as mac:
             before = mac.plist.read_bytes()
             r = mac.run("use", "videotoolbox")
-            kept = Path(re.search(r'cp "([^"]+)"', r.stdout)[1])
+            # The last one printed: an earlier one is for this run's own restart.
+            kept = Path(re.findall(r'cp "([^"]+)"', r.stdout)[-1])
             self.assertEqual(kept.read_bytes(), before, r.stdout)
             self.assertEqual(mac.run("compare").returncode, 0)
             self.assertEqual(kept.read_bytes(), before)
