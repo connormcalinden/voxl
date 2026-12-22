@@ -11,7 +11,7 @@
 		"test:browser": "node tests/viewer-transport.mjs && node tests/microphone-clock.mjs && node tests/session-settings.mjs && node tests/camera-extension.mjs"
 	},
 	"devDependencies": {
-		"oxfmt": "0.59.0",
+		"oxfmt": "0.83.0",
 		"oxlint": "1.80.0",
 		"playwright-core": "1.66.0",
 		"typescript": "5.8.2"

@@ -461,7 +461,7 @@ sandbox still gets X11.
 Before sharing a desktop this way, know that:
 
 - Viewers see what the dialog shares: on KDE, the whole workspace. With `--backend
-portal`, `--display DP-1` (a connector name) or `--display 0` (the leftmost) streams
+  portal`, `--display DP-1` (a connector name) or `--display 0` (the leftmost) streams
   one monitor. While the session is locked, viewers see the lock screen and their input
   reaches it.
 - Keystrokes go to whichever app has focus, not only to the streamed screen. The
