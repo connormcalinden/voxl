@@ -903,10 +903,12 @@ def use(cfg, held, target, current, watched):
     say(f"The service now uses {NAMES[target]}.")
     say(f"Until the next run, {BACKUP} is the previous version.")
     if target == "videotoolbox":
-        # `use x264` needs a host that answers.
+        # `use x264` needs a host that answers, and a later run replaces BACKUP.
+        kept = WORK / "before-use.plist"
+        write(kept, cfg["original"])
         back = by_hand(dict(service=cfg["service"], plist=str(cfg["plist"]), rewritten=True))
         say("If the host ever stops answering, go back by running this on the Mac:")
-        say(back.split("script:\n")[1])
+        say(back.split("script:\n")[1].replace(str(BACKUP), str(kept)))
     if stripes is None:
         say("No viewer was connected, so check the picture yourself.")
     elif target == "videotoolbox" and not stripes:

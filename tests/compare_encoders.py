@@ -11,6 +11,7 @@ import json
 import os
 import plistlib
 import pty
+import re
 import signal
 import subprocess
 import sys
@@ -430,6 +431,15 @@ class Normal(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout)
             self.assertRegex(r.stdout, r"Encoder in use +VideoToolbox +x264")
             self.assertEqual(mac.intact(), [])
+
+    def test_rescue_command_survives_a_later_compare(self):
+        with Mac() as mac:
+            before = mac.plist.read_bytes()
+            r = mac.run("use", "videotoolbox")
+            kept = Path(re.search(r'cp "([^"]+)"', r.stdout)[1])
+            self.assertEqual(kept.read_bytes(), before, r.stdout)
+            self.assertEqual(mac.run("compare").returncode, 0)
+            self.assertEqual(kept.read_bytes(), before)
 
     def test_use_and_back(self):
         with Mac(["--crf=20"]) as mac:

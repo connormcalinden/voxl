@@ -263,7 +263,8 @@ def package():
         for s in slices:
             # What cargo says it was built from; a run without this step leaves old ones.
             deps = s.with_suffix(".d").read_text().split(": ", 1)[1].split()
-            if any(Path(d).stat().st_mtime > s.stat().st_mtime for d in deps):
+            files = (f for d in map(Path, deps) for f in (d, *d.rglob("*")))
+            if any(f.stat().st_mtime > s.stat().st_mtime for f in files):
                 raise SystemExit(f"{s} is older than its sources; build it again")
             for f in ["worker.js", "camera.js", "bridge.js", "manifest.json"]:
                 if (extension / f).read_bytes() not in s.read_bytes():

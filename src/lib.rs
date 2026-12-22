@@ -119,6 +119,11 @@ fn hardware_encoder(v: Option<&String>) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn encoder_starts() -> std::path::PathBuf {
+    std::env::temp_dir().join("voxl-encoder-starts")
+}
+
 /// Notes a start with --encoder=videotoolbox in `file`, one time per line. True if there
 /// were too many lately: voxl keeps crashing or being killed, so it should try x264.
 #[cfg(any(target_os = "macos", test))]
@@ -249,7 +254,7 @@ async fn serve(a: HashMap<String, String>) {
     #[cfg(target_os = "macos")]
     let hardware = hardware && {
         let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
-        let again = restarting(&std::env::temp_dir().join("voxl-encoder-starts"), now);
+        let again = restarting(&encoder_starts(), now);
         if again {
             log::warn!("voxl restarted 4 times within 5 minutes; encoding with x264");
         }

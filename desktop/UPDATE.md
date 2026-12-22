@@ -55,7 +55,7 @@ for i in {1..30}; do sleep 1; launchctl bootstrap gui/$UID "$plist" && break; do
 
 **Check it.** After you refresh the viewer, Session settings show `VideoToolbox (hardware)`. The host's log (the LaunchAgent's `StandardErrorPath`) says `encoding 1 stripe(s) with VideoToolbox`.
 
-**Go back** with `./compare-encoders use x264 --service your.launchagent.label`. That needs a host that answers. If it doesn't, paste the command that `use videotoolbox` printed, which puts `~/.local/share/voxl-updates/encoder/original.plist` back. If you edited the LaunchAgent by hand, run `cp ~/voxl-launchagent.backup "$plist"` and then the second block again. In a new terminal, set `label` and `plist` first.
+**Go back** with `./compare-encoders use x264 --service your.launchagent.label`. That needs a host that answers. If it doesn't, paste the command that `use videotoolbox` printed, which puts `~/.local/share/voxl-updates/encoder/before-use.plist` back. If you edited the LaunchAgent by hand, run `cp ~/voxl-launchagent.backup "$plist"` and then the second block again. In a new terminal, set `label` and `plist` first.
 
 **What happens if it fails.** Voxl uses x264 if the media engine is unavailable. If it keeps failing, Voxl reopens it once, then uses x264 if it fails again within ten minutes. If it stops answering, the picture freezes for a few seconds and Voxl continues with x264 until its next restart. A host that starts five times within five minutes uses x264 as well. The log names each case, and Session settings show the encoder in use. Voxl cannot notice a picture that looks wrong, so go back by hand if you see one.
 

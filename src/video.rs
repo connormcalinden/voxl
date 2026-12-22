@@ -167,6 +167,9 @@ pub fn spawn(
                 Ok(p) => p,
                 Err(e) => {
                     log::error!("video restart failed: {e}");
+                    // Such as a sleeping display: no reason to distrust the encoder.
+                    #[cfg(target_os = "macos")]
+                    let _ = std::fs::remove_file(crate::encoder_starts());
                     std::process::exit(1);
                 }
             };
