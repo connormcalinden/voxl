@@ -30,6 +30,7 @@ ROOT = Path.home() / ".local/share/voxl-updates"
 STATE = ROOT / "state.json"
 LABEL = "com.connormcalinden.voxl-update"
 LIMIT = 64 * 1024 * 1024
+MAC_AUTHORITIES = "/etc/ssl/cert.pem"
 
 
 def version(tag):
@@ -39,9 +40,18 @@ def version(tag):
     return tuple(map(int, match.groups()))
 
 
+def trusted():
+    context = ssl.create_default_context()
+    # python.org's Python for macOS has no certificate authorities until its "Install
+    # Certificates" is run, and then trusts no site. macOS keeps its own list here.
+    if MAC and not context.cert_store_stats()["x509_ca"]:
+        context.load_verify_locations(MAC_AUTHORITIES)
+    return context
+
+
 def fetch(url, limit):
     req = urllib.request.Request(url, headers={"User-Agent": "voxl-desktop-updater"})
-    with urllib.request.urlopen(req, timeout=30) as response:
+    with urllib.request.urlopen(req, timeout=30, context=trusted()) as response:
         if not response.url.startswith("https://"):
             raise ValueError("Insecure redirect")
         data = response.read(limit + 1)

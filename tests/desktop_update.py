@@ -6,6 +6,7 @@ import http.server
 import io
 import json
 import runpy
+import ssl
 import subprocess
 import tarfile
 import tempfile
@@ -16,6 +17,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 up = runpy.run_path(str(Path(__file__).resolve().parents[1] / "desktop/voxl-update"))
+# Any certificate will do as an authority here.
+AUTHORITY = Path(__file__).resolve().parents[1] / "desktop/build/signing-cert.pem"
 OLD = "desktop-0.4.1-4"
 NEW = "desktop-0.4.1-10"
 
@@ -130,6 +133,23 @@ class Updates(unittest.TestCase):
                 probe(cfg)
             self.assertEqual(probe({**cfg, "addr": "127.0.0.2"}), ("id", "viewer"))
             server.shutdown()
+
+    def test_python_without_authorities_on_mac(self):
+        """It uses the list macOS keeps, and still verifies."""
+        bundle = self.root / "cert.pem"
+        bundle.write_bytes(AUTHORITY.read_bytes())
+        empty = lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        for mac, found in ((True, 1), (False, 0)):
+            with (
+                patch.object(ssl, "create_default_context", empty),
+                patch.dict(
+                    up["trusted"].__globals__, MAC=mac, MAC_AUTHORITIES=str(bundle)
+                ),
+            ):
+                context = up["trusted"]()
+            self.assertEqual(context.cert_store_stats()["x509"], found)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(context.check_hostname)
 
     def test_same_signature_on_mac(self):
         """An update macOS would ask permission for again is refused before the restart."""
