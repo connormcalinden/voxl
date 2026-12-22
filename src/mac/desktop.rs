@@ -1,16 +1,20 @@
-//! Cursor shape tracking and two-way clipboard sync (text and PNG images) on macOS.
+//! Cursor shape tracking and two-way clipboard sync (text and images) on macOS.
 //! Clients draw the cursor themselves from the images sent here, as on Linux.
 
 use super::ffi::*;
 use crate::hub::{Hub, Out};
 use bytes::Bytes;
 use objc2::rc::Retained;
+use objc2::AnyThread;
 #[allow(deprecated)]
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSCursor, NSPasteboard, NSPasteboardTypePNG,
-    NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSAttributedStringAppKitDocumentFormats as _, NSBitmapImageFileType, NSBitmapImageRep,
+    NSCursor, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSTextAttachment,
 };
-use objc2_foundation::{NSData, NSDictionary, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSAttributedString, NSData, NSDictionary, NSRange, NSRect, NSSize, NSString,
+};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +33,17 @@ pub struct ClipboardMode {
 
 /// Largest image moved through the clipboard.
 const MAX_IMAGE: usize = 15 << 20;
+
+/// What copied pictures come as, apart from PNG.
+const IMAGES: [&str; 4] = [
+    "public.tiff",
+    "public.jpeg",
+    "public.heic",
+    "com.compuserve.gif",
+];
+
+/// Rich text with its attachments. Notes and TextEdit put a copied picture only in here.
+const RTFD: &str = "com.apple.flat-rtfd";
 
 #[derive(Default)]
 struct ClipState {
@@ -134,27 +149,24 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
             continue;
         }
         objc2::rc::autoreleasepool(|_| unsafe {
-            if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
-                let text = s.to_string();
+            let text = pb
+                .stringForType(NSPasteboardTypeString)
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let image = if blank(&text) {
+                copied_image(&pb)
+            } else {
+                None
+            };
+            let Some(data) = image else {
                 if text.is_empty() || hub.paste_echo.is_echo(text.as_bytes()) {
                     return;
                 }
                 let msg = serde_json::json!({"t": "clip", "d": text}).to_string();
                 hub.broadcast(|| Out::Text(msg.clone()));
                 return;
-            }
-            let png = pb.dataForType(NSPasteboardTypePNG).or_else(|| {
-                let tiff = pb.dataForType(NSPasteboardTypeTIFF)?;
-                NSBitmapImageRep::imageRepWithData(&tiff)?.representationUsingType_properties(
-                    NSBitmapImageFileType::PNG,
-                    &NSDictionary::new(),
-                )
-            });
-            let Some(png) = png else {
-                return;
             };
-            let data = png.to_vec();
-            if data.is_empty() || data.len() > MAX_IMAGE || hub.paste_echo.is_echo(&data) {
+            if hub.paste_echo.is_echo(&data) {
                 return;
             }
             let mut msg = Vec::with_capacity(data.len() + 1);
@@ -164,6 +176,85 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
             hub.broadcast(|| Out::Bin(b.clone()));
         });
     }
+}
+
+/// Whether copied text says nothing itself: only spaces and the placeholders of pictures.
+fn blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c == '\u{fffc}')
+}
+
+/// The picture on the pasteboard as a PNG that fits MAX_IMAGE.
+fn copied_image(pb: &NSPasteboard) -> Option<Vec<u8>> {
+    if let Some(png) = pb.dataForType(unsafe { NSPasteboardTypePNG }) {
+        if (1..=MAX_IMAGE).contains(&png.len()) {
+            return Some(png.to_vec());
+        }
+        if let Some(png) = to_png(&png) {
+            return Some(png);
+        }
+    }
+    IMAGES
+        .iter()
+        .find_map(|t| to_png(&*pb.dataForType(&NSString::from_str(t))?))
+        .or_else(|| attached_image(&*pb.dataForType(&NSString::from_str(RTFD))?))
+}
+
+/// The first picture attached to rich text.
+fn attached_image(rtfd: &NSData) -> Option<Vec<u8>> {
+    let text = unsafe {
+        NSAttributedString::initWithRTFD_documentAttributes(NSAttributedString::alloc(), rtfd, None)
+    }?;
+    let key = NSString::from_str("NSAttachment");
+    let mut at = 0;
+    while at < text.length() {
+        let mut run = NSRange::new(at, 1);
+        let found = unsafe { text.attribute_atIndex_effectiveRange(&key, at, &mut run) };
+        let png = found
+            .and_then(|a| a.downcast::<NSTextAttachment>().ok())
+            .and_then(|a| a.fileWrapper())
+            .filter(|f| f.isRegularFile())
+            .and_then(|f| f.regularFileContents())
+            .and_then(|data| to_png(&data));
+        if png.is_some() {
+            return png;
+        }
+        at = (run.location + run.length).max(at + 1);
+    }
+    None
+}
+
+/// Any picture macOS reads as PNG, made smaller if it would exceed MAX_IMAGE.
+fn to_png(data: &NSData) -> Option<Vec<u8>> {
+    let rep = NSBitmapImageRep::imageRepWithData(data)?;
+    let png = unsafe {
+        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }?;
+    if png.len() <= MAX_IMAGE {
+        return Some(png.to_vec());
+    }
+    let (w, h) = (rep.pixelsWide() as f64, rep.pixelsHigh() as f64);
+    let cg = rep.CGImage()?;
+    let mut scale = (MAX_IMAGE as f64 / png.len() as f64).sqrt();
+    for _ in 0..8 {
+        scale *= 0.9;
+        let (w, h) = ((w * scale).max(1.0) as usize, (h * scale).max(1.0) as usize);
+        let rgba = render_cg(Retained::as_ptr(&cg) as CGImageRef, w, h)?;
+        let png = encode_png(&rgba, w, h)?;
+        if png.len() <= MAX_IMAGE {
+            log::info!("copied image is too large; sending it at {w}x{h}");
+            return Some(png);
+        }
+    }
+    None
+}
+
+fn encode_png(rgba: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().ok()?.write_image_data(rgba).ok()?;
+    Some(out)
 }
 
 /// Fast fingerprint of an NSImage's backing bitmap representation before creating a
@@ -311,4 +402,98 @@ fn render_cg(cg: CGImageRef, w: usize, h: usize) -> Option<Vec<u8>> {
         }
     }
     Some(px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_app_kit::NSAttributedStringAttachmentConveniences as _;
+    use objc2_foundation::NSFileWrapper;
+
+    /// A pasteboard of the test's own; the user's stays as it is.
+    fn pasteboard(kind: &str, data: &NSData) -> Retained<NSPasteboard> {
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        pb.clearContents();
+        assert!(pb.setData_forType(Some(data), &NSString::from_str(kind)));
+        pb
+    }
+
+    fn size(png: &[u8]) -> (u32, u32) {
+        let reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        (reader.info().width, reader.info().height)
+    }
+
+    fn picture(w: usize, h: usize) -> Retained<NSData> {
+        NSData::with_bytes(&encode_png(&vec![200; w * h * 4], w, h).unwrap())
+    }
+
+    #[test]
+    fn blank_text_gives_way_to_the_picture() {
+        assert!(blank(""));
+        assert!(blank("\u{fffc}\n"));
+        assert!(!blank("a \u{fffc}"));
+    }
+
+    #[test]
+    fn reads_a_picture_that_is_only_in_rich_text() {
+        let file =
+            NSFileWrapper::initRegularFileWithContents(NSFileWrapper::alloc(), &picture(40, 20));
+        file.setPreferredFilename(Some(&NSString::from_str("a.png")));
+        let attachment =
+            NSTextAttachment::initWithFileWrapper(NSTextAttachment::alloc(), Some(&file));
+        let text = NSAttributedString::attributedStringWithAttachment(&attachment);
+        let rtfd = unsafe {
+            text.RTFDFromRange_documentAttributes(
+                NSRange::new(0, text.length()),
+                &NSDictionary::new(),
+            )
+        }
+        .unwrap();
+        let pb = pasteboard(RTFD, &rtfd);
+        assert_eq!(copied_image(&pb).map(|p| size(&p)), Some((40, 20)));
+    }
+
+    #[test]
+    fn turns_a_photo_the_way_its_camera_was_held() {
+        let rep = NSBitmapImageRep::imageRepWithData(&picture(40, 20)).unwrap();
+        let jpeg = unsafe {
+            rep.representationUsingType_properties(
+                NSBitmapImageFileType::JPEG,
+                &NSDictionary::new(),
+            )
+        }
+        .unwrap()
+        .to_vec();
+        // Right after the start marker: Exif with nothing but orientation 6 (a quarter turn).
+        let exif = b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let photo = [&jpeg[..2], exif, &jpeg[2..]].concat();
+        let pb = pasteboard("public.jpeg", &NSData::with_bytes(&photo));
+        assert_eq!(copied_image(&pb).map(|p| size(&p)), Some((20, 40)));
+    }
+
+    #[test]
+    fn shrinks_a_picture_that_is_too_large() {
+        let (w, h) = (2600, 2000);
+        let mut x = 1u32;
+        let noise: Vec<u8> = (0..w * h * 4)
+            .map(|i| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                if i % 4 == 3 {
+                    255
+                } else {
+                    (x >> 24) as u8
+                }
+            })
+            .collect();
+        let pb = pasteboard(
+            "public.png",
+            &NSData::with_bytes(&encode_png(&noise, w, h).unwrap()),
+        );
+        let png = copied_image(&pb).unwrap();
+        assert!(png.len() <= MAX_IMAGE);
+        let (sw, sh) = size(&png);
+        assert!(sw < 2600 && (sw as f64 / sh as f64 - 1.3).abs() < 0.01);
+    }
 }

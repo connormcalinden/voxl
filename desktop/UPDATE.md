@@ -4,7 +4,10 @@ For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep
 
 ## What's new in build 12
 
-- **No more frozen picture when a Mac display is disconnected.** If the display Voxl was showing goes away while nobody is watching, such as when a MacBook's lid is closed with a monitor attached, Voxl now moves to the main display that is left. Before, it kept retrying the missing one until it was restarted. Resizing follows to the new display too. Nothing changes on Linux.
+- **No more frozen picture when a Mac display is disconnected.** If the display Voxl was showing goes away while nobody is watching, such as when a MacBook's lid is closed with a monitor attached, Voxl now moves to the main display that is left. Before, it kept retrying the missing one until it was restarted. Resizing follows to the new display too.
+- **Pictures copied in Notes on the Mac reach your computer.** Some Mac apps put a copied picture on the clipboard only as part of rich text, or as JPEG or HEIC. Voxl now reads those as well. A picture too large to send arrives a little smaller instead of not at all. When you copy text and a picture together, only the text is sent, as before.
+
+Both changes are in the Mac host. Nothing changes on Linux.
 
 ## What's new in build 11
 
