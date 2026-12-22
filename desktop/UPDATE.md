@@ -1,6 +1,10 @@
-# Voxl desktop build 11
+# Voxl desktop build 12
 
 For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep the previous executable until you have tested remote control and a call. This build was compiled on Linux for macOS 14+ (Apple Silicon and Intel) and CachyOS x86-64. From build 10 the Mac executable is signed with one certificate that stays the same, so macOS keeps its permissions across updates (see [Mac permissions](#mac-permissions)). Its x264 and Opus are built in, so it no longer needs Homebrew, and removing or upgrading those formulas cannot stop it from starting.
+
+## What's new in build 12
+
+- **No more frozen picture when a Mac display is disconnected.** If the display Voxl was showing goes away while nobody is watching, such as when a MacBook's lid is closed with a monitor attached, Voxl now moves to the main display that is left. Before, it kept retrying the missing one until it was restarted. Resizing follows to the new display too. Nothing changes on Linux.
 
 ## What's new in build 11
 
@@ -15,13 +19,13 @@ For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep
 
 Refresh the viewer page after the host updates.
 
-## Upgrading from builds 3–10
+## Upgrading from builds 3–11
 
 The Mac host serves the updated viewer. Keep the existing pairing key, password and LaunchAgent settings. No new driver or browser permission is required by the extension.
 
 1. **Update while disconnected.** If automatic updates are enabled, the next scheduled check can install this build, on a Mac only if it already runs build 10 or later. On a Mac with an older build, do this upgrade by hand, as below. Later ones can be automatic. To check and apply from a local Mac session, run `python3 ~/.local/share/voxl-updates/voxl-update apply`. Confirm the installed build in the output or updater log.
 2. **For a manual upgrade**, extract the Mac ZIP and run `./check-mac` before stopping the host. Back up the executable, replace it in place and restart the same service with both `--microphone-extension` and `--camera-extension`. Run `./setup-camera files` in the new folder. The first build signed with the certificate has to be approved once under [Mac permissions](#mac-permissions). Restore the backup and restart the original service if the new host fails.
-3. **Coming from build 5 or older, reload the Meet extension** (builds 6 to 10 already have the same version) in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.5.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
+3. **Coming from build 5 or older, reload the Meet extension** (builds 6 to 11 already have the same version) in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.5.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
 4. **Refresh the Voxl viewer** on CachyOS with **Ctrl+Shift+R**. Share both devices and select **Voxl Camera** and **Voxl Microphone** in Meet. Confirm video, speech and keyboard input.
 
 ### Check the media connections

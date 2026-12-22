@@ -42,6 +42,16 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 /// before capture is set up again to get a whole one.
 const LOST_WAIT: Duration = Duration::from_millis(500);
 
+/// The display to capture: `current` while it's connected, then the main one, which
+/// `active` lists first. None while there is no display at all.
+fn capture_display(current: u32, active: &[u32]) -> Option<u32> {
+    if active.contains(&current) {
+        Some(current)
+    } else {
+        active.first().copied()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Band {
     pub y0: u32,
@@ -487,11 +497,15 @@ impl Capturer {
         if wanted {
             self.last_wanted = Instant::now();
             if self.stream.is_none() {
-                if self.display_changed() {
-                    self.rebuild = true;
-                    return;
+                let waiting = self.retry_at.is_some_and(|at| Instant::now() < at);
+                if !waiting || self.last_check.elapsed() >= Duration::from_secs(1) {
+                    self.last_check = Instant::now();
+                    if self.display_changed() {
+                        self.rebuild = true;
+                        return;
+                    }
                 }
-                if self.retry_at.is_some_and(|at| Instant::now() < at) {
+                if waiting {
                     return;
                 }
                 match open_stream(
@@ -565,9 +579,22 @@ impl Capturer {
     }
 
     fn display_changed(&mut self) -> bool {
-        let b = unsafe { CGDisplayBounds(self.geometry.display) };
+        // A disconnected display keeps its last bounds, so they don't show it's gone.
+        let current = self.geometry.display;
+        let Some(display) = capture_display(current, &super::active_displays()) else {
+            return false;
+        };
+        if display != current {
+            if let Err(e) = super::select_display(display) {
+                log::warn!("could not switch to display {display}: {e}");
+                return false;
+            }
+            log::info!("display {current} is gone; restarting capture on display {display}");
+            return true;
+        }
+        let b = unsafe { CGDisplayBounds(display) };
         if b.size != self.geometry.bounds.size
-            || super::capture_size(self.geometry.display) != (self.width, self.height)
+            || super::capture_size(display) != (self.width, self.height)
         {
             log::info!("display changed; restarting capture");
             return true;
@@ -842,5 +869,17 @@ impl Capturer {
                 .stream
                 .as_ref()
                 .is_some_and(|s| s.stopped.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_display;
+
+    #[test]
+    fn keeps_the_selected_display_until_it_is_gone() {
+        assert_eq!(capture_display(1, &[2, 1]), Some(1));
+        assert_eq!(capture_display(1, &[2, 3]), Some(2));
+        assert_eq!(capture_display(1, &[]), None);
     }
 }

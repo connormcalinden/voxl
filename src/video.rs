@@ -139,6 +139,8 @@ pub fn spawn(
         *hub.resize_max.lock() = Some(s.max());
     }
     let mut p = build(&cfg, &hub)?;
+    #[cfg(target_os = "macos")]
+    let mut shown = crate::mac::display();
     std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || loop {
@@ -173,7 +175,15 @@ pub fn spawn(
                     log::error!("display switch failed: {e}");
                     std::process::exit(1);
                 });
+                shown = crate::mac::display();
                 continue;
+            }
+            // The display was disconnected, and capture moved to another one.
+            #[cfg(target_os = "macos")]
+            if shown != crate::mac::display() {
+                shown = crate::mac::display();
+                hub.resize_req.lock().take();
+                reopen_screen(&cfg, &hub, &mut screen);
             }
             let req = hub.resize_req.lock().take();
             if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
@@ -196,6 +206,28 @@ pub fn spawn(
     Ok(())
 }
 
+/// Best effort: an app-only mode change is undone by macOS when voxl exits.
+#[cfg(target_os = "macos")]
+fn restore_screen(screen: &mut Option<crate::screen::Screen>) {
+    if let Some(mut old) = screen.take() {
+        if let Err(e) = old.restore() {
+            log::warn!("could not restore the previous display mode: {e}");
+        }
+    }
+}
+
+/// Dynamic resolution for the display captured now, instead of the previous one.
+#[cfg(target_os = "macos")]
+fn reopen_screen(cfg: &VideoConfig, hub: &Arc<Hub>, screen: &mut Option<crate::screen::Screen>) {
+    restore_screen(screen);
+    if cfg.enable_resize {
+        *screen = crate::screen::Screen::open(None)
+            .inspect_err(|e| log::warn!("dynamic resolution unavailable: {e}"))
+            .ok();
+    }
+    *hub.resize_max.lock() = screen.as_ref().map(|s| s.max());
+}
+
 #[cfg(target_os = "macos")]
 fn switch_display(
     request: crate::mac::DisplayRequest,
@@ -205,23 +237,9 @@ fn switch_display(
 ) -> Result<Pipeline, String> {
     let previous = crate::mac::display();
     let mut open = |id| {
-        // Best effort: an app-only mode change is undone by macOS when voxl exits.
-        if let Some(mut old) = screen.take() {
-            if let Err(e) = old.restore() {
-                log::warn!("could not restore the previous display mode: {e}");
-            }
-        }
+        restore_screen(screen);
         crate::mac::select_display(id)?;
-        *screen = if cfg.enable_resize {
-            crate::screen::Screen::open(None)
-                .inspect_err(|e| {
-                    log::warn!("dynamic resolution unavailable: {e}");
-                })
-                .ok()
-        } else {
-            None
-        };
-        *hub.resize_max.lock() = screen.as_ref().map(|s| s.max());
+        reopen_screen(cfg, hub, screen);
         build(cfg, hub)
     };
     let attempt = request
