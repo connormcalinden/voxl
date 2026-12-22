@@ -439,6 +439,17 @@ impl Hub {
         serde_json::Value::Object(m).to_string()
     }
 
+    /// The encoder in use now, as viewers show it; None until the stream is set up.
+    pub fn encoder(&self) -> Option<String> {
+        let total = self.stripes.lock().len() as u32;
+        match self.hardware_stripes.load(Ordering::Relaxed) {
+            _ if total == 0 => None,
+            0 => Some("x264 (software)".into()),
+            n if n >= total => Some("VideoToolbox (hardware)".into()),
+            n => Some(format!("VideoToolbox + x264 ({n}/{total} hardware)")),
+        }
+    }
+
     /// After the stream restarts (new size): every client needs the new geometry and
     /// a keyframe, and acks for the old stream's frames no longer apply.
     pub fn restart_clients(&self) {
@@ -502,7 +513,22 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::PasteEcho;
+    use super::{Hub, Ordering, PasteEcho};
+
+    #[test]
+    fn encoder_follows_the_stripes_in_hardware() {
+        let hub = Hub::new();
+        assert_eq!(hub.encoder(), None);
+        *hub.stripes.lock() = vec![(0, 400), (400, 400)];
+        for (hardware, name) in [
+            (2, "VideoToolbox (hardware)"),
+            (1, "VideoToolbox + x264 (1/2 hardware)"),
+            (0, "x264 (software)"),
+        ] {
+            hub.hardware_stripes.store(hardware, Ordering::Relaxed);
+            assert_eq!(hub.encoder().as_deref(), Some(name));
+        }
+    }
 
     #[test]
     fn paste_echo_skips_only_the_paste_coming_back() {

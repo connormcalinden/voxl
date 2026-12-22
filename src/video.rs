@@ -88,6 +88,10 @@ struct Job {
     marker_ms: i64,
 }
 
+/// A slot the encoder is done with, its buffer, and whether a stripe had no output: its
+/// changes haven't reached any viewer.
+type Returned = (usize, Option<FrameBuf>, bool);
+
 fn union(a: Option<Band>, b: Band) -> Band {
     match a {
         None => b,
@@ -102,7 +106,7 @@ fn union(a: Option<Band>, b: Band) -> Band {
 struct Pipeline {
     cap: Capturer,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Option<FrameBuf>)>,
+    ret_rx: mpsc::Receiver<Returned>,
     encode: std::thread::JoinHandle<()>,
 }
 
@@ -233,8 +237,9 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     );
 
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
-    let (ret_tx, ret_rx) = mpsc::channel::<(usize, Option<FrameBuf>)>();
-    let layout = stripe_layout(h, cfg.stripes);
+    let (ret_tx, ret_rx) = mpsc::channel::<Returned>();
+    // The media engine takes the whole screen as captured, without a copy.
+    let layout = stripe_layout(h, if cfg.hardware { 1 } else { cfg.stripes });
     let csp = if cfg!(target_os = "macos") {
         Csp::Nv12
     } else {
@@ -648,7 +653,7 @@ fn capture_loop(
     cfg: VideoConfig,
     hub: Arc<Hub>,
     job_tx: mpsc::SyncSender<Job>,
-    ret_rx: mpsc::Receiver<(usize, Option<FrameBuf>)>,
+    ret_rx: mpsc::Receiver<Returned>,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
     let mb_cols = w.div_ceil(16);
@@ -670,6 +675,7 @@ fn capture_loop(
     let mut last_capture = Instant::now() - interval;
     let mut last_motion = Instant::now();
     let mut paintover_left = 0u32;
+    let mut lost = false;
     let mut rc = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64);
     hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
     let mut had_clients = false;
@@ -724,7 +730,8 @@ fn capture_loop(
                 let _ = tx.send(shot.clone());
             }
         }
-        while let Ok((i, b)) = ret_rx.try_recv() {
+        while let Ok((i, b, l)) = ret_rx.try_recv() {
+            lost |= l;
             #[cfg(not(target_os = "macos"))]
             {
                 pool[i] = b;
@@ -734,6 +741,13 @@ fn capture_loop(
                 let _ = b;
                 slot_free[i] = true;
             }
+        }
+        // With no pass left to carry what the encoder dropped, a still screen would never
+        // show it.
+        if std::mem::take(&mut lost) && paintover_left == 0 {
+            refiner.mark_all();
+            last_motion = Instant::now();
+            paintover_left = 1;
         }
         let clients = hub.video_clients();
         if clients.is_empty() {
@@ -823,7 +837,8 @@ fn capture_loop(
         let slot_busy = !slot_free[next_idx];
         if slot_busy {
             match ret_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok((i, b)) => {
+                Ok((i, b, l)) => {
+                    lost |= l;
                     #[cfg(not(target_os = "macos"))]
                     {
                         pool[i] = b;
@@ -948,6 +963,8 @@ fn capture_loop(
             }
             // A keyframe is squeezed into the rate cap; sharpen all of it once still.
             refiner.mark_all();
+            paintover_left = cfg.paintover_burst;
+            last_motion = Instant::now();
         }
         let frame_paintover = paintover && refine.is_none();
         if frame_paintover && paintover_left == 0 {
@@ -1230,20 +1247,80 @@ struct MotionSize {
     crf: f32,
 }
 
-/// Counts a hardware encoder's failures in a row: a frame it couldn't encode, or a
-/// keyframe it was asked for and didn't deliver. A dropped delta frame isn't one, as the
-/// next frame carries its changes.
+/// Tells when a hardware encoder has to be replaced. A failure is a frame it couldn't
+/// encode, or a keyframe it was asked for and didn't deliver. Good deltas don't clear them,
+/// as they may get through between keyframes that never do; nor do keyframes clear errors.
+/// A dropped delta frame isn't a failure (a later frame carries its changes) unless nothing
+/// else comes out.
 #[derive(Default)]
-struct HardwareFailures(u8);
+struct HardwareFailures {
+    /// Failures, each within `WINDOW` of the one before.
+    count: u32,
+    /// When the first and the last of them were.
+    span: Option<(Instant, Instant)>,
+    /// One of them was an error.
+    error: bool,
+    /// Frames in a row without output, and when the first of them was.
+    dropping: Option<(u32, Instant)>,
+    replaced: Option<Instant>,
+}
 
 impl HardwareFailures {
-    /// Failures in a row before x264 takes over.
-    const MAX: u8 = 3;
+    /// Failures until the encoder is replaced.
+    const MAX: u32 = 3;
+    const WINDOW: Duration = Duration::from_secs(5);
+    /// How long keyframes alone must be missing: a busy encoder may drop a few in a row.
+    const MISSING: Duration = Duration::from_millis(500);
+    const MIN_DROPPED: u32 = 5;
+    const DROPPING: Duration = Duration::from_secs(1);
+    /// An encoder that lasts this long may be followed by another hardware one.
+    const LASTED: Duration = Duration::from_secs(600);
 
-    /// Notes a frame's outcome; true once x264 should take over.
-    fn note(&mut self, failed: bool) -> bool {
-        self.0 = if failed { self.0 + 1 } else { 0 };
-        self.0 >= Self::MAX
+    /// Notes a frame's outcome; true once the encoder should be replaced.
+    fn note(&mut self, r: &Result<Encoded, String>, force_idr: bool, now: Instant) -> bool {
+        let key = matches!(r, Ok(e) if e.keyframe);
+        if key && !self.error {
+            self.span = None;
+        }
+        if r.is_ok() && (key || !force_idr) {
+            return false;
+        }
+        let first = match self.span {
+            Some((first, last)) if now - last < Self::WINDOW => first,
+            _ => {
+                self.count = 0;
+                self.error = false;
+                now
+            }
+        };
+        self.span = Some((first, now));
+        self.count += 1;
+        self.error |= r.is_err();
+        self.count >= Self::MAX && (self.error || now - first >= Self::MISSING)
+    }
+
+    /// Notes whether a frame came to nothing; true as for `note`.
+    fn note_output(&mut self, dropped: bool, now: Instant) -> bool {
+        if !dropped {
+            self.dropping = None;
+            return false;
+        }
+        let (n, since) = self.dropping.unwrap_or((0, now));
+        self.dropping = Some((n + 1, since));
+        n + 1 >= Self::MIN_DROPPED && now - since >= Self::DROPPING
+    }
+
+    /// Starts over for a new encoder. True if it may be a hardware one: a session can be
+    /// lost (sleep, a GPU reset), but one that fails again soon isn't worth another.
+    fn replace(&mut self, now: Instant) -> bool {
+        let hardware = self
+            .replaced
+            .is_none_or(|t| now - t >= HardwareFailures::LASTED);
+        *self = HardwareFailures {
+            replaced: Some(now),
+            ..Default::default()
+        };
+        hardware
     }
 }
 
@@ -1336,6 +1413,7 @@ fn stripe_worker(
             ) {
                 match Encoder::new(&EncoderConfig {
                     threads: t,
+                    hardware: false,
                     ..s.cfg.clone()
                 }) {
                     Ok(e) => {
@@ -1356,29 +1434,38 @@ fn stripe_worker(
                 }
             }
         }
-        if s.enc.is_hardware()
-            && failures.note(match &r {
-                Ok(e) => job.force_idr && !e.keyframe,
-                Err(_) => true,
-            })
-        {
-            s.cfg.hardware = false;
-            match Encoder::new(&s.cfg) {
-                Ok(e) => {
-                    log::warn!("stripe {i}: VideoToolbox keeps failing; encoding with x264");
-                    s.enc = e;
-                    motion = MotionQuality::default();
-                    s.applied_kbps = 0;
-                    hub.hardware_stripes.fetch_sub(1, Ordering::Relaxed);
-                    // Viewers can't go on from the old encoder's frames.
-                    for c in hub.video_clients() {
-                        c.started.store(false, Ordering::Relaxed);
-                    }
-                    hub.retry_keyframe();
+        if s.enc.is_hardware() {
+            if r.is_err() {
+                // The next frames may build on the lost one: viewers need a keyframe first.
+                for c in hub.video_clients() {
+                    c.started.store(false, Ordering::Relaxed);
                 }
-                Err(e) => {
-                    log::error!("x264 fallback failed: {e}");
-                    failures = HardwareFailures::default();
+                hub.retry_keyframe();
+            }
+            let now = Instant::now();
+            let failing = failures.note(&r, job.force_idr, now);
+            if failures.note_output(out.is_empty(), now) || failing {
+                s.cfg.hardware = failures.replace(now);
+                match Encoder::new(&s.cfg) {
+                    Ok(e) => {
+                        // Without a hardware encoder to be had, it is x264 after all.
+                        s.cfg.hardware = e.is_hardware();
+                        if s.cfg.hardware {
+                            log::warn!("stripe {i}: VideoToolbox kept failing; reopened it");
+                        } else {
+                            log::warn!(
+                                "stripe {i}: VideoToolbox keeps failing; encoding with x264"
+                            );
+                            hub.hardware_stripes.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        s.enc = e;
+                        motion = MotionQuality::default();
+                        s.applied_kbps = 0;
+                        // A new stream, as after a resize: decoders reset, recordings end.
+                        hub.restart_clients();
+                        hub.wake();
+                    }
+                    Err(e) => log::error!("encoder reopen failed: {e}"),
                 }
             }
         }
@@ -1411,22 +1498,22 @@ fn stripe_has_dirty(y: usize, h: usize, mb_cols: usize, mb_dirty: &[u8]) -> bool
     start < end && mb_dirty[start..end].iter().any(|&x| x != 0)
 }
 
-fn return_buf(ret: &mpsc::Sender<(usize, Option<FrameBuf>)>, idx: usize, buf: FrameBuf) {
+fn return_buf(ret: &mpsc::Sender<Returned>, idx: usize, buf: FrameBuf, lost: bool) {
     #[cfg(target_os = "macos")]
     {
         drop(buf);
-        let _ = ret.send((idx, None));
+        let _ = ret.send((idx, None, lost));
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = ret.send((idx, Some(buf)));
+        let _ = ret.send((idx, Some(buf), lost));
     }
 }
 
 fn encode_loop(
     stripes_in: Vec<Stripe>,
     rx: mpsc::Receiver<Job>,
-    ret: mpsc::Sender<(usize, Option<FrameBuf>)>,
+    ret: mpsc::Sender<Returned>,
     hub: Arc<Hub>,
     crf: f32,
     po_crf: f32,
@@ -1471,7 +1558,7 @@ fn encode_loop(
             })
             .collect();
         if !selected.iter().any(|&x| x) {
-            return_buf(&ret, job.idx, job.buf);
+            return_buf(&ret, job.idx, job.buf, false);
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
@@ -1479,6 +1566,10 @@ fn encode_loop(
         // Each stripe may use up to twice its area share of the budget; the delay-based
         // controller reins the total in if several stripes move at once.
         let share = ((target as u64 * 2) / n as u64).max(target as u64 / n as u64 + 1) as u32;
+        // A hardware encoder's rate is an average rather than a ceiling, so twice the target
+        // would settle at twice the link.
+        let hardware = hub.hardware_stripes.load(Ordering::Relaxed) > 0;
+        let share = if hardware { share.min(target) } else { share };
         let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
         let buf_ptr = SendPtr(&job.buf as *const FrameBuf);
@@ -1509,7 +1600,12 @@ fn encode_loop(
                 results[i] = r;
             }
         }
-        return_buf(&ret, job.idx, job.buf);
+        let lost = hardware
+            && selected
+                .iter()
+                .zip(&results)
+                .any(|(&on, r)| on && r.is_none());
+        return_buf(&ret, job.idx, job.buf, lost);
         for (y, h, touched) in stripes.iter_mut() {
             if job.paintover_final {
                 *touched = false;
@@ -1524,7 +1620,7 @@ fn encode_loop(
             .filter_map(|(i, r)| r.map(|(k, o)| (i, k, o)))
             .collect();
         let all_key = parts.len() == n && parts.iter().all(|p| p.1);
-        if job.force_idr && !all_key {
+        if hardware && job.force_idr && !all_key {
             hub.retry_keyframe();
         }
         if parts.is_empty() {
@@ -1938,5 +2034,722 @@ mod tests {
         let mut s0_next = Vec::new();
         take_dirty_spans(&mut pending[0], h, |y0, y1| s0_next.push((y0, y1)));
         assert_eq!(s0_next, vec![(32, 48), (64, 80)]);
+    }
+}
+
+/// Viewers recover from a hardware encoder that drops frames, fails or gives up: the real
+/// encode loop, stripe workers and hub, a fake hardware encoder, and viewers that follow
+/// what they could decode.
+#[cfg(all(test, not(target_os = "macos")))]
+mod recovery {
+    use super::*;
+    use crate::encoder::fake::{self, Act, Act::*};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    const W: usize = 64;
+    /// Height of a stripe.
+    const SH: usize = 32;
+
+    /// What a viewer shows of one stripe.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shown {
+        Nothing,
+        Hardware(fake::Frame),
+        X264,
+    }
+
+    /// A viewer that panics when it is sent something it can't decode.
+    struct Viewer {
+        client: Arc<crate::hub::Client>,
+        rx: UnboundedReceiver<Out>,
+        shown: Vec<Shown>,
+        last_id: u32,
+        /// Streams started over (`hello`), which end a recording.
+        restarts: usize,
+        /// Slices in the last part that x264 encoded: its thread count.
+        slices: usize,
+    }
+
+    impl Viewer {
+        /// Asks for a keyframe, as after a decoder error.
+        fn ask(&mut self) {
+            self.watch();
+            self.shown.fill(Shown::Nothing);
+            self.client.started.store(false, Ordering::Relaxed);
+            self.client.needs_keyframe.store(true, Ordering::Relaxed);
+        }
+
+        /// Takes in what was sent since the last call.
+        fn watch(&mut self) {
+            while let Ok(m) = self.rx.try_recv() {
+                match m {
+                    Out::Text(_) => {
+                        self.restarts += 1;
+                        self.shown.fill(Shown::Nothing);
+                    }
+                    Out::Bin(b) => self.decode(&b),
+                }
+            }
+        }
+
+        fn decode(&mut self, b: &[u8]) {
+            let id = u32::from_be_bytes(b[2..6].try_into().unwrap());
+            if id > self.last_id + 1 {
+                // It missed a frame, so it can't go on from what it has.
+                self.shown.fill(Shown::Nothing);
+            }
+            self.last_id = id;
+            let (key, data) = (b[1] & 1 == 1, &b[HDR..]);
+            let shown = &mut self.shown[b[10] as usize];
+            *shown = if let Some(f) = fake::Frame::parse(data) {
+                assert_eq!(key, f.reference.is_none());
+                if let Some(r) = f.reference {
+                    assert!(
+                        matches!(*shown, Shown::Hardware(have) if have.n == r),
+                        "sent {f:?} with {shown:?} on screen"
+                    );
+                }
+                Shown::Hardware(f)
+            } else {
+                let nals: Vec<u8> = data
+                    .windows(4)
+                    .filter(|w| w[..3] == [0, 0, 1])
+                    .map(|w| w[3] & 0x1f)
+                    .collect();
+                assert_eq!(key, nals.contains(&7) && nals.contains(&5));
+                assert!(
+                    key || *shown == Shown::X264,
+                    "sent an x264 delta with {shown:?} on screen"
+                );
+                self.slices = nals.iter().filter(|n| matches!(n, 1 | 5)).count();
+                Shown::X264
+            };
+        }
+
+        /// The luma each stripe shows, of what the hardware encoded.
+        fn luma(&self) -> Vec<Option<u8>> {
+            let luma = |s: &Shown| match s {
+                Shown::Hardware(f) => Some(f.luma),
+                _ => None,
+            };
+            self.shown.iter().map(luma).collect()
+        }
+    }
+
+    /// A stripe at row `y` whose hardware encoder follows `script`.
+    fn stripe(y: usize, w: usize, h: usize, fps: u32, script: &[Act]) -> Stripe {
+        let cfg = EncoderConfig {
+            width: w as u32,
+            height: h as u32,
+            fps,
+            preset: "ultrafast".into(),
+            threads: 1,
+            crf: 24.0,
+            max_kbps: 8000,
+            csp: Csp::I420,
+            hardware: true,
+        };
+        fake::script(script);
+        Stripe {
+            y,
+            h,
+            enc: Encoder::new(&cfg).unwrap(),
+            cfg,
+            max_threads: 1,
+            applied_kbps: 0,
+            applied_crf: -1.0,
+        }
+    }
+
+    /// The encode loop with a screen of stripes, driven a frame at a time.
+    struct Rig {
+        hub: Arc<Hub>,
+        jobs: mpsc::SyncSender<Job>,
+        ret: mpsc::Receiver<Returned>,
+        encode: std::thread::JoinHandle<()>,
+        buf: Option<FrameBuf>,
+        stripes: usize,
+        stripe_h: usize,
+        /// Luma of the last change.
+        luma: u8,
+        /// Keyframes asked of the encoder.
+        idrs: usize,
+    }
+
+    impl Rig {
+        /// One stripe per script, encoded in hardware.
+        fn new(scripts: &[&[Act]]) -> Rig {
+            Rig::with(scripts, W, SH, 60, 1)
+        }
+
+        fn with(scripts: &[&[Act]], w: usize, h: usize, fps: u32, max_threads: u32) -> Rig {
+            let stripe = |(i, script): (usize, &&[Act])| Stripe {
+                max_threads,
+                ..stripe(i * h, w, h, fps, script)
+            };
+            Rig::start(scripts.iter().enumerate().map(stripe).collect(), w, h)
+        }
+
+        fn start(stripes: Vec<Stripe>, w: usize, h: usize) -> Rig {
+            let hub = Hub::new();
+            hub.target_kbps.store(8000, Ordering::Relaxed);
+            let hardware = stripes.iter().filter(|s| s.enc.is_hardware()).count();
+            hub.hardware_stripes
+                .store(hardware as u32, Ordering::Relaxed);
+            let (jobs, rx) = mpsc::sync_channel(1);
+            let (tx, ret) = mpsc::channel();
+            let (hub2, n) = (hub.clone(), stripes.len());
+            let encode = std::thread::spawn(move || encode_loop(stripes, rx, tx, hub2, 24.0, 16.0));
+            Rig {
+                hub,
+                jobs,
+                ret,
+                encode,
+                buf: Some(Box::new(I420::new(w, h * n))),
+                stripes: n,
+                stripe_h: h,
+                luma: 0,
+                idrs: 0,
+            }
+        }
+
+        fn viewer(&self) -> Viewer {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = self.hub.add_client(tx);
+            client.video.store(true, Ordering::Relaxed);
+            Viewer {
+                client,
+                rx,
+                shown: vec![Shown::Nothing; self.stripes],
+                last_id: 0,
+                restarts: 0,
+                slices: 0,
+            }
+        }
+
+        /// Hands the encode loop a job and waits until it is through with it. Returns
+        /// whether a stripe had no output.
+        fn job(&mut self, dirty: Option<Vec<u8>>, force_idr: bool, paintover: bool) -> bool {
+            let mut run = |mb_dirty, force_idr, paintover| {
+                let job = Job {
+                    buf: self.buf.take().unwrap(),
+                    idx: 0,
+                    force_idr,
+                    paintover,
+                    paintover_final: paintover,
+                    band: None,
+                    mb_dirty,
+                    captured_at: Instant::now(),
+                    marker_ms: -1,
+                };
+                self.jobs.send(job).unwrap();
+                let (_, buf, lost) = self.ret.recv().unwrap();
+                self.buf = buf;
+                lost
+            };
+            let lost = run(dirty.map(Arc::new), force_idr, paintover);
+            // The buffer comes back before the frame goes out. A job that changes nothing
+            // comes back once the one before it is done.
+            run(None, false, false);
+            lost
+        }
+
+        /// Changes `stripes` on screen; returns the changed macroblocks.
+        fn draw(&mut self, stripes: &[usize]) -> Vec<u8> {
+            self.luma += 1;
+            let buf = self.buf.as_mut().unwrap();
+            let len = buf.width * self.stripe_h;
+            let mbs = len / 256;
+            let mut dirty = vec![0; buf.y.len() / 256];
+            for &i in stripes {
+                buf.y[i * len..][..len].fill(self.luma);
+                dirty[i * mbs..][..mbs].fill(1);
+            }
+            dirty
+        }
+
+        /// Captures the screen as the capture loop does: a keyframe if a viewer needs one.
+        fn capture(&mut self, dirty: Vec<u8>, paintover: bool) -> bool {
+            let clients = self.hub.video_clients();
+            let key = clients
+                .iter()
+                .any(|c| c.needs_keyframe.swap(false, Ordering::Relaxed));
+            for c in &clients {
+                c.needs_keyframe.store(false, Ordering::Relaxed);
+            }
+            self.idrs += key as usize;
+            self.job((!key).then_some(dirty), key, paintover && !key)
+        }
+
+        /// A frame in which `stripes` changed.
+        fn motion(&mut self, stripes: &[usize]) -> bool {
+            let dirty = self.draw(stripes);
+            self.capture(dirty, false)
+        }
+
+        /// The last paint-over of a screen that went still.
+        fn paintover(&mut self) -> bool {
+            let blocks = self.buf.as_ref().unwrap().y.len() / 256;
+            self.capture(vec![1; blocks], true)
+        }
+
+        /// A delta frame captured before the encoder's last outcome was known.
+        fn queued(&mut self, stripes: &[usize]) {
+            let dirty = self.draw(stripes);
+            self.job(Some(dirty), false, false);
+        }
+
+        fn wants_keyframe(&self) -> bool {
+            let needs = |c: &Arc<crate::hub::Client>| c.needs_keyframe.load(Ordering::Relaxed);
+            self.hub.video_clients().iter().any(needs)
+        }
+
+        fn hardware(&self) -> u32 {
+            self.hub.hardware_stripes.load(Ordering::Relaxed)
+        }
+
+        fn stop(self) {
+            drop(self.jobs);
+            self.encode.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn new_viewer_gets_a_keyframe_the_encoder_dropped_at_first() {
+        for lost in [Drop, Delta] {
+            let mut rig = Rig::new(&[&[Good, lost, lost]]);
+            let mut first = rig.viewer();
+            rig.motion(&[0]);
+            let mut late = rig.viewer();
+            for _ in 0..2 {
+                rig.motion(&[0]);
+                first.watch();
+                late.watch();
+                assert_eq!(late.luma(), [None]);
+                assert!(rig.wants_keyframe());
+            }
+            rig.motion(&[0]);
+            first.watch();
+            late.watch();
+            assert_eq!(late.luma(), [Some(rig.luma)]);
+            assert_eq!(first.luma(), [Some(rig.luma)]);
+            assert!(!rig.wants_keyframe());
+            assert_eq!((rig.idrs, rig.hardware()), (4, 1));
+            rig.stop();
+        }
+    }
+
+    #[test]
+    fn viewer_that_asks_again_gets_a_keyframe_while_others_watch() {
+        // The other stripe's keyframe comes through, which isn't enough to start on.
+        let mut rig = Rig::new(&[&[Good, Good, Drop], &[]]);
+        let (mut a, mut b) = (rig.viewer(), rig.viewer());
+        rig.motion(&[0, 1]);
+        rig.motion(&[0]);
+        b.ask();
+        rig.motion(&[0, 1]);
+        a.watch();
+        b.watch();
+        assert_eq!(a.luma(), [Some(2), Some(3)]);
+        assert_eq!(b.luma(), [None, None]);
+        rig.motion(&[1]);
+        a.watch();
+        b.watch();
+        assert_eq!(a.luma(), [Some(3), Some(4)]);
+        assert_eq!(b.luma(), a.luma());
+        assert_eq!((rig.idrs, rig.hardware()), (3, 2));
+        rig.stop();
+    }
+
+    #[test]
+    fn dropped_change_arrives_once_the_screen_is_still() {
+        let mut rig = Rig::new(&[&[Good, Drop, Drop], &[]]);
+        let mut v = rig.viewer();
+        rig.motion(&[0, 1]);
+        assert!(rig.motion(&[0]));
+        v.watch();
+        assert_eq!(v.luma(), [Some(1), Some(1)]);
+        // The last paint-over is dropped too: the capture loop is told, and sends another.
+        assert!(rig.paintover());
+        assert!(!rig.paintover());
+        v.watch();
+        assert_eq!(v.luma(), [Some(2), Some(1)]);
+        assert_eq!((rig.idrs, rig.hardware()), (1, 2));
+        rig.stop();
+    }
+
+    #[test]
+    fn one_failure_costs_a_keyframe_but_not_the_encoder() {
+        let mut rig = Rig::new(&[&[Good, Fail]]);
+        let (mut a, mut b) = (rig.viewer(), rig.viewer());
+        rig.motion(&[0]);
+        rig.motion(&[0]);
+        // Already captured when the encoder failed, and built on the frame it lost.
+        rig.queued(&[0]);
+        a.watch();
+        assert_eq!(a.luma(), [Some(1)]);
+        for _ in 0..3 {
+            rig.motion(&[0]);
+        }
+        for v in [&mut a, &mut b] {
+            v.watch();
+            assert_eq!(v.luma(), [Some(rig.luma)]);
+        }
+        assert_eq!((rig.idrs, rig.hardware()), (2, 1));
+        rig.stop();
+    }
+
+    /// The encoder was just replaced: checks that every viewer goes on with the new one.
+    fn check_viewers(rig: &mut Rig, viewers: &mut [Viewer], restarts: usize) {
+        // This one was captured before that.
+        rig.queued(&[0]);
+        rig.motion(&[0]);
+        rig.motion(&[0]);
+        for v in viewers {
+            v.watch();
+            match rig.hardware() {
+                0 => assert_eq!(v.shown, [Shown::X264]),
+                _ => assert_eq!(v.luma(), [Some(rig.luma)]),
+            }
+            assert_eq!(v.restarts, restarts);
+        }
+        assert!(!rig.wants_keyframe());
+    }
+
+    #[test]
+    fn lost_session_is_reopened_and_the_second_time_x264_takes_over() {
+        for lost in [[Fail, Fail, Fail], [Fail, Drop, Delta]] {
+            // After a loss, `check_viewers` sees three good frames.
+            let script = [&[Good][..], &lost, &[Good; 3], &lost].concat();
+            let mut rig = Rig::new(&[&script]);
+            let mut viewers = [rig.viewer(), rig.viewer()];
+            rig.motion(&[0]);
+            for (restarts, hardware) in [(1, 1), (2, 0)] {
+                let idrs = rig.idrs;
+                for _ in lost {
+                    assert_eq!(rig.hardware(), 1);
+                    rig.motion(&[0]);
+                }
+                // One keyframe asked for after each failure, no more.
+                assert_eq!(rig.idrs - idrs, 2);
+                assert_eq!(rig.hardware(), hardware);
+                check_viewers(&mut rig, &mut viewers, restarts);
+            }
+            rig.stop();
+        }
+    }
+
+    #[test]
+    fn x264_takes_over_when_no_session_opens() {
+        let mut rig = Rig::new(&[&[Good, Fail, Fail, Fail, Gone]]);
+        let mut viewers = [rig.viewer(), rig.viewer()];
+        for _ in 0..4 {
+            assert_eq!(rig.hardware(), 1);
+            rig.motion(&[0]);
+        }
+        assert_eq!(rig.hardware(), 0);
+        check_viewers(&mut rig, &mut viewers, 1);
+        rig.stop();
+    }
+
+    #[test]
+    fn encoder_is_replaced_when_only_deltas_get_through() {
+        let mut rig = Rig::new(&[&[Good, Drop, Good, Drop, Good, Drop]]);
+        let mut viewers = [rig.viewer(), rig.viewer()];
+        rig.motion(&[0]);
+        viewers[1].ask();
+        rig.motion(&[0]);
+        for _ in 0..2 {
+            std::thread::sleep(HardwareFailures::MISSING / 2);
+            rig.queued(&[0]);
+            viewers[0].watch();
+            assert_eq!(viewers[0].luma(), [Some(rig.luma)]);
+            assert_eq!(viewers[0].restarts, 0);
+            rig.motion(&[0]);
+        }
+        assert_eq!(rig.hardware(), 1);
+        check_viewers(&mut rig, &mut viewers, 1);
+        rig.stop();
+    }
+
+    #[test]
+    fn encoder_is_replaced_when_only_keyframes_get_through() {
+        let mut rig = Rig::new(&[&[Good, Fail, Good, Fail, Good, Fail]]);
+        let mut viewers = [rig.viewer(), rig.viewer()];
+        for _ in 0..6 {
+            rig.motion(&[0]);
+        }
+        check_viewers(&mut rig, &mut viewers, 1);
+        rig.stop();
+    }
+
+    #[test]
+    fn x264_takes_over_the_failing_stripe_only() {
+        let mut rig = Rig::new(&[&[], &[&[Good][..], &[Fail; 6]].concat(), &[]]);
+        let (mut a, mut b) = (rig.viewer(), rig.viewer());
+        for _ in 0..7 {
+            assert_eq!(rig.hardware(), 3);
+            rig.motion(&[1]);
+        }
+        assert_eq!(rig.hardware(), 2);
+        // A frame without the failed stripe, then one that is x264's first.
+        rig.queued(&[0]);
+        rig.queued(&[1, 2]);
+        rig.motion(&[0, 1, 2]);
+        rig.motion(&[1, 2]);
+        for v in [&mut a, &mut b] {
+            v.watch();
+            assert_eq!(v.luma(), [Some(rig.luma - 1), None, Some(rig.luma)]);
+            assert_eq!(v.shown[1], Shown::X264);
+        }
+        assert_eq!(rig.idrs, 7);
+        rig.stop();
+    }
+
+    #[test]
+    fn viewer_who_joins_after_the_fallback_starts_on_x264() {
+        let mut rig = Rig::new(&[&[&[Good][..], &[Fail; 6]].concat()]);
+        let gone = rig.viewer();
+        rig.motion(&[0]);
+        rig.hub.remove_client(gone.client.id);
+        for _ in 0..6 {
+            rig.motion(&[0]);
+        }
+        assert_eq!((rig.idrs, rig.hardware()), (1, 0));
+        let mut v = rig.viewer();
+        rig.motion(&[0]);
+        rig.motion(&[0]);
+        v.watch();
+        assert_eq!(v.shown, [Shown::X264]);
+        assert_eq!(rig.idrs, 2);
+        rig.stop();
+    }
+
+    #[test]
+    fn encoder_that_drops_everything_is_replaced() {
+        let drops = HardwareFailures::MIN_DROPPED;
+        let mut script = vec![Good];
+        script.resize(1 + drops as usize, Drop);
+        let mut rig = Rig::new(&[&script]);
+        let mut viewers = [rig.viewer()];
+        rig.motion(&[0]);
+        for _ in 0..drops {
+            rig.motion(&[0]);
+            std::thread::sleep(HardwareFailures::DROPPING / (drops - 1));
+        }
+        assert_eq!(rig.idrs, 1);
+        check_viewers(&mut rig, &mut viewers, 1);
+        rig.stop();
+    }
+
+    #[test]
+    fn drops_count_once_they_last() {
+        let mut f = HardwareFailures::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        // A busy moment at 60 fps, then output again.
+        assert!((0..60).all(|i| !f.note_output(true, at(i * 16))));
+        assert!(!f.note_output(false, at(960)));
+        // Few frames, as on a still screen, but nothing comes out.
+        assert!((0..4).all(|i| !f.note_output(true, at(1000 + i * 250))));
+        assert!(f.note_output(true, at(2000)));
+    }
+
+    fn error() -> Result<Encoded, String> {
+        Err(String::new())
+    }
+
+    fn output(keyframe: bool) -> Result<Encoded, String> {
+        Ok(Encoded {
+            keyframe,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn missed_keyframes_count_once_they_last() {
+        let mut f = HardwareFailures::default();
+        let mut now = Instant::now();
+        let frame = Duration::from_millis(20);
+        for _ in 0..10 {
+            // 480 ms without a keyframe, then one: all is forgiven.
+            for _ in 0..25 {
+                assert!(!f.note(&output(false), true, now));
+                assert!(!f.note(&output(false), false, now));
+                now += frame;
+            }
+            assert!(!f.note(&output(true), true, now));
+        }
+        for _ in 0..25 {
+            assert!(!f.note(&output(false), true, now));
+            now += frame;
+        }
+        assert!(!f.note(&output(false), false, now));
+        assert!(f.note(&output(false), true, now));
+    }
+
+    #[test]
+    fn errors_count_at_once_unless_far_apart() {
+        let mut f = HardwareFailures::default();
+        let mut now = Instant::now();
+        for _ in 0..10 {
+            assert!(!f.note(&error(), false, now));
+            assert!(!f.note(&error(), true, now));
+            assert!(!f.note(&output(true), true, now));
+            now += HardwareFailures::WINDOW;
+        }
+        assert!(!f.note(&error(), false, now));
+        assert!(!f.note(&output(false), true, now));
+        assert!(f.note(&error(), true, now));
+    }
+
+    #[test]
+    fn hardware_is_reopened_once_in_ten_minutes() {
+        let mut f = HardwareFailures::default();
+        let mut now = Instant::now();
+        for _ in 0..3 {
+            for _ in 0..2 {
+                assert!(!f.note(&error(), true, now));
+            }
+            assert!(f.note(&error(), true, now));
+            assert!(f.replace(now));
+            // The new encoder starts with a clean slate.
+            assert!(!f.note(&error(), true, now));
+            now += HardwareFailures::LASTED;
+        }
+        assert!(f.replace(now));
+        now += HardwareFailures::LASTED - Duration::from_secs(1);
+        assert!(!f.replace(now));
+    }
+
+    /// Shows noise, which takes x264 well over a budget of 1 ms, until it fans out from one
+    /// thread to four.
+    fn check_fan_out(mut rig: Rig, v: &mut Viewer) {
+        for i in 0..60 {
+            let mut noise = i + 1u32;
+            for p in &mut rig.buf.as_mut().unwrap().y {
+                noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = (noise >> 24) as u8;
+            }
+            rig.capture(vec![1; 1280 * 768 / 256], false);
+            v.watch();
+            assert_eq!(v.shown, [Shown::X264]);
+            // It takes 20 frames over budget.
+            assert!(i >= 20 || v.slices == 1);
+        }
+        assert_eq!(v.slices, 4);
+        rig.stop();
+    }
+
+    /// Slow hardware frames don't move x264's thread governor.
+    #[test]
+    fn x264_fans_out_after_the_fallback() {
+        let slow = [Slow(Duration::from_millis(3)); 25];
+        let mut rig = Rig::with(&[&[&slow[..], &[Fail; 6]].concat()], 1280, 768, 1000, 4);
+        let mut v = rig.viewer();
+        for _ in 0..31 {
+            assert_eq!(rig.hardware(), 1);
+            rig.motion(&[0]);
+        }
+        assert_eq!(rig.hardware(), 0);
+        check_fan_out(rig, &mut v);
+    }
+
+    #[test]
+    fn x264_fans_out_where_there_is_no_hardware_encoder() {
+        let mut s = stripe(0, 1280, 768, 1000, &[]);
+        s.max_threads = 4;
+        // What `Encoder::new` comes back with on a machine without one.
+        s.enc = Encoder::new(&EncoderConfig {
+            hardware: false,
+            ..s.cfg.clone()
+        })
+        .unwrap();
+        let rig = Rig::start(vec![s], 1280, 768);
+        let mut v = rig.viewer();
+        check_fan_out(rig, &mut v);
+    }
+
+    /// The capture loop's part: a change the encoder drops, paint-overs and all, on a
+    /// screen that then stays still. Paints the root window of `DISPLAY`, so on a spare one:
+    /// xvfb-run cargo test still_screen_catches_up -- --ignored
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn still_screen_catches_up() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::*;
+        let (x, screen) = x11rb::connect(None).unwrap();
+        let root = x.setup().roots[screen].root;
+        let gc = x.generate_id().unwrap();
+        x.create_gc(gc, root, &CreateGCAux::new()).unwrap();
+        let paint = |gray: u32| {
+            let gray = ChangeGCAux::new().foreground(gray * 0x10101);
+            x.change_gc(gc, &gray).unwrap();
+            let all = Rectangle {
+                x: 0,
+                y: 0,
+                width: 8192,
+                height: 8192,
+            };
+            x.poly_fill_rectangle(root, gc, &[all]).unwrap();
+            x.flush().unwrap();
+        };
+        paint(60);
+
+        // The first keyframe and its three paint-overs, then a change and all of its own.
+        fake::script(&[&[Good; 4][..], &[Drop; 8]].concat());
+        let hub = Hub::new();
+        let cfg = VideoConfig {
+            backend: crate::backend::Backend::X11 {
+                display: std::env::var("DISPLAY").ok(),
+            },
+            fps: 60,
+            preset: "ultrafast".into(),
+            threads: 1,
+            convert_threads: 1,
+            crf: 24.0,
+            max_kbps: 8000,
+            paintover_crf: 16.0,
+            paintover_burst: 3,
+            paintover_delay_ms: 150,
+            min_kbps: 1000,
+            coalesce: Duration::ZERO,
+            stripes: 1,
+            adaptive_threads: false,
+            hardware: true,
+        };
+        spawn(cfg, hub.clone(), None).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = hub.add_client(tx);
+        client.video.store(true, Ordering::Relaxed);
+        hub.wake();
+        let mut v = Viewer {
+            client,
+            rx,
+            shown: vec![Shown::Nothing],
+            last_id: 0,
+            restarts: 0,
+            slices: 0,
+        };
+        let mut wait = |ms| {
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+                v.watch();
+                v.client.on_ack(v.last_id);
+            }
+            v.luma()[0].unwrap()
+        };
+        let captured = || hub.stats.captured.load(Ordering::Relaxed);
+        let first = wait(1000);
+        let before = captured();
+        assert_eq!(before, 4);
+        paint(200);
+        assert_eq!(wait(300), first);
+        assert!(wait(1500) > first);
+        // Eight frames dropped, one shown, and nothing more to send.
+        assert_eq!(captured() - before, 9);
+        assert_eq!(hub.hardware_stripes.load(Ordering::Relaxed), 1);
     }
 }

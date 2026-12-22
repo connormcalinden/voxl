@@ -72,6 +72,9 @@ try {
 			constructor(...args) {
 				super(...args);
 				window.viewerWorker = this;
+				this.addEventListener('message', (e) => {
+					if (e.data.t === 'stats') window.lastStats = e.data;
+				});
 			}
 			postMessage(m, ...args) {
 				if (m.t === 'send') window.sent.push(m.d);
@@ -107,6 +110,28 @@ try {
 		document.querySelector('#rtt').textContent.includes('ms')
 	);
 	assert.equal(await page.isVisible('#upgrade'), false);
+	await page.waitForFunction(
+		() => document.querySelector('#encoder').textContent === 'x264 (software)'
+	);
+	await visible('#encoder');
+	// What a Mac reports, one stripe falling back, and an older host.
+	const shown = (name) =>
+		page.evaluate((encoder) => {
+			window.viewerWorker.dispatchEvent(
+				new MessageEvent('message', {
+					data: { ...window.lastStats, encoder },
+				})
+			);
+			const row = document.querySelector('#encoder-row');
+			return row.checkVisibility() && row.lastElementChild.textContent;
+		}, name);
+	const mixed = 'VideoToolbox + x264 (1/2 hardware)';
+	assert.equal(
+		await shown('VideoToolbox (hardware)'),
+		'VideoToolbox (hardware)'
+	);
+	assert.equal(await shown(mixed), mixed);
+	assert.equal(await shown(null), false);
 	await page.check('#pin-stats');
 	await visible('#stats');
 	await page.click('#cam-test');
@@ -317,6 +342,7 @@ try {
 	assert.equal(await page.isEnabled('#cam-test'), false);
 	assert.equal(await page.isEnabled('#mic-share'), false);
 	await page.setViewportSize({ width: 340, height: 480 });
+	assert.equal(await shown(mixed), mixed);
 	assert.ok(
 		await page.evaluate(() => {
 			const panel = document.querySelector('#settings');

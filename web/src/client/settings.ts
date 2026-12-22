@@ -137,6 +137,8 @@ export function createSettings(
 		el('decode').textContent = decode;
 		el('pipeline').textContent = pipeline;
 		el('dropped').textContent = m ? String(m.dropped) : '—';
+		el('encoder').textContent = m?.encoder ?? '';
+		el('encoder-row').hidden = !m?.encoder;
 		const max = Math.max(50, ...samples);
 		history.setAttribute(
 			'points',

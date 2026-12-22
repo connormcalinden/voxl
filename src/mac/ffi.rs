@@ -355,6 +355,12 @@ extern "C" {
         refcon: *mut c_void,
         session_out: *mut VTCompressionSessionRef,
     ) -> OSStatus;
+    pub fn VTSessionCopyProperty(
+        session: VTCompressionSessionRef,
+        key: CFStringRef,
+        allocator: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> OSStatus;
     pub fn VTSessionSetProperty(
         session: VTCompressionSessionRef,
         key: CFStringRef,
@@ -372,10 +378,6 @@ extern "C" {
         frame_properties: CFDictionaryRef,
         frame_refcon: *mut c_void,
         info_flags_out: *mut u32,
-    ) -> OSStatus;
-    pub fn VTCompressionSessionCompleteFrames(
-        session: VTCompressionSessionRef,
-        until: CMTime,
     ) -> OSStatus;
     pub fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
     pub static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;

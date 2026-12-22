@@ -335,7 +335,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                 let rtt = rtts.back().copied().unwrap_or(0);
                 let mic = s.mic_relay.as_ref().map(|r| r.microphone_in_use());
                 client.send(Out::Text(serde_json::json!({
-                    "t": "ping", "s": t, "rtt": rtt, "micUsed": mic
+                    "t": "ping", "s": t, "rtt": rtt, "micUsed": mic, "encoder": s.hub.encoder()
                 }).to_string()));
                 continue;
             }

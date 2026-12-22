@@ -207,12 +207,12 @@
 	"/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox": {
 		"version": "1.0.0",
 		"symbols": [
-			"_VTCompressionSessionCompleteFrames",
 			"_VTCompressionSessionCreate",
 			"_VTCompressionSessionEncodeFrame",
 			"_VTCompressionSessionGetPixelBufferPool",
 			"_VTCompressionSessionInvalidate",
 			"_VTCompressionSessionPrepareToEncodeFrames",
+			"_VTSessionCopyProperty",
 			"_VTSessionSetProperty",
 			"_kVTCompressionPropertyKey_AllowFrameReordering",
 			"_kVTCompressionPropertyKey_AverageBitRate",

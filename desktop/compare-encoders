@@ -1,0 +1,997 @@
+#!/usr/bin/env python3
+"""Compare x264 with VideoToolbox on the Voxl service of this Mac.
+
+measure   sample the running host and change nothing
+compare   measure, restart with the other encoder, measure, put the original back
+use       restart with x264 or videotoolbox and keep it
+restore   put the original back after a run that could not do so itself
+
+The password comes from VOXL_PASSWORD or a prompt.
+"""
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import getpass
+import http.client
+import json
+import os
+import plistlib
+import re
+import select
+import signal
+import ssl
+import subprocess
+import sys
+import time
+from pathlib import Path
+from xml.parsers.expat import ExpatError
+
+MAC = sys.platform == "darwin"
+# voxl-update's folder: its lock keeps an update and a comparison apart.
+ROOT = Path.home() / ".local/share/voxl-updates"
+WORK = ROOT / "encoder"
+JOURNAL = WORK / "journal.json"  # exists only while the original has to be put back
+BACKUP = WORK / "original.plist"
+TRIAL = WORK / "trial.plist"
+LOG = WORK / "restore.log"
+UPDATER = "com.connormcalinden.voxl-update"
+
+LAUNCHCTL = "/bin/launchctl"
+PS = "/bin/ps"
+TOP = "/usr/bin/top"
+SELF = Path(__file__).resolve()
+GUARD = [sys.executable, "-I", str(SELF), "guard"]
+SERVICE = "VTEncoderXPCService"
+NAMES = {"x264": "x264", "videotoolbox": "VideoToolbox"}
+MACH_O = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
+
+# Seconds.
+STEP = 3  # between samples
+STOP_WAIT = 60  # launchd kills a job that ignores SIGTERM after ExitTimeOut (20)
+START_WAIT = 30
+READY_WAIT = 30
+SETTLE = 5  # the first frames after a reconnect are not typical
+RETRY = 5
+# How often the guard tries to restore, about eight hours in all: until it succeeds nobody
+# can reach the Mac.
+ROUNDS = 100
+TICK = 1
+
+ERRORS = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+    http.client.HTTPException,
+    subprocess.SubprocessError,
+    ExpatError,
+)
+
+stopped = None  # the signal that asked for an early end
+restoring = False
+
+
+class Stopped(Exception):
+    pass
+
+
+def say(*words):
+    # The terminal may be gone, which must not get in the way of restoring.
+    try:
+        print(*words, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def on_signal(number, _frame):
+    global stopped
+    stopped = stopped or number
+
+
+def catch_signals():
+    """From here signals only set a flag, so none can interrupt a launchctl step."""
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        if signal.getsignal(s) != signal.SIG_IGN:
+            signal.signal(s, on_signal)
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)
+
+
+def check():
+    if stopped and not restoring:
+        raise Stopped(signal.Signals(stopped).name)
+
+
+def pause(seconds):
+    end = time.monotonic() + seconds
+    check()
+    while (left := end - time.monotonic()) > 0:
+        time.sleep(min(left, 0.2))
+        check()
+
+
+def run(*argv):
+    # In a session of its own, so Ctrl+C in the terminal cannot kill it halfway.
+    return subprocess.run(
+        [str(a) for a in argv],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=40,
+        check=False,
+        start_new_session=True,
+        env=dict(os.environ, LC_ALL="C"),
+    )
+
+
+def write(path, data, mode=0o600):
+    """Replaces a file in one step. launchd ignores the temporary name."""
+    path = path.resolve()  # keep a symlinked plist a symlink
+    tmp = path.with_name("." + path.name + ".voxl-tmp")
+    try:
+        with tmp.open("wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+# The host
+
+
+def request(cfg, path, headers=None):
+    address = "127.0.0.1", cfg["port"]
+    if cfg.get("ca"):
+        ctx = ssl.create_default_context(cafile=cfg["ca"])
+        conn = http.client.HTTPSConnection(*address, timeout=2, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(*address, timeout=2)
+    try:
+        conn.request("GET", path, headers=headers or {})
+        r = conn.getresponse()
+        return r, r.read(1024 * 1024)
+    finally:
+        conn.close()
+
+
+def probe(cfg):
+    r, body = request(cfg, "/healthz")
+    if r.status == 200 and body == b"ok":
+        return r.getheader("x-voxl-instance"), r.getheader("x-voxl-viewer")
+    return None, None
+
+
+def stats(cfg):
+    r, body = request(cfg, "/stats", cfg.get("auth"))
+    if r.status == 401:
+        raise PermissionError("Voxl did not accept the password")
+    if r.status != 200:
+        raise RuntimeError(f"/stats answered {r.status}")
+    return json.loads(body)
+
+
+def viewers(sample):
+    return sum(bool(c["video"]) for c in sample["clients"])
+
+
+def sign_in(cfg, password):
+    try:
+        return stats(cfg)
+    except PermissionError:
+        pass
+    if not password:
+        if not sys.stdin.isatty():
+            raise RuntimeError("Set VOXL_PASSWORD or run this in a terminal")
+        password = getpass.getpass("Voxl password: ")
+    if password.isascii() and password.isprintable() and password == password.strip():
+        value = "Bearer " + password
+    else:
+        user = cfg.get("user", "")
+        value = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+    cfg["auth"] = {"Authorization": value}
+    return stats(cfg)
+
+
+def wait_ready(cfg, previous=None, expected=None):
+    """Waits for a new process with its macOS permissions, seen twice."""
+    end = time.monotonic() + READY_WAIT
+    first = None
+    while time.monotonic() < end:
+        pause(TICK)
+        try:
+            instance, viewer = probe(cfg)
+        except (OSError, http.client.HTTPException):
+            instance = viewer = None
+        if instance and instance != previous and viewer and expected in (None, viewer):
+            if instance == first:
+                return
+            first = instance
+        else:
+            first = None
+    raise RuntimeError("The host did not become ready after the restart")
+
+
+def wait_viewer(cfg, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            if viewers(stats(cfg)):
+                return
+        except PermissionError:
+            raise
+        except (OSError, http.client.HTTPException):
+            pass
+        pause(TICK)
+    raise RuntimeError(f"No viewer reconnected within {seconds} seconds")
+
+
+# launchd
+
+
+def domain():
+    return f"gui/{os.getuid()}"
+
+
+def reload(label, plist):
+    """Makes launchd read `plist`. kickstart would reuse the arguments it has loaded."""
+    service = f"{domain()}/{label}"
+    run(LAUNCHCTL, "bootout", service)
+    # bootout can return before the job is gone, and bootstrap fails until it is.
+    end = time.monotonic() + STOP_WAIT
+    while run(LAUNCHCTL, "print", service).returncode == 0:
+        if time.monotonic() > end:
+            raise RuntimeError("launchd did not stop the service")
+        pause(0.25)
+    end = time.monotonic() + START_WAIT
+    while (r := run(LAUNCHCTL, "bootstrap", domain(), plist)).returncode:
+        if run(LAUNCHCTL, "print", service).returncode == 0:
+            # Perhaps a killed run's bootstrap, with its own arguments.
+            run(LAUNCHCTL, "bootout", service)
+        if time.monotonic() > end:
+            raise RuntimeError(f"launchctl bootstrap failed ({r.returncode})")
+        pause(TICK)
+    run(LAUNCHCTL, "kickstart", service)  # for a job without RunAtLoad
+
+
+def loaded(label):
+    """What launchd runs: its plist, process and arguments. The output of `launchctl
+    print` can hold the password, so none of it is ever shown."""
+    r = run(LAUNCHCTL, "print", f"{domain()}/{label}")
+    if r.returncode:
+        raise RuntimeError(f"{label} is not loaded. Start the service first")
+    path = re.search(r"^\s*path = (/.+)$", r.stdout, re.MULTILINE)
+    pid = re.search(r"^\s*pid = (\d+)$", r.stdout, re.MULTILINE)
+    args = re.search(
+        r"^\s*arguments = \{\n(.*?)^\s*\}$", r.stdout, re.MULTILINE | re.DOTALL
+    )
+    if not pid:
+        raise RuntimeError(f"{label} is loaded but not running")
+    return {
+        "plist": Path(path[1])
+        if path
+        else Path.home() / "Library/LaunchAgents" / (label + ".plist"),
+        "pid": int(pid[1]),
+        "args": [a.strip() for a in args[1].splitlines()] if args else None,
+    }
+
+
+# The LaunchAgent
+
+
+def options(args):
+    """The flags as Voxl's own parse_args reads them."""
+    found, i = {}, 0
+    while i < len(args):
+        if args[i].startswith("--"):
+            name, given, value = args[i][2:].partition("=")
+            if not given:
+                value = "true"
+                if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                    i += 1
+                    value = args[i]
+            found[name.replace("_", "-")] = value
+        i += 1
+    return found
+
+
+def command(job):
+    args = job.get("ProgramArguments") or [job["Program"]]
+    return job.get("Program") or args[0], args
+
+
+def encoder(args):
+    chosen = options(args[1:]).get("encoder")
+    return "videotoolbox" if chosen == "videotoolbox" else "x264"
+
+
+def with_encoder(data, target):
+    """The plist with --encoder=target and everything else as it was."""
+    job = plistlib.loads(data)
+    _, args = command(job)
+    flag = "--encoder=" + target
+    out, i, found = args[:1], 1, False
+    while i < len(args):
+        name, given, _ = args[i].partition("=")
+        if name == "--encoder":
+            out.append(flag)
+            found = True
+            if not given and i + 1 < len(args) and not args[i + 1].startswith("--"):
+                i += 1
+        else:
+            out.append(args[i])
+        i += 1
+    job["ProgramArguments"] = out if found else out + [flag]
+    binary = data.startswith(b"bplist00")
+    return plistlib.dumps(
+        job,
+        fmt=plistlib.FMT_BINARY if binary else plistlib.FMT_XML,
+        sort_keys=False,
+    )
+
+
+def wrapper(cfg, program, why):
+    return RuntimeError(
+        f"""{program} {why}, so this script will not guess where its options go.
+To compare by hand:
+  1. Run `measure`.
+  2. Add --encoder=videotoolbox to the Voxl command. It is in {program}
+     if that is your script, otherwise in ProgramArguments in
+     {cfg["plist"]}
+  3. Restart. After editing a script:
+       launchctl kickstart -k {domain()}/{cfg["service"]}
+     After editing the plist, which kickstart does not read again (one line, so it
+     finishes when the viewer disconnects):
+       launchctl bootout {domain()}/{cfg["service"]}; sleep 25; launchctl bootstrap {domain()} "{cfg["plist"]}"
+  4. Run `measure` again, then remove the option and restart the same way."""
+    )
+
+
+def try_media_engine(program):
+    """Encodes in a separate process first, where a hang or crash harms nobody."""
+    # A host without this check would take the option as a request to start.
+    r = run(program, "--help")
+    if "--check-encoder" not in r.stdout + r.stderr:
+        return
+    say("Testing VideoToolbox outside the running host.")
+    try:
+        code = run(program, "--check-encoder").returncode
+    except subprocess.TimeoutExpired:
+        code = "no answer"
+    if code:
+        raise RuntimeError(
+            f"The encoder check failed ({code}), so the service was left alone. Run\n"
+            f'  "{program}" --check-encoder\nto see why'
+        )
+
+
+def keeps_password(job, opts):
+    """Voxl makes up a new password at each start unless it is given one."""
+    if opts.get("enable-basic-auth", "true") not in ("true", "1", "yes", "on"):
+        return True
+    if "basic-auth-password" in opts:
+        return bool(opts["basic-auth-password"])
+    env = job.get("EnvironmentVariables") or {}
+    for name in ("VOXL_PASSWORD", "SELKIES_BASIC_AUTH_PASSWORD"):
+        value = env.get(name)
+        if value is None:
+            value = run(LAUNCHCTL, "getenv", name).stdout.strip() or None
+        if value is not None:
+            return bool(value)
+    return False
+
+
+def preflight(cfg, live):
+    """Refuses whatever could not be switched and put back with certainty."""
+    plist, label = cfg["plist"], cfg["service"]
+    if plist.parent == WORK:
+        raise RuntimeError(
+            f"The service runs from a copy in {WORK}. Restart it from its own "
+            "LaunchAgent first"
+        )
+    if plist.stat().st_uid != os.getuid():
+        raise RuntimeError(f"{plist} belongs to another user")
+    original = plist.read_bytes()
+    job = plistlib.loads(original)
+    if job.get("Label") != label:
+        raise RuntimeError(f"{plist} is not the LaunchAgent of {label}")
+    program, args = command(job)
+    try:
+        with open(program, "rb") as f:
+            magic = f.read(4)
+    except OSError:
+        magic = b""
+    if magic[:2] == b"#!":
+        raise wrapper(cfg, program, "is a wrapper script")
+    if not program.startswith("/") or magic not in MACH_O:
+        raise wrapper(cfg, program, "is not the Voxl executable")
+    # Voxl prints its build and returns; other programs reject the option.
+    build = run(program, "--update-id", "--version").stdout.strip()
+    if not re.fullmatch("[0-9a-f]{16}", build):
+        raise wrapper(cfg, program, "is not an update-capable Voxl executable")
+    instance, viewer = probe(cfg)
+    if instance and not viewer:
+        raise RuntimeError(
+            "The host lacks Screen Recording or Accessibility. Grant them first"
+        )
+    if not instance or viewer != build:
+        raise RuntimeError(
+            f"The host on port {cfg['port']} is not the executable in {plist}"
+        )
+    if live["args"] and live["args"] != [
+        line.strip() for a in args for line in (a.splitlines() or [""])
+    ]:
+        raise RuntimeError(
+            f"{plist} was edited after launchd loaded it. Restart the service from it "
+            "and check that it works first"
+        )
+    listed = run(LAUNCHCTL, "print-disabled", domain()).stdout
+    if re.search(rf'"{re.escape(label)}" => (disabled|true)', listed):
+        raise RuntimeError(
+            f"The service is disabled and could not be started again. Run "
+            f"launchctl enable {domain()}/{label} first"
+        )
+    if not keeps_password(job, options(args[1:])):
+        raise RuntimeError(
+            "This service has no fixed password, so a restart would make up a new one "
+            "and lock the viewer out. Set VOXL_PASSWORD in the LaunchAgent first"
+        )
+    cfg.update(original=original, program=program, instance=instance, viewer=viewer)
+    return encoder(args)
+
+
+# Switching and restoring
+
+
+def lock():
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    held = (ROOT / "lock").open("a")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        held.close()
+        raise RuntimeError(
+            "The updater, another comparison or a restore is running. Try again in a "
+            f"few minutes. Restores are logged in {LOG}"
+        ) from None
+    return held
+
+
+def by_hand(journal):
+    service = f"{domain()}/{journal['service']}"
+    copy = f'cp "{BACKUP}" "{journal["plist"]}"; ' if journal["rewritten"] else ""
+    return (
+        f'  python3 "{SELF}" restore\nor, without this script:\n  {copy}'
+        f"launchctl bootout {service}; for i in {{1..60}}; do sleep 1; "
+        f'launchctl bootstrap {domain()} "{journal["plist"]}" && break; done'
+    )
+
+
+def restore(journal):
+    global restoring
+    restoring = True
+    plist, original = Path(journal["plist"]), BACKUP.read_bytes()
+    failed = None
+    if journal["rewritten"] or not plist.exists():
+        try:
+            if not plist.exists() or plist.read_bytes() != original:
+                write(plist, original, journal["mode"])
+        except OSError as e:
+            failed = e
+    try:
+        same = plist.read_bytes() == original
+    except OSError:
+        same = False
+    if journal["reloaded"]:
+        # A running host matters most, so without the file use the copy.
+        source = plist if same else BACKUP
+        for attempt in range(3):
+            try:
+                reload(journal["service"], source)
+                wait_ready(journal)
+                journal["reloaded"] = False  # only the file is left to do
+                break
+            except ERRORS as e:
+                if attempt == 2:
+                    raise RuntimeError(f"Could not restart the original: {e}") from e
+                say(f"{e}. Trying again")
+                pause(RETRY)
+    if failed:
+        raise RuntimeError(f"Could not write {plist}: {failed}")
+    if not same:
+        say(f"{plist} was edited meanwhile and left alone. The original is running.")
+    JOURNAL.unlink(missing_ok=True)
+
+
+def guard(limit):
+    """Outlives the terminal and the script, and restores if the script cannot."""
+    parent = os.getppid()
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_IGN)
+    print("ready", flush=True)
+    os.dup2(2, 1)  # the rest goes to the log
+    # Nothing is ever sent: the pipe closes when the script ends, however it ends.
+    if not select.select([sys.stdin], [], [], limit)[0] and os.getppid() == parent:
+        os.kill(parent, signal.SIGKILL)
+    journal = None
+    for n in range(ROUNDS):
+        if not JOURNAL.exists():
+            return
+        try:
+            journal = journal or json.loads(JOURNAL.read_text())
+            restore(journal)
+            say(time.ctime(), "restored the original")
+        except ERRORS as e:
+            say(time.ctime(), e)
+            time.sleep(min(300, RETRY * 2 ** min(n, 6)))
+
+
+def start_guard(held, limit):
+    with LOG.open("w") as log:
+        child = subprocess.Popen(
+            GUARD + [str(limit)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            start_new_session=True,
+            # Sharing the lock keeps the updater away until the guard is done as well.
+            pass_fds=[held.fileno()],
+        )
+    if not select.select([child.stdout], [], [], 15)[0] or (
+        child.stdout.readline() != b"ready\n"
+    ):
+        child.kill()
+        child.wait()
+        raise RuntimeError("Could not start the process that guards the restore")
+    return child
+
+
+def switched(cfg, held, target, keep, work):
+    """Runs work() with the other encoder. The original comes back afterwards, or with
+    `keep` only if something fails."""
+    plist, original = cfg["plist"], cfg["original"]
+    changed = with_encoder(original, target)
+    journal = {
+        "service": cfg["service"],
+        "plist": str(plist),
+        "mode": plist.stat().st_mode & 0o777,
+        "port": cfg["port"],
+        "ca": cfg.get("ca"),
+        "rewritten": False,
+        "reloaded": False,
+    }
+
+    def note(**progress):
+        journal.update(progress)
+        write(JOURNAL, json.dumps(journal).encode())
+
+    WORK.mkdir(mode=0o700, exist_ok=True)
+    write(BACKUP, original)
+    catch_signals()
+    child = None
+    try:
+        child = start_guard(held, cfg["seconds"] + cfg["wait"] + 900)
+        # Each step is noted before it is taken, so a restore never misses one. The
+        # first note comes after the guard, which would otherwise not clear it.
+        if keep:
+            source = plist
+            note(rewritten=True)
+            write(plist, changed, journal["mode"])
+        else:
+            # The installed file stays as it is: even a crash or a reboot during the
+            # comparison ends with the original at the next login.
+            source = TRIAL
+            note()
+            write(TRIAL, changed)
+        check()
+        say(f"Restarting with {NAMES[target]}. The viewer reconnects by itself.")
+        say("If this script and its guard both die, run on the Mac:")
+        say(by_hand(journal))
+        note(reloaded=True)
+        reload(cfg["service"], source)
+        wait_ready(cfg, cfg["instance"], cfg["viewer"])
+        result = work()
+        check()
+        if keep:
+            JOURNAL.unlink()
+        return result
+    except Stopped as e:
+        say(f"Stopped ({e}).")
+        raise
+    finally:
+        try:
+            if JOURNAL.exists():
+                say("Putting the original back. Please wait.")
+                restore(journal)
+                say("The original service is back.")
+        except ERRORS as e:
+            say(f"{e}\nA background process keeps trying for a while. If the host")
+            say(f"stays away, run on the Mac:\n{by_hand(journal)}")
+            raise
+        finally:
+            TRIAL.unlink(missing_ok=True)
+            if child:
+                child.stdin.close()
+                if not JOURNAL.exists():
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        child.wait(15)
+
+
+# Measuring
+
+
+def seconds_of(text):
+    """ps: minutes:seconds.hundredths on macOS, [days-]hours:minutes:seconds on Linux."""
+    days, _, rest = text.rpartition("-")
+    total = 0.0
+    for part in rest.split(":"):
+        total = total * 60 + float(part)
+    return total + 86400 * int(days or 0)
+
+
+def processes():
+    fields = [
+        x for f in ("pid", "ppid", "time", "rss", "comm") for x in ("-o", f + "=")
+    ]
+    r = run(PS, "-A", *fields)
+    if r.returncode:
+        raise RuntimeError("ps failed")
+    table = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) == 5:
+            pid, parent, used, rss, name = parts
+            name = name.strip().rsplit("/", 1)[-1]
+            table[int(pid)] = int(parent), seconds_of(used), int(rss), name
+    return table
+
+
+def family(table, pid):
+    """The service's process and its children, in case a wrapper started Voxl."""
+    found = {pid} & table.keys()
+    while more := {p for p, row in table.items() if row[0] in found} - found:
+        found |= more
+    return found
+
+
+class Usage:
+    """CPU seconds and memory of a group of processes that may come and go."""
+
+    def __init__(self):
+        self.first, self.last, self.rss = {}, {}, None
+
+    def add(self, table, pids, start):
+        for pid in pids:
+            self.first.setdefault(pid, table[pid][1] if start else 0.0)
+            self.last[pid] = table[pid][1]
+        if pids:
+            self.rss = sum(table[p][2] for p in pids) / 1024
+
+    def percent(self, seconds):
+        if not self.last:
+            return None
+        return 100 * sum(self.last[p] - self.first[p] for p in self.last) / seconds
+
+
+def measure(cfg):
+    seconds = cfg["seconds"]
+    pid = loaded(cfg["service"])["pid"]
+    instance = probe(cfg)[0]
+    top = None
+    try:
+        # Its second sample covers the time between the two.
+        top = subprocess.Popen(
+            [TOP, "-l", "2", "-n", "0", "-s", str(seconds)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+            env=dict(os.environ, LC_ALL="C"),
+        )
+    except OSError:
+        pass
+    try:
+        host, helper = Usage(), Usage()
+        first = None
+        watching = []
+        end = time.monotonic() + seconds
+        while True:
+            table, ps_at = processes(), time.monotonic()
+            now, at = stats(cfg), time.monotonic()
+            if first is None:
+                first, started, ps_started = now, at, ps_at
+            own = family(table, pid)
+            if not own:
+                raise RuntimeError("Voxl stopped during the measurement")
+            host.add(table, own, now is first)
+            helper.add(
+                table, [p for p in table if table[p][3] == SERVICE], now is first
+            )
+            watching.append(viewers(now))
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            pause(min(left, STEP))
+        if probe(cfg)[0] != instance:
+            raise RuntimeError("Voxl restarted during the measurement")
+        mac = None
+        if top:
+            try:
+                idle = re.findall(
+                    r"CPU usage:.*?([\d.]+)% idle", top.communicate(timeout=20)[0]
+                )
+                if len(idle) == 2:
+                    mac = (100 - float(idle[1])) * (os.cpu_count() or 1)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if top:
+            if top.poll() is None:
+                top.kill()
+            top.wait()
+            top.stdout.close()
+    delta = {k: now[k] - first[k] for k in first if k.endswith("_total")}
+    frames = now["encoded"] - first["encoded"]
+    span, ps_span = at - started, ps_at - ps_started
+    own, extra = host.percent(ps_span), helper.percent(ps_span)
+    both = own + (extra or 0)
+    stripes = now.get("hardware_stripes")
+    return {
+        "stripes": stripes,
+        "in use": "VideoToolbox" if stripes else "x264",
+        "voxl": own,
+        "helper": extra,
+        "both": both,
+        "mac": mac,
+        "voxl mb": host.rss,
+        "helper mb": helper.rss,
+        "fps": frames / span,
+        "cpu ms": both * 10 * span / frames if frames else None,
+        "encode ms": delta["encode_us_total"] / frames / 1000 if frames else None,
+        "send ms": delta["send_lat_us_total"] / frames / 1000 if frames else None,
+        "mbit": (now["bytes"] - first["bytes"]) * 8 / span / 1e6,
+        "viewers": f"{min(watching)}-{max(watching)}"
+        if min(watching) != max(watching)
+        else str(watching[0]),
+        "watched": min(watching) > 0,
+    }
+
+
+ROWS = (
+    ("Encoder in use", "in use", ""),
+    ("Voxl CPU, % of one core", "voxl", ".1f"),
+    (f"{SERVICE} CPU, %", "helper", ".1f"),
+    ("Both, % of one core", "both", ".1f"),
+    ("Whole Mac CPU, % of one core", "mac", ".0f"),
+    ("CPU per frame (both), ms", "cpu ms", ".2f"),
+    ("Voxl memory, MB", "voxl mb", ".0f"),
+    (f"{SERVICE} memory, MB", "helper mb", ".0f"),
+    ("Frames per second", "fps", ".1f"),
+    ("Encode time per frame, ms", "encode ms", ".2f"),
+    ("Capture to send, ms", "send ms", ".2f"),
+    ("Bitrate, Mbit/s", "mbit", ".2f"),
+    ("Viewers", "viewers", ""),
+)
+
+
+def show(results):
+    say()
+    for title, key, spec in ROWS:
+        cells = ("-" if r[key] is None else format(r[key], spec) for r in results)
+        say(f"{title:<32}" + "".join(f"{c:>14}" for c in cells))
+    say(
+        f"\n{SERVICE} encodes for every app, so other apps can add to it."
+        "\nThe whole Mac includes everything that ran."
+    )
+    if not all(r["watched"] for r in results):
+        say("A viewer was missing for part of the time, so the numbers are too low.")
+    rates = [r["fps"] for r in results]
+    if min(rates) < 1:
+        say("Almost nothing moved on screen. Play a video while measuring.")
+    elif max(rates) > 1.25 * min(rates):
+        say("The frame rates differ, so compare the CPU per frame.")
+
+
+# Actions
+
+
+def configure(a):
+    state = {}
+    try:
+        state = json.loads((ROOT / "state.json").read_text())
+    except (OSError, ValueError):
+        pass
+    label = a.service or state.get("service")
+    if not label or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_@.\-]*", label):
+        raise RuntimeError("Specify the Voxl LaunchAgent's Label with --service")
+    if label == UPDATER:
+        raise RuntimeError("That is the updater. Specify the Voxl host's own Label")
+    if state.get("service") != label:
+        state = {}
+    live = loaded(label)
+    try:
+        opts = options(command(plistlib.loads(live["plist"].read_bytes()))[1][1:])
+    except (OSError, ValueError, KeyError, ExpatError):
+        opts = {}
+    cfg = {
+        "service": label,
+        "plist": live["plist"],
+        "port": a.port or int(opts.get("port") or state.get("port") or 6901),
+        "ca": str(a.ca.resolve(strict=True)) if a.ca else state.get("ca"),
+        "user": opts.get("basic-auth-user", ""),
+        "seconds": a.seconds,
+        "wait": a.wait,
+    }
+    try:
+        if not probe(cfg)[0]:
+            raise RuntimeError(f"Port {cfg['port']} is not a Voxl desktop build")
+    except (OSError, http.client.HTTPException) as e:
+        raise RuntimeError(
+            f"No Voxl host on 127.0.0.1:{cfg['port']} ({e}). Try --port, or --ca with "
+            "its certificate if it serves HTTPS itself"
+        ) from None
+    return cfg, live
+
+
+def pending():
+    return RuntimeError(
+        "An earlier run did not put the original back. Run this first:\n"
+        f'  python3 "{SELF}" restore'
+    )
+
+
+def act(a):
+    # Taken out first, so that no process started from here has it.
+    password = os.environ.pop("VOXL_PASSWORD", None)
+    if a.action == "restore":
+        with lock():
+            if not JOURNAL.exists():
+                say("Nothing to restore.")
+                return
+            catch_signals()
+            journal = json.loads(JOURNAL.read_text())
+            try:
+                restore(journal)
+            except ERRORS:
+                say(f"To do it by hand:\n{by_hand(journal)}")
+                raise
+            say("The original service is back.")
+        return
+    if a.action == "measure":
+        if JOURNAL.exists():
+            say("A comparison is running or did not finish. See `restore`.")
+        cfg, _ = configure(a)
+        sign_in(cfg, password)
+        say(f"Measuring for {a.seconds} seconds.")
+        show([measure(cfg)])
+        return
+    with lock() as held:
+        if JOURNAL.exists():
+            raise pending()
+        cfg, live = configure(a)
+        current = preflight(cfg, live)
+        now = sign_in(cfg, password)
+        if "hardware_stripes" not in now:
+            raise RuntimeError("This Voxl build has no VideoToolbox encoder")
+        if a.action == "use":
+            use(cfg, held, a.encoder, current, viewers(now))
+        else:
+            compare(cfg, held, current, viewers(now))
+
+
+def use(cfg, held, target, current, watched):
+    if target == current:
+        say(f"The service already uses {NAMES[target]}.")
+        return
+    if target == "videotoolbox":
+        try_media_engine(cfg["program"])
+
+    def confirm():
+        if not watched:
+            return None
+        wait_viewer(cfg, cfg["wait"])
+        pause(SETTLE)
+        wait_viewer(cfg, cfg["wait"])
+        return stats(cfg)["hardware_stripes"]
+
+    stripes = switched(cfg, held, target, True, confirm)
+    say(f"The service now uses {NAMES[target]}.")
+    say(f"Until the next run, {BACKUP} is the previous version.")
+    if target == "videotoolbox":
+        # `use x264` needs a host that answers.
+        back = by_hand(dict(service=cfg["service"], plist=str(cfg["plist"]), rewritten=True))
+        say("If the host ever stops answering, go back by running this on the Mac:")
+        say(back.split("script:\n")[1])
+    if stripes is None:
+        say("No viewer was connected, so check the picture yourself.")
+    elif target == "videotoolbox" and not stripes:
+        say("But VideoToolbox failed and Voxl fell back to x264. See the host's log.")
+
+
+def compare(cfg, held, current, watched):
+    if not watched:
+        raise RuntimeError("Connect a viewer first. Voxl encodes nothing without one")
+    other = "x264" if current == "videotoolbox" else "videotoolbox"
+    if other == "videotoolbox":
+        try_media_engine(cfg["program"])
+    say("Keep the same moving content on screen, such as a video, until the end.")
+    say(f"Measuring {NAMES[current]} for {cfg['seconds']} seconds.")
+    before = measure(cfg)
+
+    def work():
+        say("Waiting for the viewer.")
+        wait_viewer(cfg, cfg["wait"])
+        pause(SETTLE)
+        say(f"Measuring {NAMES[other]} for {cfg['seconds']} seconds.")
+        return measure(cfg)
+
+    results = [before, switched(cfg, held, other, False, work)]
+    show(results)
+    for asked, r in zip((current, other), results):
+        if r["in use"] != NAMES[asked]:
+            say(f"{NAMES[asked]} was asked for but {r['in use']} ran. See the log.")
+
+
+def span(text):
+    value = int(text)
+    if not 5 <= value <= 3600:
+        raise argparse.ArgumentTypeError("expected 5 to 3600 seconds")
+    return value
+
+
+def main(argv=None):
+    os.umask(0o077)
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 2 and argv[0] == "guard":
+        guard(int(argv[1]))
+        return
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--service", help="the host's LaunchAgent Label (default: the updater's)"
+    )
+    common.add_argument("--port", type=int, help="default: from the LaunchAgent")
+    common.add_argument(
+        "--ca", type=Path, help="trusted certificate for a host serving HTTPS directly"
+    )
+    common.add_argument(
+        "--seconds", type=span, default=30, help="length of a measurement (30)"
+    )
+    common.add_argument(
+        "--wait", type=span, default=90, help="time for the viewer to reconnect (90)"
+    )
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("measure", parents=[common])
+    actions.add_parser("compare", parents=[common])
+    actions.add_parser("use", parents=[common]).add_argument(
+        "encoder", choices=list(NAMES)
+    )
+    actions.add_parser("restore")
+    a = parser.parse_args(argv)
+    if not MAC:
+        parser.error("Run this on the Mac that hosts Voxl")
+    if os.getuid() == 0:
+        parser.error("Run as the desktop user")
+    act(a)
+
+
+def cli():
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Stopped:
+        sys.exit(128 + stopped)
+    except ERRORS as error:
+        sys.exit(str(error))
+
+
+if __name__ == "__main__":
+    cli()

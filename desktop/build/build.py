@@ -9,6 +9,7 @@ llvm, npm and voxl's Linux libraries. Downloads are pinned and kept, with the re
 """
 
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -32,7 +33,9 @@ MACOS = "14.0"
 RUST = {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"}
 X264 = "b35605ace3ddf7c1a5d67a2eb553f034aef41d55"
 ESBUILD = "0.25.5"
-ZIGLANG = "0.14.1"  # its libc headers and libSystem stub stand in for the macOS SDK
+# Its libc headers and libSystem stub stand in for the macOS SDK. They must not be newer
+# than MACOS: 0.13.0 has 14.0's, 0.14 has 15.1's, with functions missing from macOS 14.
+ZIGLANG = "0.13.0"
 # Homebrew's Opus 1.6.1 bottles for macOS 14, for their libopus.a.
 OPUS = {
     "arm64": "9b159efdfe3b5a31e5f4db9bac8cf40054ac301c508215f7db13cfc6ca661a66",
@@ -59,16 +62,20 @@ def esbuild():
     return path
 
 
-def sysroot(arch):
-    """macOS headers and stubs of the libraries voxl links. macos-frameworks.json lists
-    only symbols known to exist in macOS: a wrong one would link here and then keep
-    voxl from starting on the Mac."""
-    root = OUT / "sysroot" / arch
-    venv = OUT / "zig"
+def libc_stubs():
+    venv = OUT / f"zig-{ZIGLANG}"
     if not venv.exists():
         run(sys.executable, "-m", "venv", venv)
         run(venv / "bin/pip", "install", "-q", "ziglang==" + ZIGLANG)
-    libc = next(venv.glob("lib/python*/site-packages/ziglang/lib/libc"))
+    return next(venv.glob("lib/python*/site-packages/ziglang/lib/libc"))
+
+
+def sysroot(arch):
+    """macOS headers and stubs of the libraries voxl links. macos-frameworks.json lists
+    only symbols that Apple's SDK for MACOS exports for both architectures: a wrong one
+    would link here and then keep voxl from starting on the Mac."""
+    root = OUT / "sysroot" / arch
+    libc = libc_stubs()
     shutil.rmtree(root, ignore_errors=True)
     shutil.copytree(libc / "include/any-macos-any", root / "usr/include")
     (root / "usr/lib").mkdir()
@@ -109,6 +116,8 @@ def opus(arch):
 
 def codecs():
     shutil.rmtree(CODECS, ignore_errors=True)
+    for t in ["linux", *RUST]:  # cargo doesn't notice a changed static library
+        shutil.rmtree(OUT / f"target-{t}", ignore_errors=True)
     CODECS.mkdir(parents=True)
     source = OUT / "x264"
     if not source.exists():
@@ -185,19 +194,28 @@ def mac(arch):
 def check_mac(binary, arch):
     data = binary.read_bytes()
     check_signature(data)
-    known = set(json.loads((HERE / "macos-frameworks.json").read_text()))
-    known.add("/usr/lib/libSystem.B.dylib")
+    frameworks = json.loads((HERE / "macos-frameworks.json").read_text())
+    known = {*frameworks, "/usr/lib/libSystem.B.dylib"}
     libs = {
         line.strip().split(" (compat")[0]
         for line in output("llvm-otool", "-L", binary).splitlines()[1:]
     }
     if libs - known:
         raise SystemExit(f"mac {arch}: unexpected libraries {libs - known}")
+    # The linker refuses a symbol missing from the stubs, but not under `-undefined
+    # dynamic_lookup`, and cargo doesn't link again when only the stubs change.
+    stub = (OUT / "sysroot" / arch / "usr/lib/libSystem.tbd").read_text()
+    symbols = {Path(name).name.split(".")[0]: lib["symbols"] for name, lib in frameworks.items()}
+    symbols["libSystem"] = set(re.findall(r"[\w$.]+", stub))
+    for line in output("llvm-nm", "-um", binary).splitlines():
+        found = re.search(r" external (\S+) \(from (\S+)\)$", line)
+        if not found or found[1] not in symbols.get(found[2], []):
+            raise SystemExit(f"mac {arch}: symbol not in the stubs: {line.strip()}")
     # Its first line names the file itself.
     commands = output("llvm-otool", "-l", binary).split("\n", 1)[1]
     if "LC_RPATH" in commands or str(Path.home()) in commands:
         raise SystemExit(f"mac {arch}: a path of this computer is in the load commands")
-    print(f"mac {arch}: signature ok, only system libraries")
+    print(f"mac {arch}: signature ok, only system libraries and known symbols")
 
 
 def check_signature(data):
@@ -243,16 +261,20 @@ def package():
             slices = [OUT / "target-linux/release/voxl"]
             shutil.copy2(slices[0], folder)
         for s in slices:
+            # What cargo says it was built from; a run without this step leaves old ones.
+            deps = s.with_suffix(".d").read_text().split(": ", 1)[1].split()
+            if any(Path(d).stat().st_mtime > s.stat().st_mtime for d in deps):
+                raise SystemExit(f"{s} is older than its sources; build it again")
             for f in ["worker.js", "camera.js", "bridge.js", "manifest.json"]:
                 if (extension / f).read_bytes() not in s.read_bytes():
                     raise SystemExit(f"{s} has an old {f}; build it again")
         files = [f"{system}/start", "setup-camera", "voxl-update", "UPDATE.md", "SETUP.md"]
         if system == "macos":
-            files.append("check-mac")
+            files += ["check-mac", "compare-encoders"]
         for f in files:
             shutil.copy2(REPO / "desktop" / f, folder)
         shutil.copy2(REPO / "LICENSE", folder)
-        for f in ["voxl", "start", "setup-camera", "voxl-update", "check-mac"]:
+        for f in ["voxl", "start", "setup-camera", "voxl-update", "check-mac", "compare-encoders"]:
             if (folder / f).exists():
                 (folder / f).chmod(0o755)
         if system == "macos":
@@ -279,9 +301,13 @@ def main():
     if set(steps) - {"codecs", "linux", "mac", "package"}:
         raise SystemExit(__doc__)
     OUT.mkdir(parents=True, exist_ok=True)
+    lock = open(OUT / "lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)  # one build at a time shares this folder
     if "codecs" in steps:
         codecs()
+    # Made here once: the builds below run at the same time and share them.
     esbuild()
+    libc_stubs()
     with concurrent.futures.ThreadPoolExecutor() as pool:
         builds = [pool.submit(linux)] if "linux" in steps else []
         builds += [pool.submit(mac, a) for a in RUST] if "mac" in steps else []

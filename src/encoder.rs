@@ -40,12 +40,18 @@ pub enum Encoder {
     X264(Box<X264>),
     #[cfg(target_os = "macos")]
     VideoToolbox(crate::mac::vt::Encoder),
+    #[cfg(test)]
+    Fake(fake::Fake),
 }
 
 impl Encoder {
     /// A hardware encoder if `cfg.hardware` asks for one and this machine has one,
     /// otherwise x264.
     pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
+        #[cfg(all(test, not(target_os = "macos")))]
+        if let Some(e) = cfg.hardware.then(fake::Fake::open).flatten() {
+            return Ok(Encoder::Fake(e));
+        }
         #[cfg(target_os = "macos")]
         if cfg.hardware {
             match crate::mac::vt::Encoder::new(cfg) {
@@ -68,6 +74,8 @@ impl Encoder {
             Encoder::X264(e) => e.set_rate(crf, max_kbps),
             #[cfg(target_os = "macos")]
             Encoder::VideoToolbox(e) => e.set_rate(crf, max_kbps),
+            #[cfg(test)]
+            Encoder::Fake(_) => {}
         }
     }
 
@@ -77,6 +85,8 @@ impl Encoder {
             Encoder::X264(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
             #[cfg(target_os = "macos")]
             Encoder::VideoToolbox(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
+            #[cfg(test)]
+            Encoder::Fake(_) => {}
         }
     }
 
@@ -96,6 +106,8 @@ impl Encoder {
             Encoder::X264(e) => e.encode(p, ts_ms, force_idr, qp, mb_info, header, out),
             #[cfg(target_os = "macos")]
             Encoder::VideoToolbox(e) => e.encode(p, ts_ms, force_idr, header, out),
+            #[cfg(test)]
+            Encoder::Fake(e) => e.encode(p, force_idr, header, out),
         }
     }
 }
@@ -363,6 +375,122 @@ pub struct Encoded {
 impl Drop for X264 {
     fn drop(&mut self) {
         unsafe { ffi::x264_encoder_close(self.h) }
+    }
+}
+
+/// A hardware encoder for tests that misbehaves on cue.
+#[cfg(test)]
+pub mod fake {
+    use super::{Encoded, Planes};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    /// What becomes of one frame.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Act {
+        Good,
+        /// Dropped before it was encoded: no output, and nothing refers to it.
+        Drop,
+        /// Encoded as a delta frame although a keyframe was asked for.
+        Delta,
+        /// An error, with the frame kept as the next one's reference (the worst case).
+        Fail,
+        Slow(Duration),
+        /// Not a frame: no hardware encoder opens.
+        Gone,
+    }
+
+    thread_local! {
+        static SCRIPT: RefCell<VecDeque<Act>> = const { RefCell::new(VecDeque::new()) };
+    }
+
+    /// The next hardware encoder this thread opens follows `script`, as do those opened
+    /// after it where it encodes. Once the script is through, frames are good.
+    pub fn script(script: &[Act]) {
+        SCRIPT.set(script.iter().copied().collect());
+    }
+
+    pub struct Fake {
+        /// Taken along to the thread that encodes.
+        script: VecDeque<Act>,
+        n: u32,
+        reference: Option<u32>,
+    }
+
+    /// One frame of `Fake`'s output.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Frame {
+        pub n: u32,
+        /// The frame this one builds on (None: a keyframe).
+        pub reference: Option<u32>,
+        /// The picture's first luma sample.
+        pub luma: u8,
+    }
+
+    const MAGIC: &[u8] = b"fake";
+
+    impl Frame {
+        pub fn parse(data: &[u8]) -> Option<Frame> {
+            let d = data.strip_prefix(MAGIC)?;
+            let int = |i: usize| u32::from_be_bytes(d[i..i + 4].try_into().unwrap());
+            Some(Frame {
+                n: int(0),
+                reference: (int(4) > 0).then(|| int(4)),
+                luma: d[8],
+            })
+        }
+    }
+
+    impl Fake {
+        pub(super) fn open() -> Option<Fake> {
+            let mut script = SCRIPT.take();
+            if let Some(Act::Gone) = script.front() {
+                script.pop_front();
+                return None;
+            }
+            Some(Fake {
+                script,
+                n: 0,
+                reference: None,
+            })
+        }
+
+        pub(super) fn encode(
+            &mut self,
+            p: &Planes,
+            force_idr: bool,
+            header: usize,
+            out: &mut Vec<u8>,
+        ) -> Result<Encoded, String> {
+            if !self.script.is_empty() {
+                SCRIPT.set(std::mem::take(&mut self.script));
+            }
+            let act = SCRIPT.with_borrow_mut(|s| s.pop_front().unwrap_or(Act::Good));
+            match act {
+                Act::Drop => return Ok(Encoded::default()),
+                Act::Slow(t) => std::thread::sleep(t),
+                _ => {}
+            }
+            self.n += 1;
+            let reference = self
+                .reference
+                .replace(self.n)
+                .filter(|_| !force_idr || matches!(act, Act::Delta));
+            if let Act::Fail = act {
+                return Err("scripted failure".into());
+            }
+            let (Planes::I420 { y, .. } | Planes::Nv12 { y, .. }) = p;
+            out.resize(header, 0);
+            out.extend_from_slice(MAGIC);
+            out.extend_from_slice(&self.n.to_be_bytes());
+            out.extend_from_slice(&reference.unwrap_or(0).to_be_bytes());
+            out.push(y[0]);
+            Ok(Encoded {
+                keyframe: reference.is_none(),
+                ..Default::default()
+            })
+        }
     }
 }
 

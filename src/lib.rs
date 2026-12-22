@@ -17,6 +17,9 @@ mod camera;
 mod capture;
 #[cfg(target_os = "linux")]
 mod capture_x11;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "mac/check_encoder.rs"]
+mod check_encoder;
 mod convert;
 #[cfg(target_os = "linux")]
 mod corners;
@@ -42,6 +45,8 @@ mod mic;
 mod mp4;
 #[cfg(all(target_os = "linux", feature = "portal"))]
 mod portal;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod qp;
 mod record;
 #[cfg(target_os = "linux")]
 mod screen;
@@ -114,6 +119,22 @@ fn hardware_encoder(v: Option<&String>) -> bool {
     }
 }
 
+/// Notes a start with --encoder=videotoolbox in `file`, one time per line. True if there
+/// were too many lately: voxl keeps crashing or being killed, so it should try x264.
+#[cfg(any(target_os = "macos", test))]
+fn restarting(file: &std::path::Path, now: u64) -> bool {
+    let mut starts: Vec<u64> = std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.parse().ok())
+        .filter(|t| now.abs_diff(*t) < 300)
+        .collect();
+    starts.push(now);
+    let lines: String = starts.iter().map(|t| format!("{t}\n")).collect();
+    let _ = std::fs::write(file, lines);
+    starts.len() > 4
+}
+
 pub(crate) fn truthy(v: Option<&String>, default: bool) -> bool {
     v.map(|s| matches!(s.as_str(), "true" | "1" | "yes" | "on"))
         .unwrap_or(default)
@@ -137,6 +158,14 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             std::process::exit(1);
         }
         return;
+    }
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == "--check-encoder") {
+        // Why VideoToolbox isn't available is a warning.
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+            .format_timestamp(None)
+            .try_init();
+        mac::check_encoder::run();
     }
     let a = parse_args(args);
     if let Some(browser) = a.get("install-camera-extension") {
@@ -216,6 +245,16 @@ async fn serve(a: HashMap<String, String>) {
     let ncpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4) as u32;
+    let hardware = hardware_encoder(a.get("encoder"));
+    #[cfg(target_os = "macos")]
+    let hardware = hardware && {
+        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs());
+        let again = restarting(&std::env::temp_dir().join("voxl-encoder-starts"), now);
+        if again {
+            log::warn!("voxl restarted 4 times within 5 minutes; encoding with x264");
+        }
+        !again
+    };
     let vcfg = video::VideoConfig {
         #[cfg(target_os = "linux")]
         backend: backend.clone(),
@@ -250,7 +289,7 @@ async fn serve(a: HashMap<String, String>) {
         // threads cost ~3x the CPU on desktop content, so this saves 20-55% CPU, but
         // small updates encode a few ms slower on one thread.
         adaptive_threads: truthy(a.get("adaptive-threads"), false),
-        hardware: hardware_encoder(a.get("encoder")),
+        hardware,
         coalesce: std::time::Duration::from_micros(range_max(a.get("coalesce-us"), 0.0) as u64),
     };
     let clip = a
@@ -638,4 +677,15 @@ async fn serve(a: HashMap<String, String>) {
         let _ = tcp.set_nodelay(true);
     });
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn x264_after_four_quick_restarts() {
+        let file = std::env::temp_dir().join(format!("voxl-starts-{}", std::process::id()));
+        let starts = [0, 10, 20, 30, 40, 50, 1000].map(|t| super::restarting(&file, 5000 + t));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(starts, [false, false, false, false, true, true, false]);
+    }
 }

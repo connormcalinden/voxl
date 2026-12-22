@@ -216,8 +216,8 @@ Move the pointer to the top right and click the sliders in the toolbar. On touch
 screens the toolbar is at the bottom.
 
 - **Connection** shows round-trip time over the last 30 seconds, frame rate,
-  video bitrate, desktop size, decode and server pipeline time, and dropped
-  stripe updates. A still desktop may use very few frames. **Show stats on desktop**
+  video bitrate, desktop size, encoder, decode and server pipeline time, and
+  dropped stripe updates. A still desktop may use very few frames. **Show stats on desktop**
   pins the numbers in the top left. Hosts with dynamic resizing also offer a
   **Desktop scale** control, unless the URL already specifies a scale.
 - **Camera** and **Microphone** let you choose inputs and switch while sharing.
@@ -397,12 +397,14 @@ the display falls asleep under a running voxl, voxl exits; run it under launchd 
 | `--display`            | main display                        | display to stream: an index (0 is the main display) or a display ID; logged at startup |
 | `--capture-scale`      | native, within the budget           | streamed pixels per point                                                              |
 | `--max-capture-pixels` | `4096000` (2560x1600)               | pixel budget for the automatic scale: x264's cost grows with area                      |
+| `--encoder`            | `x264`                              | `videotoolbox` encodes on the Mac's media engine (experimental); falls back to x264    |
 | `--microphone-device`  | first loopback device found         | output device (name or prefix) to play the browser microphone into                     |
 | `--resize-scale`       | the capture scale                   | so a viewer's window maps to the same number of points on the Mac                      |
 | `--show-cursor`        | `false` (`true` with `--read-only`) | include the host cursor in the video stream (for viewers/observers)                    |
 
 The other flags work as on Linux; `--audio-device-name`, `--microphone-fifo` and the
-rounded-corner flags don't apply.
+rounded-corner flags don't apply. `--preset`, `--encoder-threads` and
+`--adaptive-threads` only affect x264.
 
 ### Windows
 
@@ -550,9 +552,10 @@ Xvfb (E2B's and Daytona's do too), and X11 lets voxl capture them without a perm
 prompt, with damage events that keep a still screen at no CPU and power `/wait`. There is
 an experimental, opt-in backend for Wayland desktops; see [Wayland](#wayland-experimental).
 
-**Does it use the GPU?** Not yet. voxl encodes H.264 on the CPU with x264: 1.3–1.7 cores
-for a busy 2560x1600 desktop, X server included (see the CPU table above). Hardware
-encoding on macOS is in progress.
+**Does it use the GPU?** Not by default. voxl encodes H.264 on the CPU with x264: 1.3–1.7
+cores for a busy 2560x1600 desktop, X server included (see the CPU table above). On a Mac,
+`--encoder=videotoolbox` encodes on the media engine instead (experimental; see
+[macOS](#macos)).
 
 **What's the license?** voxl's code is MIT. It links x264, which is GPL-2.0, so a voxl
 binary, and anything that bundles one, is distributed under the GPL.

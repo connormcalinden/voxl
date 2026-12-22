@@ -94,6 +94,7 @@ let lastTraffic = 0;
 let idleLimit = 10_000;
 let rtt: number | null = null;
 let micUsed: boolean | null = null;
+let encoder: string | null = null;
 
 function disconnected(sock: WebSocket) {
 	if (ws !== sock) return;
@@ -106,6 +107,7 @@ function disconnected(sock: WebSocket) {
 	audioDecoder = null;
 	rtt = null;
 	micUsed = null;
+	encoder = null;
 	clipChunks = false;
 	imageParts = [];
 	imageSize = 0;
@@ -199,6 +201,7 @@ function onText(s: string) {
 	if (m.t === 'ping') {
 		rtt = m.rtt || null;
 		micUsed = m.micUsed ?? null;
+		encoder = m.encoder ?? null;
 		send(cmd.pong(m.s));
 		return;
 	}
@@ -439,6 +442,7 @@ setInterval(() => {
 		...media.stats(),
 		rtt,
 		micUsed,
+		encoder,
 		fps: n / dt,
 		kbps: (st.bytes * 8) / 1000 / dt,
 		decodeMs: n ? st.decodeMs / n : 0,

@@ -70,6 +70,16 @@ function testTransport() {
 		clipChunks: true,
 	});
 	socket.receive(hello);
+	// The encoder can change mid-session. Older hosts leave it out of the ping.
+	const encoder = (ping) => {
+		socket.receive(JSON.stringify({ t: 'ping', s: 1, ...ping }));
+		tick();
+		return received.at(-1).encoder;
+	};
+	for (const name of ['VideoToolbox (hardware)', 'x264 (software)'])
+		assert.equal(encoder({ encoder: name }), name);
+	assert.equal(encoder({}), null);
+	assert.equal(encoder({ encoder: null }), null);
 	// Even a megabyte of desktop backlog must not queue new voice frames.
 	const desktop = socket;
 	const command = (d) => fromPage({ data: { t: 'send', d } });
@@ -298,7 +308,10 @@ function testTransport() {
 	socket.receive(hello);
 	socket.receive(new Uint8Array([4, 17]).buffer);
 	assert.deepEqual([...new Uint8Array(received.at(-1).buf)], [4, 17]);
+	encoder({ encoder: 'x264 (software)' });
 	socket.close();
+	tick();
+	assert.equal(received.at(-1).encoder, null);
 	assert.equal(delays.at(-1), 1000);
 
 	// A host without clipChunks must still get a single PNG and has a

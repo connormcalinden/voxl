@@ -11,6 +11,7 @@
 
 pub mod audio;
 pub mod capture;
+pub mod check_encoder;
 pub mod desktop;
 pub mod ffi;
 pub mod input;
@@ -53,6 +54,7 @@ struct Settings {
     max_pixels: f64,
     fps: u32,
     show_cursor: bool,
+    hardware_encoder: bool,
 }
 
 static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
@@ -63,6 +65,7 @@ static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
     max_pixels: 2560.0 * 1600.0,
     fps: 60,
     show_cursor: false,
+    hardware_encoder: false,
 });
 
 /// Reads the macOS options and checks the privacy permissions voxl needs.
@@ -74,6 +77,7 @@ pub fn init(a: &HashMap<String, String>) {
         let mut s = SETTINGS.lock();
         s.display = display;
         s.show_cursor = show_cursor;
+        s.hardware_encoder = crate::hardware_encoder(a.get("encoder"));
         s.scale = a
             .get("capture-scale")
             .and_then(|v| v.parse().ok())
@@ -276,6 +280,10 @@ pub fn display_info() -> serde_json::Value {
 
 pub fn fps() -> u32 {
     SETTINGS.lock().fps
+}
+
+pub fn hardware_encoder() -> bool {
+    SETTINGS.lock().hardware_encoder
 }
 
 pub fn show_cursor() -> bool {

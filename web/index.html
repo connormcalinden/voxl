@@ -575,6 +575,9 @@
 				gap: 10px 5px;
 				margin: 12px 0 15px;
 			}
+			#encoder-row {
+				grid-column: 1 / -1;
+			}
 			#metrics dd {
 				font-weight: 560;
 				font-variant-numeric: tabular-nums;
@@ -1291,6 +1294,10 @@
 							Dropped
 						</dt>
 						<dd id="dropped">—</dd>
+					</div>
+					<div id="encoder-row" hidden>
+						<dt>Encoder</dt>
+						<dd id="encoder"></dd>
 					</div>
 				</dl>
 				<small id="uplink" hidden></small>

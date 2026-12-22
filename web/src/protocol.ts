@@ -76,7 +76,14 @@ export interface Hello {
 /** JSON text messages from the server. */
 export type ServerMessage =
 	| Hello
-	| { t: 'ping'; s: number; rtt?: number; micUsed?: boolean | null }
+	| {
+			t: 'ping';
+			s: number;
+			rtt?: number;
+			micUsed?: boolean | null;
+			/** The encoder in use now, for display. Older hosts don't say. */
+			encoder?: string | null;
+	  }
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
 	| { t: 'voice' | 'webcam'; key: string }
@@ -146,6 +153,7 @@ export interface Stats {
 	t: 'stats';
 	rtt: number | null;
 	micUsed: boolean | null;
+	encoder: string | null;
 	voiceReady: boolean;
 	voiceRtt: number | null;
 	voiceDropped: number;

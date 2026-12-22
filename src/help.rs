@@ -106,6 +106,8 @@ const PORTAL: &str = "";
 const DESKTOP: &str = "
 Desktop (this Mac's screen):
   --check-mic-clock             test the Meet relay timer for four seconds and exit
+  --check-encoder               test x264 and the media engine, without
+                                capturing, and exit
   --display                     display to stream: an index (0 is the main
                                 display) or a display ID
   --capture-scale               streamed pixels per point (default: native,
@@ -113,7 +115,7 @@ Desktop (this Mac's screen):
   --max-capture-pixels          pixel budget for the automatic scale
                                 (default 4096000)
   --encoder                     x264 (default) or videotoolbox (the Mac's media
-                                engine, experimental)
+                                engine, experimental; falls back to x264)
   --enable-clipboard            true, in, out or false (default true)
   --audio-enabled               system audio (default true)
   --audio-bitrate               Opus bitrate (default 128000)

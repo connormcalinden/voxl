@@ -25,4 +25,14 @@ grep -qF '"version": "1.5.0"' "$ext/manifest.json"
 cp "$ext/pairing.json" "$temp/original"
 ./setup-camera files >/dev/null
 cmp "$temp/original" "$ext/pairing.json"
+echo "Checking the encoders, for information only:"
+if out=$(./voxl --check-encoder 2>&1); then
+  printf '%s\n' "$out"
+else
+  printf '%s\n' "$out"
+  case $out in
+    *"Encoder check failed: x264"*) echo "x264 failed. Keep the running host." >&2; exit 1 ;;
+  esac
+  echo "VideoToolbox may not work on this Mac. Voxl encodes with x264 unless started with --encoder=videotoolbox, so this doesn't stop the update."
+fi
 echo "Voxl started and the extension installer passed. The live host was left alone. Follow UPDATE.md and test the stream after updating."

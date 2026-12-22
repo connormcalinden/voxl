@@ -382,7 +382,11 @@ fn open_stream(
             // it has to be in the video.
             cfg.setShowsCursor(super::show_cursor() || !super::desktop::cursor_readable());
             cfg.setCaptureResolution(SCCaptureResolutionType::Best);
-            cfg.setQueueDepth(6);
+            // ScreenCaptureKit misses frames while no surface of its pool is free. Up to 7
+            // are held here: incoming, one being handed over, next, current, two with the
+            // encoder and one VideoToolbox is late to release. 8 is the most allowed, and
+            // adds no latency as only the newest frame is kept.
+            cfg.setQueueDepth(if super::hardware_encoder() { 8 } else { 6 });
         },
         on_frame,
     )
@@ -733,9 +737,11 @@ impl Capturer {
 
     /// The display changed or the stream ended: capture must be set up again.
     pub fn needs_rebuild(&self) -> bool {
-        // A still screen sends no other frame to make up for one that was lost.
+        // A still screen sends no other frame to make up for one that was lost, unless
+        // that frame is already here waiting to be adopted.
         let outdated = self.stream.is_some()
             && self.stale.is_none()
+            && self.next.is_none()
             && self.lost.is_some_and(|t| t.elapsed() >= LOST_WAIT);
         self.rebuild
             || outdated
