@@ -260,6 +260,7 @@ async fn serve(a: HashMap<String, String>) {
         }
         !again
     };
+    let max_frame_rate = (range_max(a.get("framerate"), 60.0) as u32).max(1);
     let vcfg = video::VideoConfig {
         #[cfg(target_os = "linux")]
         backend: backend.clone(),
@@ -267,7 +268,7 @@ async fn serve(a: HashMap<String, String>) {
         display: display.clone(),
         #[cfg(target_os = "macos")]
         enable_resize: truthy(a.get("enable-resize"), false) && !truthy(a.get("read-only"), false),
-        fps: range_max(a.get("framerate"), 60.0) as u32,
+        fps: max_frame_rate,
         preset: a
             .get("preset")
             .cloned()
@@ -518,6 +519,7 @@ async fn serve(a: HashMap<String, String>) {
         let mut extra = hub.hello_extra.lock();
         extra.insert("os".into(), std::env::consts::OS.into());
         extra.insert("audio".into(), audio_on.into());
+        extra.insert("maxFrameRate".into(), max_frame_rate.into());
         extra.insert("mic".into(), mic.is_some().into());
         if camera.is_some() {
             extra.insert(

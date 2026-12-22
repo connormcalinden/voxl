@@ -32,6 +32,8 @@ pub struct Client {
     pub needs_keyframe: AtomicBool,
     /// Has received a keyframe since (re)starting video.
     pub started: AtomicBool,
+    /// Most frames per second this viewer can use (`fr`), 0 until it says.
+    pub frame_rate: AtomicU32,
     pub delay: Mutex<DelayEst>,
 }
 
@@ -229,6 +231,21 @@ pub fn wait_any(w: &[Waitable], timeout_ms: i32) {
     }
 }
 
+/// The frame rate that serves every one of `viewers`: the fastest any of them can use, up
+/// to `max` (--framerate). One that doesn't say, such as a recording, gets `max`.
+pub fn shared_frame_rate(viewers: &[Arc<Client>], max: u32) -> u32 {
+    viewers
+        .iter()
+        .map(|c| match c.frame_rate.load(Ordering::Relaxed) {
+            0 => max,
+            r => r.clamp(MIN_FRAME_RATE.min(max), max),
+        })
+        .max()
+        .unwrap_or(max)
+}
+
+const MIN_FRAME_RATE: u32 = 10;
+
 fn wrapping_le(a: u32, b: u32) -> bool {
     b.wrapping_sub(a) < 0x8000_0000
 }
@@ -270,6 +287,8 @@ pub struct Hub {
     pub hardware_stripes: AtomicU32,
     /// Adaptive bitrate cap applied by the encoder (kbit/s).
     pub target_kbps: AtomicU32,
+    /// Frames per second sent at most now: what the viewers can use, up to --framerate.
+    pub frame_rate: AtomicU32,
     /// Last cursor message, replayed to new clients.
     pub cursor: Mutex<Option<Bytes>>,
     /// Wakes the capture thread (acks, joins, keyframe requests).
@@ -331,6 +350,7 @@ impl Hub {
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             target_kbps: AtomicU32::new(0),
+            frame_rate: AtomicU32::new(0),
             hardware_stripes: AtomicU32::new(0),
             stripes: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
@@ -376,6 +396,7 @@ impl Hub {
             }),
             needs_keyframe: AtomicBool::new(true),
             started: AtomicBool::new(false),
+            frame_rate: AtomicU32::new(0),
             delay: Mutex::new(DelayEst {
                 base_ms: f64::MAX,
                 base_at: Instant::now(),
@@ -513,7 +534,35 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hub, Ordering, PasteEcho};
+    use super::{shared_frame_rate, Hub, Ordering, PasteEcho};
+
+    #[test]
+    fn the_fastest_viewer_sets_the_frame_rate() {
+        let hub = Hub::new();
+        let rate = |max| shared_frame_rate(&hub.video_clients(), max);
+        assert_eq!(rate(120), 120, "nobody watching");
+        let viewers: Vec<_> = (0..3).map(|_| hub.subscribe(|_| {})).collect();
+        let [a, b, old] = &viewers[..] else {
+            unreachable!()
+        };
+        let watch = |c: &super::Client, on| c.video.store(on, Ordering::Relaxed);
+        let want = |c: &super::Client, r| c.frame_rate.store(r, Ordering::Relaxed);
+        watch(a, true);
+        want(a, 60);
+        assert_eq!(rate(120), 60);
+        want(b, 90);
+        assert_eq!(rate(120), 60, "a hidden viewer doesn't count");
+        watch(b, true);
+        assert_eq!(rate(120), 90);
+        want(b, 165);
+        assert_eq!(rate(120), 120, "never above --framerate");
+        want(b, 1);
+        want(a, 1);
+        assert_eq!(rate(120), 10);
+        assert_eq!(rate(5), 5, "nor when that is very low");
+        watch(old, true);
+        assert_eq!(rate(120), 120, "one that doesn't say gets the full rate");
+    }
 
     #[test]
     fn encoder_follows_the_stripes_in_hardware() {

@@ -1,4 +1,4 @@
-# Voxl desktop build 8
+# Voxl desktop build 9
 
 For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep the previous executable until you have tested remote control and a call. This build was compiled on Linux for macOS 14+ (Apple Silicon and Intel) and CachyOS x86-64. The Mac executable uses ad-hoc signing. Its x264 and Opus are built in, so it no longer needs Homebrew, and removing or upgrading those formulas cannot stop it from starting.
 
@@ -6,7 +6,7 @@ For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep
 
 The Mac host serves the updated viewer. Keep the existing pairing key, password and LaunchAgent settings. No new driver or browser permission is required by the extension.
 
-1. **Update while disconnected.** If automatic updates are enabled, the next scheduled check can install build 8. To check and apply from a local Mac session, run `python3 ~/.local/share/voxl-updates/voxl-update apply`. Confirm the installed build in the output or updater log.
+1. **Update while disconnected.** If automatic updates are enabled, the next scheduled check can install build 9. To check and apply from a local Mac session, run `python3 ~/.local/share/voxl-updates/voxl-update apply`. Confirm the installed build in the output or updater log.
 2. **For a manual upgrade**, extract the Mac ZIP and run `./check-mac` before stopping the host. Back up the executable, replace it in place and restart the same service with both `--microphone-extension` and `--camera-extension`. Run `./setup-camera files` in the new folder. macOS may ask for Screen Recording and Accessibility again. Restore the backup and restart the original service if the new host fails.
 3. **Coming from build 5 or older, reload the Meet extension** (builds 6 and 7 already have the same version) in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.5.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
 4. **Refresh the Voxl viewer** on CachyOS with **Ctrl+Shift+R**. Share both devices and select **Voxl Camera** and **Voxl Microphone** in Meet. Confirm video, speech and keyboard input.
@@ -25,15 +25,21 @@ A device can temporarily show “shared connection” if its dedicated connectio
 
 Share your microphone in Voxl, select **Voxl Microphone** in Meet on the Mac and speak for at least five seconds. Look in the running host's logs for `mic clock: interactive=true, precise timer=true`, followed by the wakeup count and longest gap. Check the first four seconds for about 200 wakeups and a longest gap close to 20 ms. Stop sharing in the Voxl toolbar and look for `mic clock: returned to normal scheduling`. Confirm speech quality with another participant. If a process-wide Interactive workaround was already enabled, the measurements include that setting.
 
+## Frame rate
+
+The viewer measures its screen's refresh rate and asks the host for that many frames per second. Moving the window to another screen updates it within about ten seconds. With several viewers, the fastest one decides. **Session settings → Frame rate limit** picks a fixed rate instead and is remembered in that browser.
+
+The host never sends more than its `--framerate`. To let faster screens use their full rate, raise that option to the refresh rate of the host's own display and restart the host. A higher rate costs more CPU. A host cannot show more frames than its display does.
+
 ## Try hardware encoding on the Mac
 
-Build 8 can encode video on the Mac's media engine instead of the CPU. It is experimental and off by default. Without the option below, the host keeps using x264.
+Build 9 can encode video on the Mac's media engine instead of the CPU. It is experimental and off by default. Without the option below, the host keeps using x264.
 
-One upstream tester measured Voxl's own CPU use dropping from [90% to 11% of one core](https://github.com/tembo/voxl/pull/114#issuecomment-7445926223) on a live desktop capped at 30 fps. The load varied, and a second viewer joined the VideoToolbox run. In their [synthetic test](https://github.com/tembo/voxl/pull/37#issuecomment-7439408627) the median frame took about 4 ms longer to encode, and the slowest 1% took about 21 ms instead of 9–10. Those were earlier versions of this code on another Mac. Build 8 has not been measured on yours.
+One upstream tester measured Voxl's own CPU use dropping from [90% to 11% of one core](https://github.com/tembo/voxl/pull/114#issuecomment-7445926223) on a live desktop capped at 30 fps. The load varied, and a second viewer joined the VideoToolbox run. In their [synthetic test](https://github.com/tembo/voxl/pull/37#issuecomment-7439408627) the median frame took about 4 ms longer to encode, and the slowest 1% took about 21 ms instead of 9–10. Those were earlier versions of this code on another Mac. Build 9 has not been measured on yours.
 
 **Turn it on** while you are off calls and have another way into the Mac, such as SSH. The restart disconnects the viewer for a few seconds.
 
-1. If build 8 was installed automatically, download and extract the Mac ZIP first. In the extracted folder on the Mac, run `./voxl --check-encoder`. It tests x264 and the media engine without capturing the screen or needing any permission. Stop if it fails.
+1. If build 9 was installed automatically, download and extract the Mac ZIP first. In the extracted folder on the Mac, run `./voxl --check-encoder`. It tests x264 and the media engine without capturing the screen or needing any permission. Stop if it fails.
 2. Run `./compare-encoders use videotoolbox --service your.launchagent.label`. It changes the option and restarts the host. `./compare-encoders measure` and `./compare-encoders compare` with the same `--service` report the cost on your Mac.
 
 To do step 2 by hand, add the option to the LaunchAgent and load it again. If the agent starts a script, add the option to the `voxl` command in that script instead. Paste each block whole, because the first command of the second one stops the host.
@@ -71,7 +77,7 @@ Automatic updates and rollbacks replace only the executable and extension files.
 
 ## Automatic updates
 
-Enable once on the host after verifying build 8. Use Python 3.10 or newer and a user-owned standalone executable. On Mac, replace both placeholders with the actual executable path and the existing LaunchAgent's Label. The service must already be running.
+Enable once on the host after verifying build 9. Use Python 3.10 or newer and a user-owned standalone executable. On Mac, replace both placeholders with the actual executable path and the existing LaunchAgent's Label. The service must already be running.
 
 ```sh
 python3 ./voxl-update enable --binary "/path/to/voxl" --service "your.launchagent.label"

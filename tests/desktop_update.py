@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 up = runpy.run_path(str(Path(__file__).resolve().parents[1] / "desktop/voxl-update"))
 OLD = "desktop-0.4.1-4"
-NEW = "desktop-0.4.1-8"
+NEW = "desktop-0.4.1-9"
 
 
 class Updates(unittest.TestCase):

@@ -651,6 +651,58 @@ fn convert_dirty_spans(
     take_dirty_spans(rows, h, |y0, y1| cap.convert(buf, y0, y1, threads));
 }
 
+/// Spaces captures at the frame rate the viewers can use, up to the capturer's own.
+struct Pacer {
+    max: u32,
+    rate: u32,
+    last: Option<Instant>,
+    /// When the next frame is due on average, below `max`.
+    due: Option<Instant>,
+}
+
+impl Pacer {
+    fn new(max: u32) -> Self {
+        let max = max.max(1);
+        Pacer {
+            max,
+            rate: max,
+            last: None,
+            due: None,
+        }
+    }
+
+    fn set_rate(&mut self, rate: u32) {
+        self.rate = rate.clamp(1, self.max);
+        self.due = None;
+    }
+
+    fn interval(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.rate as f64)
+    }
+
+    fn interval_ms(&self) -> f64 {
+        self.interval().as_secs_f64() * 1000.0
+    }
+
+    /// How long to hold the next capture back, if at all.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        // Allow slight early capture so source jitter doesn't alias into dropped frames.
+        let after_last = self.last.map(|t| t + self.interval().mul_f64(0.85));
+        let average = self.due.map(|t| t - self.interval().mul_f64(0.15));
+        let at = after_last.max(average)?;
+        at.checked_duration_since(now).filter(|d| !d.is_zero())
+    }
+
+    fn captured(&mut self, now: Instant) {
+        self.last = Some(now);
+        // The capturer delivers up to `max`, so at a lower rate the slack above would let
+        // about 15% too many through. Hold the average to the rate, plus 2% so a source
+        // that runs a touch fast isn't held back a little longer on every frame.
+        self.due = (self.rate < self.max)
+            .then(|| self.due.map_or(now, |due| due.max(now)) + self.interval().div_f64(1.02));
+    }
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
@@ -671,11 +723,8 @@ fn capture_loop(
     #[cfg(target_os = "macos")]
     let mut slot_free = [true, true];
     let mut next_idx = 0usize;
-    let interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
-    // Allow slight early capture so source jitter doesn't alias into dropped frames.
-    let min_interval = interval.mul_f64(0.85);
-    let interval_ms = interval.as_secs_f64() * 1000.0;
-    let mut last_capture = Instant::now() - interval;
+    let mut pacer = Pacer::new(cfg.fps);
+    let mut last_capture = Instant::now();
     let mut last_motion = Instant::now();
     let mut paintover_left = 0u32;
     let mut lost = false;
@@ -779,6 +828,12 @@ fn capture_loop(
             continue;
         }
         rc.update(&hub, &clients);
+        let rate = crate::hub::shared_frame_rate(&clients, cfg.fps.max(1));
+        if rate != pacer.rate {
+            log::info!("sending at most {rate} fps, as the viewers can use");
+            pacer.set_rate(rate);
+        }
+        hub.frame_rate.store(rate, Ordering::Relaxed);
         let want_key = clients
             .iter()
             .any(|c| c.needs_keyframe.load(Ordering::Relaxed));
@@ -809,9 +864,7 @@ fn capture_loop(
             wait_any(&[cap.fd(), hub.waker.waitable()], timeout);
             continue;
         }
-        let since = last_capture.elapsed();
-        if since < min_interval {
-            let rem = min_interval - since;
+        if let Some(rem) = pacer.wait(Instant::now()) {
             wait_any(
                 &[hub.waker.waitable()],
                 (rem.as_micros() as i32 + 999) / 1000,
@@ -828,7 +881,7 @@ fn capture_loop(
                 continue;
             }
         }
-        if !want_key && !flow_ok(&hub, interval_ms) {
+        if !want_key && !flow_ok(&hub, pacer.interval_ms()) {
             hub.stats.flow_blocked.fetch_add(1, Ordering::Relaxed);
             wait_any(&[cap.fd(), hub.waker.waitable()], 4);
             continue;
@@ -999,6 +1052,7 @@ fn capture_loop(
             mb_dirty.take().map(Arc::new)
         };
         last_capture = t0;
+        pacer.captured(t0);
         next_idx = 1 - idx;
         if job_tx
             .send(Job {
@@ -1066,7 +1120,10 @@ struct StripeJob {
     /// A paint-over or refinement pass (`crf` is the paint-over CRF).
     paintover: bool,
     crf: f32,
+    /// Bitrate cap (kbit/s).
     cap: u32,
+    /// Frames per second sent at most now.
+    rate: u32,
     mb_dirty: Option<Arc<Vec<u8>>>,
     mb_cols: usize,
 }
@@ -1327,6 +1384,14 @@ impl HardwareFailures {
     }
 }
 
+/// The bitrate to give x264, which counts `fps` frames a second, so that `rate` frames a
+/// second come to `kbps`.
+fn per_frame_cap(kbps: u32, fps: u32, rate: u32) -> u32 {
+    let scaled = kbps as u64 * fps.max(1) as u64 / rate.clamp(1, fps.max(1)) as u64;
+    // Room for the boost keyframes get, within x264's signed kbit/s.
+    scaled.min(i32::MAX as u64 / 8) as u32
+}
+
 fn stripe_worker(
     i: usize,
     mut s: Stripe,
@@ -1348,6 +1413,18 @@ fn stripe_worker(
     let mut motion = MotionQuality::default();
     let mut info_buf: Vec<u8> = Vec::new();
     while let Ok(job) = rx.recv() {
+        let rate = match job.rate {
+            0 => s.cfg.fps.max(1),
+            r => r,
+        };
+        gov.budget_ms = 1000.0 / rate as f64;
+        // x264 was told --framerate and shares the bitrate out per frame: at a lower rate
+        // each frame may take more of it. A hardware encoder goes by the clock.
+        let cap = if s.enc.is_hardware() {
+            job.cap
+        } else {
+            per_frame_cap(job.cap, s.cfg.fps, rate)
+        };
         let buf = unsafe { &*job.buf.0 };
         let is_motion = !job.force_idr && !job.paintover;
         let crf = if is_motion {
@@ -1358,17 +1435,17 @@ fn stripe_worker(
         if job.force_idr {
             // A keyframe is what a new viewer sees first; don't starve it to the
             // steady-state frame budget (up to ~8 frames' worth at 4x the cap).
-            let boost = job.cap.saturating_mul(4).max(16_000);
+            let boost = cap.saturating_mul(4).max(16_000);
             s.enc
                 .set_rate_buf(job.crf, boost, boost / s.cfg.fps.max(1) * 8);
             s.applied_kbps = 0;
         } else {
             let moved = s.applied_kbps == 0
-                || (job.cap as f64 - s.applied_kbps as f64).abs() > s.applied_kbps as f64 * 0.04;
+                || (cap as f64 - s.applied_kbps as f64).abs() > s.applied_kbps as f64 * 0.04;
             if crf != s.applied_crf || moved {
-                s.enc.set_rate(crf, job.cap);
+                s.enc.set_rate(crf, cap);
                 s.applied_crf = crf;
-                s.applied_kbps = job.cap;
+                s.applied_kbps = cap;
             }
         }
         let planes = frame_planes(buf, s.y);
@@ -1565,6 +1642,7 @@ fn encode_loop(
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
+        let rate = hub.frame_rate.load(Ordering::Relaxed);
         let want_crf = if job.paintover { po_crf } else { crf };
         // Each stripe may use up to twice its area share of the budget; the delay-based
         // controller reins the total in if several stripes move at once.
@@ -1591,6 +1669,7 @@ fn encode_loop(
                     paintover: job.paintover,
                     crf: want_crf,
                     cap,
+                    rate,
                     mb_dirty: job.mb_dirty.clone(),
                     mb_cols,
                 });
@@ -1766,6 +1845,87 @@ fn marker_age(ms: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Captures of a screen changing `source` times a second for ten seconds: how many, and
+    /// the longest a change was held back (ms) before it or a newer one was sent.
+    fn paced(pacer: &mut Pacer, source: f64) -> (usize, f64) {
+        let start = Instant::now();
+        let at = |s: f64| start + Duration::from_secs_f64(s);
+        let (mut sent, mut held, mut free) = (0, 0f64, 0f64);
+        let mut change = 0;
+        while (change as f64) / source < 10.0 {
+            let changed = change as f64 / source;
+            let mut t = changed.max(free);
+            while let Some(rem) = pacer.wait(at(t)) {
+                t += rem.as_secs_f64();
+            }
+            held = held.max((t - changed) * 1000.0);
+            pacer.captured(at(t));
+            (sent, free) = (sent + 1, t);
+            // Only the newest change since then is left to send.
+            change = ((t * source + 1e-6).floor() as usize + 1).max(change + 1);
+        }
+        (sent, held)
+    }
+
+    #[test]
+    fn captures_keep_to_the_rate_viewers_can_use() {
+        for (max, rate, source, want) in [
+            (120, 120, 120.0, 1190..=1201),
+            // Slack for jitter, but no more than about 2% too many.
+            (120, 60, 120.0, 595..=615),
+            (144, 60, 144.0, 595..=615),
+            (144, 120, 144.0, 1190..=1226),
+            (120, 30, 120.0, 298..=308),
+            // A slower source is followed as it is.
+            (120, 60, 24.0, 239..=241),
+            (120, 60, 60.0, 595..=601),
+        ] {
+            let mut pacer = Pacer::new(max);
+            pacer.set_rate(rate);
+            let (sent, _) = paced(&mut pacer, source);
+            assert!(want.contains(&sent), "{max}/{rate} of {source}: {sent}");
+        }
+    }
+
+    #[test]
+    fn a_source_near_the_rate_is_never_held_back() {
+        // A 60 Hz screen's clock and a "60 fps" app's differ a little. Holding frames to an
+        // exact average would add delay on every frame until a whole one is skipped.
+        for source in [59.94, 60.0, 60.05, 60.5] {
+            let mut pacer = Pacer::new(120);
+            pacer.set_rate(60);
+            let (sent, held) = paced(&mut pacer, source);
+            assert!(held < 0.01, "{source}: held {held:.2} ms");
+            assert!(sent as f64 >= source * 10.0 - 2.0, "{source}: {sent}");
+        }
+    }
+
+    #[test]
+    fn a_changed_rate_applies_at_once() {
+        let mut pacer = Pacer::new(120);
+        let now = Instant::now();
+        assert_eq!(pacer.wait(now), None, "the first frame");
+        pacer.captured(now);
+        let ms = |p: &Pacer| p.wait(now).unwrap().as_secs_f64() * 1000.0;
+        assert!((ms(&pacer) - 7.08).abs() < 0.1);
+        pacer.set_rate(30);
+        assert!((ms(&pacer) - 28.3).abs() < 0.1);
+        pacer.captured(now);
+        pacer.set_rate(120);
+        assert!((ms(&pacer) - 7.08).abs() < 0.1);
+        pacer.set_rate(500);
+        assert_eq!(pacer.rate, 120);
+    }
+
+    #[test]
+    fn fewer_frames_share_the_same_bitrate() {
+        assert_eq!(per_frame_cap(8000, 120, 120), 8000);
+        assert_eq!(per_frame_cap(8000, 120, 60), 16000);
+        assert_eq!(per_frame_cap(8000, 60, 144), 8000);
+        assert_eq!(per_frame_cap(8000, 0, 0), 8000);
+        assert!(per_frame_cap(u32::MAX, 240, 1) as u64 * 8 <= i32::MAX as u64);
+    }
 
     const W: usize = 1280;
     const H: usize = 768;

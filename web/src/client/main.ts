@@ -8,6 +8,7 @@ import { createCamera } from './camera';
 import { createClipboard } from './clipboard';
 import { createCursor } from './cursor';
 import { createFiles } from './files';
+import { createFrameRate } from './framerate';
 import { setupKeyboard } from './keyboard';
 import { createMic } from './mic';
 import { setupPointer } from './pointer';
@@ -18,13 +19,13 @@ import { createVideo } from './video';
 import { createZoom } from './zoom';
 
 /**
- * Commands a read-only viewer sends: acks, video and audio on/off, keyframe requests
- * and ping replies. Anything else would act on the desktop (input, clipboard,
+ * Commands a read-only viewer sends: acks, video and audio on/off, its frame rate,
+ * keyframe requests and ping replies. Anything else would act on the desktop (input, clipboard,
  * microphone, camera, resizing). The server accepts only these from read-only viewers too
  * (READ_ONLY_COMMANDS in server.rs), so a page that ignores the hello flag cannot
  * drive the desktop either; this keeps it from sending what would be dropped.
  */
-const READ_ONLY_COMMANDS = new Set(['a', 'v', 'au', 'kf', 'po']);
+const READ_ONLY_COMMANDS = new Set(['a', 'v', 'au', 'fr', 'kf', 'po']);
 
 function blocksInput(app: App, command: string): boolean {
 	return (
@@ -134,6 +135,7 @@ function main() {
 	const mic = createMic(app);
 	const camera = createCamera(app);
 	const resize = createResize(app);
+	const frameRate = createFrameRate(app);
 	const settings = createSettings(app, camera.device, mic, release);
 	mic.setup(false);
 	camera.setup(null);
@@ -189,6 +191,7 @@ function main() {
 				camera.setup(m.camera && !app.readOnly ? m.camera : null);
 				updateDisplays(m.displays);
 				resize.setup(app.readOnly ? undefined : m.resize);
+				frameRate.setup(m.maxFrameRate);
 				settings.connected(m);
 				if (reconnecting) {
 					release();
@@ -206,6 +209,7 @@ function main() {
 					mic.setup(false);
 					camera.setup(null);
 					resize.setup(undefined);
+					frameRate.setup(undefined);
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';
 				}

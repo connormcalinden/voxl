@@ -215,6 +215,7 @@ async fn stats(State(s): State<AppState>) -> Response {
         "keyframes": st.keyframes.load(Ordering::Relaxed),
         "refines": st.refines.load(Ordering::Relaxed),
         "hardware_stripes": s.hub.hardware_stripes.load(Ordering::Relaxed),
+        "frame_rate": s.hub.frame_rate.load(Ordering::Relaxed),
         "target_kbps": s.hub.target_kbps.load(Ordering::Relaxed),
         "damage_events": crate::capture::DAMAGE_EVENTS.load(Ordering::Relaxed),
         "damage_wait_us_total": st.damage_wait_us.load(Ordering::Relaxed),
@@ -417,10 +418,10 @@ fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
     }
 }
 
-/// Commands a --read-only viewer may send: acks, video and audio on/off, keyframe
-/// requests and ping replies. Everything else acts on the desktop (input, clipboard,
+/// Commands a --read-only viewer may send: acks, video and audio on/off, its frame rate,
+/// keyframe requests and ping replies. Everything else acts on the desktop (input, clipboard,
 /// microphone, camera, resizing) and is dropped. The web client keeps the same list.
-const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po"];
+const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "fr", "kf", "po"];
 
 fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collections::VecDeque<u32>) {
     let (cmd, rest) = t.split_once(',').unwrap_or((t, ""));
@@ -502,6 +503,14 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
             s.hub.wake();
         }
+        // fr,n: the most frames per second this viewer can use. The host never sends more
+        // than --framerate, nor fewer than another viewer needs.
+        "fr" => {
+            if let Some(rate) = num::<u32>(&mut it) {
+                c.frame_rate.store(rate, Ordering::Relaxed);
+                s.hub.wake();
+            }
+        }
         "au" => {
             c.audio.store(rest == "1" && s.audio, Ordering::Relaxed);
             s.hub.notify_clients();
@@ -582,6 +591,7 @@ mod tests {
         "c,text",
         "v,1",
         "au,1",
+        "fr,60",
         "mi,1",
         "ca,1",
         "vr",

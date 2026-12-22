@@ -61,6 +61,8 @@ export interface Hello {
 	/** The server's platform: 'linux' (X11) or 'macos'. */
 	os?: string;
 	audio: boolean;
+	/** --framerate. Hosts that send it take `cmd.frameRate`. */
+	maxFrameRate?: number;
 	mic?: boolean;
 	camera?: CameraConfig;
 	stripes?: Stripe[];
@@ -104,6 +106,8 @@ export const cmd = {
 	releaseAll: 'r',
 	clipboard: (text: string) => `c,${text}`,
 	video: (on: boolean) => `v,${on ? 1 : 0}`,
+	/** The most frames per second this viewer can use, up to the host's --framerate. */
+	frameRate: (fps: number) => `fr,${fps}`,
 	audio: (on: boolean) => `au,${on ? 1 : 0}`,
 	mic: (on: boolean) => `mi,${on ? 1 : 0}`,
 	camera: (on: boolean) => `ca,${on ? 1 : 0}`,
