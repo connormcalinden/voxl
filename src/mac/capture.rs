@@ -162,6 +162,7 @@ impl Nv12Frame {
                     uv: &uv_plane[(y / 2) * f.stride_uv..],
                     stride_y: f.stride_y,
                     stride_uv: f.stride_uv,
+                    surface: (y == 0).then_some(f.pb),
                 }
             },
             Nv12Inner::Black(b) => {
@@ -171,6 +172,7 @@ impl Nv12Frame {
                     uv: &b.uv[(y / 2) * stride_uv..],
                     stride_y: b.width,
                     stride_uv,
+                    surface: None,
                 }
             }
         }

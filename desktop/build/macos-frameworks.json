@@ -63,9 +63,11 @@
 		"symbols": [
 			"_CFArrayGetCount",
 			"_CFArrayGetValueAtIndex",
+			"_CFBooleanGetValue",
 			"_CFDataGetBytePtr",
 			"_CFDictionaryCreate",
 			"_CFDictionaryGetValue",
+			"_CFNumberCreate",
 			"_CFNumberGetValue",
 			"_CFRelease",
 			"_CFRetain",
@@ -132,11 +134,16 @@
 		"version": "3225.7.1",
 		"symbols": [
 			"_CMAudioFormatDescriptionGetStreamBasicDescription",
+			"_CMBlockBufferCopyDataBytes",
+			"_CMBlockBufferGetDataLength",
 			"_CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer",
+			"_CMSampleBufferGetDataBuffer",
 			"_CMSampleBufferGetFormatDescription",
 			"_CMSampleBufferGetImageBuffer",
 			"_CMSampleBufferGetSampleAttachmentsArray",
-			"_CMSampleBufferIsValid"
+			"_CMSampleBufferIsValid",
+			"_CMVideoFormatDescriptionGetH264ParameterSetAtIndex",
+			"_kCMSampleAttachmentKey_NotSync"
 		],
 		"tbd": "System/Library/Frameworks/CoreMedia.framework/CoreMedia.tbd"
 	},
@@ -158,9 +165,17 @@
 			"_CVPixelBufferGetHeight",
 			"_CVPixelBufferGetWidth",
 			"_CVPixelBufferLockBaseAddress",
+			"_CVPixelBufferPoolCreatePixelBuffer",
 			"_CVPixelBufferRelease",
 			"_CVPixelBufferRetain",
-			"_CVPixelBufferUnlockBaseAddress"
+			"_CVPixelBufferUnlockBaseAddress",
+			"_kCVImageBufferColorPrimaries_ITU_R_709_2",
+			"_kCVImageBufferTransferFunction_sRGB",
+			"_kCVImageBufferYCbCrMatrix_ITU_R_601_4",
+			"_kCVPixelBufferHeightKey",
+			"_kCVPixelBufferIOSurfacePropertiesKey",
+			"_kCVPixelBufferPixelFormatTypeKey",
+			"_kCVPixelBufferWidthKey"
 		],
 		"tbd": "System/Library/Frameworks/CoreVideo.framework/CoreVideo.tbd"
 	},
@@ -188,6 +203,34 @@
 		"version": "709.0.0",
 		"symbols": [],
 		"tbd": "System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers.tbd"
+	},
+	"/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox": {
+		"version": "1.0.0",
+		"symbols": [
+			"_VTCompressionSessionCompleteFrames",
+			"_VTCompressionSessionCreate",
+			"_VTCompressionSessionEncodeFrame",
+			"_VTCompressionSessionGetPixelBufferPool",
+			"_VTCompressionSessionInvalidate",
+			"_VTCompressionSessionPrepareToEncodeFrames",
+			"_VTSessionSetProperty",
+			"_kVTCompressionPropertyKey_AllowFrameReordering",
+			"_kVTCompressionPropertyKey_AverageBitRate",
+			"_kVTCompressionPropertyKey_ColorPrimaries",
+			"_kVTCompressionPropertyKey_ExpectedFrameRate",
+			"_kVTCompressionPropertyKey_H264EntropyMode",
+			"_kVTCompressionPropertyKey_MaxKeyFrameInterval",
+			"_kVTCompressionPropertyKey_ProfileLevel",
+			"_kVTCompressionPropertyKey_RealTime",
+			"_kVTCompressionPropertyKey_TransferFunction",
+			"_kVTCompressionPropertyKey_YCbCrMatrix",
+			"_kVTEncodeFrameOptionKey_ForceKeyFrame",
+			"_kVTH264EntropyMode_CABAC",
+			"_kVTProfileLevel_H264_High_AutoLevel",
+			"_kVTVideoEncoderSpecification_EnableLowLatencyRateControl",
+			"_kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder"
+		],
+		"tbd": "System/Library/Frameworks/VideoToolbox.framework/VideoToolbox.tbd"
 	},
 	"/usr/lib/libiconv.2.dylib": {
 		"version": "7.0.0",

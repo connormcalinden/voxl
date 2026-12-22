@@ -5,6 +5,8 @@
 //! `tembo voxl`) embed the server the same way.
 
 mod access;
+#[cfg(any(target_os = "macos", test))]
+mod annexb;
 #[cfg(all(target_os = "linux", feature = "pulseaudio"))]
 mod audio;
 #[cfg(target_os = "linux")]
@@ -94,6 +96,22 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> HashMap<String, String>
 fn range_max(v: Option<&String>, default: f64) -> f64 {
     v.and_then(|s| s.rsplit('-').next()?.trim().parse().ok())
         .unwrap_or(default)
+}
+
+/// --encoder: `x264` (the default) or `videotoolbox`, the Mac's media engine.
+fn hardware_encoder(v: Option<&String>) -> bool {
+    match v.map(|s| s.as_str()) {
+        None | Some("x264") => false,
+        Some("videotoolbox") if cfg!(target_os = "macos") => true,
+        Some("videotoolbox") => {
+            log::warn!("--encoder=videotoolbox is macOS only; encoding with x264");
+            false
+        }
+        Some(other) => {
+            log::warn!("unknown --encoder={other}; encoding with x264");
+            false
+        }
+    }
 }
 
 pub(crate) fn truthy(v: Option<&String>, default: bool) -> bool {
@@ -232,6 +250,7 @@ async fn serve(a: HashMap<String, String>) {
         // threads cost ~3x the CPU on desktop content, so this saves 20-55% CPU, but
         // small updates encode a few ms slower on one thread.
         adaptive_threads: truthy(a.get("adaptive-threads"), false),
+        hardware: hardware_encoder(a.get("encoder")),
         coalesce: std::time::Duration::from_micros(range_max(a.get("coalesce-us"), 0.0) as u64),
     };
     let clip = a

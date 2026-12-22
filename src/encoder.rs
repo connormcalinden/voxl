@@ -1,4 +1,5 @@
-//! Thin safe wrapper around libx264 tuned for low-latency desktop streaming.
+//! The H.264 encoder: libx264 tuned for low-latency desktop streaming, or with
+//! `--encoder=videotoolbox` on a Mac, its media engine (`mac::vt`).
 
 #![allow(
     non_camel_case_types,
@@ -30,9 +31,76 @@ pub struct EncoderConfig {
     /// VBV cap in kbit/s (0 = uncapped).
     pub max_kbps: u32,
     pub csp: Csp,
+    /// Encode on the media engine if this machine has one (macOS: VideoToolbox).
+    pub hardware: bool,
 }
 
-pub struct Encoder {
+pub enum Encoder {
+    /// Boxed: x264's parameters are over a kilobyte.
+    X264(Box<X264>),
+    #[cfg(target_os = "macos")]
+    VideoToolbox(crate::mac::vt::Encoder),
+}
+
+impl Encoder {
+    /// A hardware encoder if `cfg.hardware` asks for one and this machine has one,
+    /// otherwise x264.
+    pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        if cfg.hardware {
+            match crate::mac::vt::Encoder::new(cfg) {
+                Ok(e) => return Ok(Encoder::VideoToolbox(e)),
+                Err(e) => log::warn!("VideoToolbox unavailable ({e}); encoding with x264"),
+            }
+        }
+        X264::new(cfg).map(|e| Encoder::X264(Box::new(e)))
+    }
+
+    /// Encodes on the media engine: x264's threads, macroblock hints and per-frame QPs
+    /// don't apply, and a frame may be dropped (no output).
+    pub fn is_hardware(&self) -> bool {
+        !matches!(self, Encoder::X264(_))
+    }
+
+    /// See `X264::set_rate`.
+    pub fn set_rate(&mut self, crf: f32, max_kbps: u32) {
+        match self {
+            Encoder::X264(e) => e.set_rate(crf, max_kbps),
+            #[cfg(target_os = "macos")]
+            Encoder::VideoToolbox(e) => e.set_rate(crf, max_kbps),
+        }
+    }
+
+    /// See `X264::set_rate_buf`.
+    pub fn set_rate_buf(&mut self, crf: f32, max_kbps: u32, buf_kbit: u32) {
+        match self {
+            Encoder::X264(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
+            #[cfg(target_os = "macos")]
+            Encoder::VideoToolbox(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
+        }
+    }
+
+    /// See `X264::encode`. A hardware encoder ignores `qp` and `mb_info`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        p: &Planes,
+        ts_ms: i64,
+        force_idr: bool,
+        qp: Option<i32>,
+        mb_info: Option<&mut [u8]>,
+        header: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<Encoded, String> {
+        match self {
+            Encoder::X264(e) => e.encode(p, ts_ms, force_idr, qp, mb_info, header, out),
+            #[cfg(target_os = "macos")]
+            Encoder::VideoToolbox(e) => e.encode(p, ts_ms, force_idr, header, out),
+        }
+    }
+}
+
+pub struct X264 {
     h: *mut ffi::x264_t,
     param: ffi::x264_param_t,
     pic: ffi::x264_picture_t,
@@ -42,7 +110,7 @@ pub struct Encoder {
     pub height: u32,
 }
 
-unsafe impl Send for Encoder {}
+unsafe impl Send for X264 {}
 
 pub enum Planes<'a> {
     I420 {
@@ -57,10 +125,13 @@ pub enum Planes<'a> {
         uv: &'a [u8],
         stride_y: usize,
         stride_uv: usize,
+        /// The pixel buffer `y` and `uv` start at the top left of, for VideoToolbox.
+        #[cfg(target_os = "macos")]
+        surface: Option<crate::mac::ffi::CVPixelBufferRef>,
     },
 }
 
-impl Encoder {
+impl X264 {
     pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
         unsafe {
             let mut param: ffi::x264_param_t = std::mem::zeroed();
@@ -138,7 +209,7 @@ impl Encoder {
                 Csp::I420 => 3,
                 Csp::Nv12 => 2,
             };
-            Ok(Encoder {
+            Ok(X264 {
                 h,
                 param,
                 pic,
@@ -208,6 +279,7 @@ impl Encoder {
                     uv,
                     stride_y,
                     stride_uv,
+                    ..
                 } => {
                     self.pic.img.plane[0] = y.as_ptr() as *mut u8;
                     self.pic.img.plane[1] = uv.as_ptr() as *mut u8;
@@ -276,7 +348,8 @@ fn vbv_buffer_kbit(max_kbps: u32, fps: u32) -> u32 {
     (max_kbps * 5).div_ceil(4 * fps.max(1))
 }
 
-/// What x264 made of one picture.
+/// What the encoder made of one picture.
+#[derive(Default)]
 pub struct Encoded {
     pub keyframe: bool,
     /// The QP x264 started the frame at, rounded (None if x264 didn't say). VBV may
@@ -287,7 +360,7 @@ pub struct Encoded {
     pub crf_avg: f32,
 }
 
-impl Drop for Encoder {
+impl Drop for X264 {
     fn drop(&mut self) {
         unsafe { ffi::x264_encoder_close(self.h) }
     }
@@ -323,6 +396,7 @@ mod bench {
             crf: 24.0,
             max_kbps: 2000,
             csp: Csp::Nv12,
+            hardware: false,
         })
         .unwrap();
         let planes = Planes::Nv12 {
@@ -330,6 +404,8 @@ mod bench {
             uv: &uv,
             stride_y: sy,
             stride_uv: suv,
+            #[cfg(target_os = "macos")]
+            surface: None,
         };
         let mut out = Vec::new();
         let e = enc
@@ -346,6 +422,8 @@ mod bench {
             uv: &uv[8 * suv..],
             stride_y: sy,
             stride_uv: suv,
+            #[cfg(target_os = "macos")]
+            surface: None,
         };
         let mut enc_stripe = Encoder::new(&EncoderConfig {
             width: w as u32,
@@ -356,6 +434,7 @@ mod bench {
             crf: 24.0,
             max_kbps: 2000,
             csp: Csp::Nv12,
+            hardware: false,
         })
         .unwrap();
         let mut out2 = Vec::new();
@@ -395,6 +474,7 @@ mod bench {
                 crf: 24.0,
                 max_kbps: 30000,
                 csp: Csp::I420,
+                hardware: false,
             })
             .unwrap();
             let mut y = vec![0u8; w * h];

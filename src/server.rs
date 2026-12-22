@@ -214,6 +214,7 @@ async fn stats(State(s): State<AppState>) -> Response {
         "paintovers": st.paintovers.load(Ordering::Relaxed),
         "keyframes": st.keyframes.load(Ordering::Relaxed),
         "refines": st.refines.load(Ordering::Relaxed),
+        "hardware_stripes": s.hub.hardware_stripes.load(Ordering::Relaxed),
         "target_kbps": s.hub.target_kbps.load(Ordering::Relaxed),
         "damage_events": crate::capture::DAMAGE_EVENTS.load(Ordering::Relaxed),
         "damage_wait_us_total": st.damage_wait_us.load(Ordering::Relaxed),
@@ -441,8 +442,10 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                         if let Err(e) = result {
                             log::warn!("display switch: {e}");
                         }
-                        c.needs_keyframe.store(true, Ordering::Relaxed);
                         c.send(Out::Text(s.hub.hello()));
+                        // The hello resets the viewer's decoder: it waits for a keyframe.
+                        c.started.store(false, Ordering::Relaxed);
+                        c.needs_keyframe.store(true, Ordering::Relaxed);
                         s.hub.wake();
                     }
                 }

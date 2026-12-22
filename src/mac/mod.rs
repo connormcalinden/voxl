@@ -17,6 +17,7 @@ pub mod input;
 pub mod mic;
 pub mod screen;
 pub mod stream;
+pub mod vt;
 
 use ffi::*;
 use parking_lot::Mutex;

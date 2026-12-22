@@ -266,6 +266,8 @@ pub struct Hub {
     pub height: AtomicU32,
     /// Encoded stripes as (y, height).
     pub stripes: Mutex<Vec<(u32, u32)>>,
+    /// Stripes encoded on the media engine (--encoder=videotoolbox) rather than by x264.
+    pub hardware_stripes: AtomicU32,
     /// Adaptive bitrate cap applied by the encoder (kbit/s).
     pub target_kbps: AtomicU32,
     /// Last cursor message, replayed to new clients.
@@ -329,6 +331,7 @@ impl Hub {
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             target_kbps: AtomicU32::new(0),
+            hardware_stripes: AtomicU32::new(0),
             stripes: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
             waker: Wake::new().expect("wake"),
@@ -445,6 +448,21 @@ impl Hub {
             c.started.store(false, Ordering::Relaxed);
             c.needs_keyframe.store(true, Ordering::Relaxed);
             c.send(Out::Text(hello.clone()));
+        }
+    }
+
+    /// The keyframe just asked of the encoder didn't come (a hardware encoder may drop a
+    /// frame or fail): viewers still waiting for one need another.
+    pub fn retry_keyframe(&self) {
+        let mut waiting = false;
+        for c in self.video_clients() {
+            if !c.started.load(Ordering::Relaxed) {
+                c.needs_keyframe.store(true, Ordering::Relaxed);
+                waiting = true;
+            }
+        }
+        if waiting {
+            self.wake();
         }
     }
 

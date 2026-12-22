@@ -69,6 +69,8 @@ pub struct VideoConfig {
     pub coalesce: Duration,
     pub stripes: u32,
     pub adaptive_threads: bool,
+    /// Encode on the media engine where there is one (--encoder=videotoolbox on a Mac).
+    pub hardware: bool,
 }
 
 struct Job {
@@ -254,6 +256,7 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
             crf: cfg.crf,
             max_kbps: cfg.max_kbps,
             csp,
+            hardware: cfg.hardware,
         };
         let max_threads = if cfg.adaptive_threads {
             (cfg.threads / layout.len() as u32).max(1)
@@ -270,6 +273,12 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
             applied_crf: -1.0,
         });
     }
+    let hardware = stripes.iter().filter(|s| s.enc.is_hardware()).count();
+    if hardware > 0 {
+        log::info!("encoding {hardware} stripe(s) with VideoToolbox");
+    }
+    hub.hardware_stripes
+        .store(hardware as u32, Ordering::Relaxed);
     *hub.stripes.lock() = layout;
     let hub2 = hub.clone();
     let (crf, po_crf) = (cfg.crf, cfg.paintover_crf);
@@ -1221,13 +1230,32 @@ struct MotionSize {
     crf: f32,
 }
 
+/// Counts a hardware encoder's failures in a row: a frame it couldn't encode, or a
+/// keyframe it was asked for and didn't deliver. A dropped delta frame isn't one, as the
+/// next frame carries its changes.
+#[derive(Default)]
+struct HardwareFailures(u8);
+
+impl HardwareFailures {
+    /// Failures in a row before x264 takes over.
+    const MAX: u8 = 3;
+
+    /// Notes a frame's outcome; true once x264 should take over.
+    fn note(&mut self, failed: bool) -> bool {
+        self.0 = if failed { self.0 + 1 } else { 0 };
+        self.0 >= Self::MAX
+    }
+}
+
 fn stripe_worker(
     i: usize,
     mut s: Stripe,
     rx: mpsc::Receiver<StripeJob>,
     done: mpsc::Sender<StripeResult>,
     debug: bool,
+    hub: Arc<Hub>,
 ) {
+    let mut failures = HardwareFailures::default();
     let mut gov = ThreadGovernor {
         threads: 1,
         ewma_ms: 0.0,
@@ -1267,7 +1295,8 @@ fn stripe_worker(
         let mut out = Vec::new();
         // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
         let stripe_mbs = s.h.div_ceil(16) * job.mb_cols;
-        let (info, changed) = if let Some(d) = job.mb_dirty.as_ref() {
+        let hints = job.mb_dirty.as_ref().filter(|_| !s.enc.is_hardware());
+        let (info, changed) = if let Some(d) = hints {
             let start = (s.y / 16) * job.mb_cols;
             let slice = &d[start..start + stripe_mbs];
             info_buf.clear();
@@ -1299,7 +1328,7 @@ fn stripe_worker(
                 out.len()
             );
         }
-        if s.max_threads > 1 {
+        if s.max_threads > 1 && !s.enc.is_hardware() {
             if let Some(t) = gov.want(
                 te.elapsed().as_secs_f64() * 1000.0,
                 changed as f64,
@@ -1324,6 +1353,32 @@ fn stripe_worker(
                         gov.light_since = None;
                     }
                     Err(e) => log::error!("encoder reopen failed: {e}"),
+                }
+            }
+        }
+        if s.enc.is_hardware()
+            && failures.note(match &r {
+                Ok(e) => job.force_idr && !e.keyframe,
+                Err(_) => true,
+            })
+        {
+            s.cfg.hardware = false;
+            match Encoder::new(&s.cfg) {
+                Ok(e) => {
+                    log::warn!("stripe {i}: VideoToolbox keeps failing; encoding with x264");
+                    s.enc = e;
+                    motion = MotionQuality::default();
+                    s.applied_kbps = 0;
+                    hub.hardware_stripes.fetch_sub(1, Ordering::Relaxed);
+                    // Viewers can't go on from the old encoder's frames.
+                    for c in hub.video_clients() {
+                        c.started.store(false, Ordering::Relaxed);
+                    }
+                    hub.retry_keyframe();
+                }
+                Err(e) => {
+                    log::error!("x264 fallback failed: {e}");
+                    failures = HardwareFailures::default();
                 }
             }
         }
@@ -1390,9 +1445,10 @@ fn encode_loop(
         .map(|(i, s)| {
             let (tx, rx) = mpsc::channel();
             let done = done_tx.clone();
+            let hub = hub.clone();
             let h = std::thread::Builder::new()
                 .name(format!("enc-{i}"))
-                .spawn(move || stripe_worker(i, s, rx, done, debug_stripes))
+                .spawn(move || stripe_worker(i, s, rx, done, debug_stripes, hub))
                 .unwrap();
             (tx, h)
         })
@@ -1467,11 +1523,14 @@ fn encode_loop(
             .enumerate()
             .filter_map(|(i, r)| r.map(|(k, o)| (i, k, o)))
             .collect();
+        let all_key = parts.len() == n && parts.iter().all(|p| p.1);
+        if job.force_idr && !all_key {
+            hub.retry_keyframe();
+        }
         if parts.is_empty() {
             continue;
         }
         let enc_us = t0.elapsed().as_micros() as u64;
-        let all_key = parts.len() == n && parts.iter().all(|p| p.1);
         let total: usize = parts.iter().map(|p| p.2.len()).sum();
         hub.stats.encode_us.fetch_add(enc_us, Ordering::Relaxed);
         hub.stats.encoded.fetch_add(1, Ordering::Relaxed);
@@ -1686,6 +1745,7 @@ mod tests {
                     crf,
                     max_kbps,
                     csp: Csp::I420,
+                    hardware: false,
                 })
                 .unwrap(),
                 motion: MotionQuality::default(),
