@@ -2,11 +2,14 @@
 
 import fcntl
 import hashlib
+import http.server
 import io
 import json
 import runpy
+import subprocess
 import tarfile
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -14,7 +17,7 @@ from unittest.mock import Mock, patch
 
 up = runpy.run_path(str(Path(__file__).resolve().parents[1] / "desktop/voxl-update"))
 OLD = "desktop-0.4.1-4"
-NEW = "desktop-0.4.1-9"
+NEW = "desktop-0.4.1-10"
 
 
 class Updates(unittest.TestCase):
@@ -106,8 +109,76 @@ class Updates(unittest.TestCase):
             self.assertEqual(out.read_bytes(), b"old")
             self.assertFalse((self.root.parent / "unsafe").exists())
 
+    def test_probe_address(self):
+        class Health(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("x-voxl-instance", "id")
+                self.send_header("x-voxl-viewer", "viewer")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *_):
+                pass
+
+        # Like a host started with --addr: nothing answers on 127.0.0.1.
+        with http.server.HTTPServer(("127.0.0.2", 0), Health) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            cfg = {"port": server.server_port}
+            probe = up["probe"]  # setUp replaces only the one the updater calls
+            with self.assertRaises(OSError):
+                probe(cfg)
+            self.assertEqual(probe({**cfg, "addr": "127.0.0.2"}), ("id", "viewer"))
+            server.shutdown()
+
+    def test_same_signature_on_mac(self):
+        """An update macOS would ask permission for again is refused before the restart."""
+        rule = 'identifier "com.connormcalinden.voxl" and certificate root = H"fc47"'
+        for shown in ("designated => ", "# designated => "):
+            calls = []
+
+            def run(*argv, **_):
+                calls.append(argv)
+                return Mock(stdout=shown + rule + "\n")
+
+            with patch.dict(up["keeps_permissions"].__globals__, run=run):
+                up["keeps_permissions"](self.binary, self.candidate)
+            self.assertEqual(calls[1][-3:], ("-R", "=" + rule, self.candidate))
+
+        def refuse(*argv, **_):
+            if "--verify" in argv:
+                raise subprocess.CalledProcessError(3, argv)
+            return Mock(stdout='# designated => cdhash H"00"\n')
+
+        with (
+            patch.dict(up["keeps_permissions"].__globals__, run=refuse),
+            self.assertRaisesRegex(ValueError, "ask for Screen Recording"),
+        ):
+            up["keeps_permissions"](self.binary, self.candidate)
+
+    def test_restore_reloads_a_lost_mac_service(self):
+        lost = subprocess.CalledProcessError(113, "launchctl")
+        for mac in (True, False):
+            steps = Mock()
+            steps.restart.side_effect = lost
+            with patch.dict(
+                up["restore"].__globals__,
+                MAC=mac,
+                restart=steps.restart,
+                reload=steps.reload,
+                ready=steps.ready,
+            ):
+                if mac:
+                    up["restore"](self.cfg, "old")
+                    steps.reload.assert_called_once_with(self.cfg)
+                    steps.ready.assert_called_once_with(self.cfg, "old", None)
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        up["restore"](self.cfg, "old")
+                    steps.reload.assert_not_called()
+
     def test_versions(self):
-        self.assertGreater(up["version"]("desktop-0.4.1-10"), up["version"](NEW))
+        self.assertGreater(up["version"](NEW), up["version"]("desktop-0.4.1-9"))
         with self.assertRaises(ValueError):
             up["version"]("desktop-0.4.1-10-rc")
 

@@ -6,19 +6,25 @@
 Needs podman, rustup's stable toolchain with the two apple-darwin targets, clang, lld,
 llvm, npm and voxl's Linux libraries. Downloads are pinned and kept, with the results, in
 ~/.cache/voxl-build (or VOXL_BUILD). Nothing is installed or published.
+
+The package step signs the Mac build with the private key of signing-cert.pem, which is not
+in the repository: ~/.config/voxl-signing/key.pem, or VOXL_SIGNING_KEY.
 """
 
 import concurrent.futures
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -41,6 +47,14 @@ OPUS = {
     "arm64": "9b159efdfe3b5a31e5f4db9bac8cf40054ac301c508215f7db13cfc6ca661a66",
     "x86_64": "0849d017c155c55ea1fb01b6156ff5dc77f2a2d7fec84592a099c32f6db9eef1",
 }
+
+# macOS keeps Screen Recording and Accessibility for the program that was approved, and knows
+# it by this identifier and certificate. Changing either asks everyone for both again.
+IDENTIFIER = "com.connormcalinden.voxl"
+CERT = HERE / "signing-cert.pem"
+KEY = Path(os.environ.get("VOXL_SIGNING_KEY", Path.home() / ".config/voxl-signing/key.pem"))
+RCODESIGN = "0.29.0"
+RCODESIGN_SHA256 = "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002"
 
 
 def run(*argv, **kw):
@@ -218,8 +232,90 @@ def check_mac(binary, arch):
     print(f"mac {arch}: signature ok, only system libraries and known symbols")
 
 
-def check_signature(data):
-    """The ad-hoc code signature's page hashes; the Mac refuses a binary that fails them."""
+def rcodesign():
+    name = f"apple-codesign-{RCODESIGN}-x86_64-unknown-linux-musl"
+    path = OUT / name / "rcodesign"
+    if not path.exists():
+        url = "https://github.com/indygreg/apple-platform-rs/releases/download"
+        with urllib.request.urlopen(
+            f"{url}/apple-codesign/{RCODESIGN}/{name}.tar.gz", timeout=60
+        ) as r:
+            data = r.read()
+        if sha256(data) != RCODESIGN_SHA256:
+            raise SystemExit("rcodesign: checksum mismatch")
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            program = t.extractfile(f"{name}/rcodesign").read()
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(program)
+        path.chmod(0o755)
+    return path
+
+
+def cert_sha1():
+    return hashlib.sha1(ssl.PEM_cert_to_DER_cert(CERT.read_text())).hexdigest()
+
+
+def check_key():
+    if not KEY.exists():
+        raise SystemExit(
+            f"no signing key at {KEY}: macOS would ask for Screen Recording and Accessibility "
+            "again after installing this build. Restore the key from its backup."
+        )
+    if KEY.stat().st_mode & 0o077:
+        raise SystemExit(f"other users can read {KEY}: chmod 600 it")
+    if cert_sha1() not in (REPO / "desktop/check-mac").read_text():
+        raise SystemExit("check-mac expects another certificate than signing-cert.pem")
+
+
+def sign(binary):
+    # No time stamp: that needs Apple's server, and the certificate lasts until 2046.
+    run(
+        rcodesign(), "sign", "--pem-file", KEY, "--pem-file", CERT, "--timestamp-url", "none",
+        "--binary-identifier", IDENTIFIER, binary, stdout=subprocess.DEVNULL,
+    )  # fmt: skip
+    check_signed(binary.read_bytes())
+
+
+def check_signed(data):
+    """Both architectures of the packaged Mac binary: page hashes, the requirement macOS
+    remembers, and that the signature was made with the certificate's key."""
+    # `identifier "..." and certificate root = H"..."`, compiled. The root is the
+    # certificate itself, as it is self-signed.
+    name = IDENTIFIER.encode()
+    rule = struct.pack(">4I", 1, 6, 2, len(name)) + name + bytes(-len(name) % 4)
+    rule += struct.pack(">IiI", 4, -1, 20) + bytes.fromhex(cert_sha1())
+    rule = struct.pack(">2I", 0xFADE0C00, len(rule) + 8) + rule
+    want = struct.pack(">5I", 0xFADE0C01, len(rule) + 20, 1, 3, 20) + rule
+    magic, count = struct.unpack_from(">2I", data)
+    if (magic, count) != (0xCAFEBABE, len(RUST)):
+        raise SystemExit("not a universal binary")
+    for i in range(count):
+        _, _, start, size, _ = struct.unpack_from(">5I", data, 8 + 20 * i)
+        blobs = check_signature(data[start : start + size], adhoc=False)
+        if set(blobs) != {0, 2, 0x10000} or blobs[2] != want:
+            raise SystemExit("the signature has another identity; macOS would ask again")
+        directory = blobs[0]
+        hashes = struct.unpack_from(">I", directory, 16)[0]
+        if directory[hashes - 64 : hashes - 32] != hashlib.sha256(want).digest():
+            raise SystemExit("the code directory doesn't cover the requirement")
+        ident = struct.unpack_from(">I", directory, 20)[0]
+        if directory[ident : directory.index(0, ident)] != name:
+            raise SystemExit("wrong identifier")
+        with tempfile.TemporaryDirectory() as temp:
+            cms, content = Path(temp, "cms"), Path(temp, "directory")
+            cms.write_bytes(blobs[0x10000][8:])
+            content.write_bytes(directory)
+            run(
+                "openssl", "cms", "-verify", "-binary", "-inform", "DER", "-in", cms,
+                "-content", content, "-CAfile", CERT, "-purpose", "any", "-out", os.devnull,
+                stderr=subprocess.DEVNULL,
+            )  # fmt: skip
+    print("mac: both architectures are signed with", CERT.name)
+
+
+def check_signature(data, adhoc=True):
+    """The code signature's page hashes; the Mac refuses a binary that fails them. The
+    linker signs ad hoc, without a certificate. Returns the signature's parts by slot."""
     pos = 32
     for _ in range(struct.unpack_from("<I", data, 16)[0]):
         cmd, size = struct.unpack_from("<II", data, pos)
@@ -230,14 +326,20 @@ def check_signature(data):
     else:
         raise SystemExit("missing code signature")
     magic, total, n = struct.unpack_from(">III", data, off)
-    slot, start = struct.unpack_from(">II", data, off + 12)
-    if (magic, n, slot) != (0xFADE0CC0, 1, 0) or total > length:
+    if magic != 0xFADE0CC0 or total > length:
         raise SystemExit("bad code signature")
-    blob = data[off + start : off + total]
+    blobs = {}
+    for i in range(n):
+        slot, start = struct.unpack_from(">II", data, off + 12 + 8 * i)
+        size = struct.unpack_from(">I", data, off + start + 4)[0]
+        blobs[slot] = data[off + start : off + start + size]
+    if 0 not in blobs or (adhoc and n != 1):
+        raise SystemExit("bad code signature")
+    blob = blobs[0]
     fields = struct.unpack_from(">9I4B", blob)
     magic, _, _, flags, hashes, _, _, count, limit, hsize, htype, _, shift = fields
     page = 1 << shift
-    if magic != 0xFADE0C02 or not flags & 2 or (hsize, htype, limit) != (32, 2, off):
+    if magic != 0xFADE0C02 or bool(flags & 2) != adhoc or (hsize, htype, limit) != (32, 2, off):
         raise SystemExit("bad code directory")
     if count != (limit + page - 1) // page:
         raise SystemExit("bad code directory length")
@@ -245,6 +347,7 @@ def check_signature(data):
         want = blob[hashes + i * 32 : hashes + i * 32 + 32]
         if hashlib.sha256(data[i * page : min((i + 1) * page, limit)]).digest() != want:
             raise SystemExit("code signature doesn't match the binary")
+    return blobs
 
 
 def package():
@@ -257,6 +360,7 @@ def package():
         if system == "macos":
             slices = [OUT / f"target-{a}" / RUST[a] / "release/voxl" for a in RUST]
             run("llvm-lipo", "-create", *slices, "-output", folder / "voxl")
+            sign(folder / "voxl")
         else:
             slices = [OUT / "target-linux/release/voxl"]
             shutil.copy2(slices[0], folder)
@@ -301,6 +405,8 @@ def main():
     steps = sys.argv[1:] or ["codecs", "linux", "mac", "package"]
     if set(steps) - {"codecs", "linux", "mac", "package"}:
         raise SystemExit(__doc__)
+    if "package" in steps:
+        check_key()  # before the long part
     OUT.mkdir(parents=True, exist_ok=True)
     lock = open(OUT / "lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)  # one build at a time shares this folder

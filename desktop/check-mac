@@ -3,7 +3,12 @@
 set -eu
 cd "$(dirname "$0")"
 if [ "$(uname -s)" != Darwin ]; then echo "Run this check on your Mac." >&2; exit 1; fi
-/usr/bin/codesign --verify --all-architectures ./voxl
+# macOS keeps Screen Recording and Accessibility for this identity (build/signing-cert.pem).
+/usr/bin/codesign --verify --all-architectures \
+  -R '=identifier "com.connormcalinden.voxl" and certificate leaf = H"fc470eeaebaee35647bfa3500dacaee5002642ac"' ./voxl || {
+  echo "This voxl isn't signed with the release certificate. Don't install it." >&2
+  exit 1
+}
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 export HOME="$temp"
