@@ -27,7 +27,7 @@ Share your microphone in Voxl, select **Voxl Microphone** in Meet on the Mac and
 
 ## Mac permissions
 
-macOS remembers which program you allowed to record the screen and control the Mac. Builds 1 to 9 had no certificate, so macOS knew them only by their exact contents and treated every update as a new program. Build 10 and later carry the same certificate and identifier. After you approve one of them, macOS should recognize the next one at the same path.
+macOS remembers which program you allowed to record the screen and control the Mac. Builds 1 to 9 had no certificate, so macOS knew them only by their exact contents and treated every update as a new program. Build 10 and later carry the same certificate and identifier. After you approve one of them, macOS recognizes the next one at the same path. This was tested on macOS 26.5 by swapping two different builds without touching the switches.
 
 **Approve it once, before you stop the old host.** This works while you are connected through the old host.
 
@@ -50,7 +50,7 @@ macOS remembers which program you allowed to record the screen and control the M
    launchctl kickstart gui/$UID/voxl-check
    ```
 
-3. In System Settings → Privacy & Security, turn on voxl under **Screen Recording** and **Accessibility**. If the list already shows a voxl that is on, that can be the old one. Leave it, and look for the second.
+3. In System Settings → Privacy & Security, turn on voxl under **Screen Recording** and **Accessibility**. Right-click an entry and choose **Show in Finder** to see which file it belongs to. Leave the running host's entry on. If the new path already has an entry, an older build was once approved there: its switch looks on but does not count for the new file, and switching it off and on does not help. Select that entry, remove it with **−**, then add the file again with **+** (press ⌘⇧G to enter the path).
 4. Run `launchctl kickstart -k gui/$UID/voxl-check` and look at the end of `/tmp/voxl-check.log`. The last start should say `capturing display` and not mention a missing permission. Then run `launchctl bootout gui/$UID/voxl-check` and delete both files. The log contains a sign-in link.
 5. Change the path in the LaunchAgent, or in the script it starts, and restart the service. To go back, restore the old path. The old build keeps its own approval.
 
