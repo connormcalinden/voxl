@@ -1,7 +1,7 @@
 //! Cursor shape tracking and two-way CLIPBOARD sync on a dedicated X connection.
 //! The X11 backend of desktop.rs.
 
-use crate::desktop::{hash, publish, ClipContent, ClipboardMode};
+use crate::desktop::{publish, ClipContent, ClipboardMode};
 use crate::hub::Hub;
 use nix::fcntl::OFlag;
 use nix::poll::{poll, PollFd, PollFlags};
@@ -116,17 +116,16 @@ pub fn spawn(
             let mut owned: Option<ClipContent> = None;
             // INCR transfer in progress: (target being fetched, bytes so far).
             let mut incr: Option<(u32, Vec<u8>)> = None;
-            let mut last_image: Option<u64> = None;
             send_cursor(&conn, &hub);
             loop {
                 let mut drain = [0u8; 64];
                 while matches!(read(&wake_r, &mut drain), Ok(n) if n > 0) {}
                 while let Ok((content, done)) = rx.try_recv() {
                     if mode.to_server {
-                        match &content {
-                            ClipContent::Text(t) => *hub.last_clipboard.lock() = Some(t.clone()),
-                            ClipContent::Image(png) => last_image = Some(hash(png)),
-                        }
+                        hub.paste_echo.note(match &content {
+                            ClipContent::Text(t) => t.as_bytes(),
+                            ClipContent::Image(png) => png,
+                        });
                         owned = Some(content);
                         let _ = conn.set_selection_owner(win, atoms.clipboard, x11rb::CURRENT_TIME);
                         // Round trip: ownership is in effect once this returns.
@@ -197,7 +196,7 @@ pub fn spawn(
                             } else if r.type_ == atoms.incr {
                                 incr = Some((e.target, Vec::new()));
                             } else {
-                                publish(&hub, e.target == atoms.png, r.value, &mut last_image);
+                                publish(&hub, e.target == atoms.png, r.value);
                             }
                             let _ = conn.flush();
                         }
@@ -213,7 +212,7 @@ pub fn spawn(
                         {
                             if r.value.is_empty() {
                                 let (target, data) = incr.take().unwrap();
-                                publish(&hub, target == atoms.png, data, &mut last_image);
+                                publish(&hub, target == atoms.png, data);
                             } else {
                                 incr.as_mut().unwrap().1.extend_from_slice(&r.value);
                             }

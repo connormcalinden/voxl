@@ -1,6 +1,8 @@
 // Dynamic resolution: ask the server for a desktop that matches this window, so it
-// is shown 1:1 instead of being scaled down. Sent on connect and, debounced, when
-// the window changes size (sidebar drags, fullscreen, rotating a tablet).
+// is shown 1:1 instead of being scaled down. Sent on connect, debounced when the
+// window changes size (sidebar drags, fullscreen, rotating a tablet), and when the
+// window gets focus or is shown again: with several viewers open, the one in use
+// sets the size and the others show the desktop scaled.
 import { cmd } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
@@ -35,11 +37,27 @@ export function createResize(app: App) {
 
 	/** From each hello: whether the server resizes (and at what scale). */
 	function setup(cfg: { scale: number } | undefined) {
-		scale = cfg?.scale ?? 0;
+		const s = cfg?.scale ?? 0;
+		// Each resize restarts the stream with a new hello to every viewer. Asking again
+		// on each would make two windows of different sizes take turns forever, so only
+		// a new connection (a disconnect clears the scale) or a new scale asks again;
+		// otherwise claim() does.
+		if (s !== scale) last = '';
+		scale = s;
 		el('scale-row').hidden = !scale || override > 0;
+		send();
+	}
+
+	/** Ask for this window's size again, even if it was asked for before. */
+	function claim() {
 		last = '';
 		send();
 	}
+
+	window.addEventListener('focus', claim);
+	document.addEventListener('visibilitychange', () => {
+		if (!document.hidden) claim();
+	});
 
 	window.addEventListener('resize', () => {
 		clearTimeout(timer);

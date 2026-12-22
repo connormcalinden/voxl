@@ -44,8 +44,7 @@ impl ClipboardHandle {
 }
 
 /// Starts cursor tracking and clipboard sync. Desktop clipboard changes go to clients
-/// as `{"t":"clip","d":text}` (remembered in `hub.last_clipboard`) or a 0x04 + PNG
-/// message; cursor shapes as `publish_cursor` messages.
+/// as `{"t":"clip","d":text}` or a 0x04 + PNG message; cursor shapes as `publish_cursor` messages.
 pub fn spawn(
     backend: &Backend,
     hub: Arc<Hub>,
@@ -65,26 +64,16 @@ pub fn spawn(
 /// Largest image moved through the clipboard (X requests are capped near 16 MiB).
 pub const MAX_IMAGE: usize = 15 << 20;
 
-pub fn hash(data: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    data.hash(&mut h);
-    h.finish()
-}
-
-/// Sends a new desktop selection to clients: text as `{"t":"clip","d":...}` unless it
-/// equals `hub.last_clipboard`, a PNG (`png`) as 0x04 + bytes unless its hash is
-/// `last_image`.
-pub fn publish(hub: &Hub, png: bool, data: Vec<u8>, last_image: &mut Option<u64>) {
+/// Sends a new desktop selection to clients: text as `{"t":"clip","d":...}`, a PNG
+/// (`png`) as 0x04 + bytes. A viewer's own paste coming straight back is skipped.
+pub fn publish(hub: &Hub, png: bool, data: Vec<u8>) {
+    if data.is_empty() || hub.paste_echo.is_echo(&data) {
+        return;
+    }
     if png {
-        if data.is_empty() || data.len() > MAX_IMAGE {
+        if data.len() > MAX_IMAGE {
             return;
         }
-        let h = hash(&data);
-        if *last_image == Some(h) {
-            return;
-        }
-        *last_image = Some(h);
         let mut msg = Vec::with_capacity(data.len() + 1);
         msg.push(0x04);
         msg.extend_from_slice(&data);
@@ -95,16 +84,6 @@ pub fn publish(hub: &Hub, png: bool, data: Vec<u8>, last_image: &mut Option<u64>
     let Ok(text) = String::from_utf8(data) else {
         return;
     };
-    if text.is_empty() {
-        return;
-    }
-    {
-        let mut last = hub.last_clipboard.lock();
-        if last.as_deref() == Some(text.as_str()) {
-            return;
-        }
-        *last = Some(text.clone());
-    }
     let msg = serde_json::json!({"t": "clip", "d": text}).to_string();
     hub.broadcast(|| Out::Text(msg.clone()));
 }

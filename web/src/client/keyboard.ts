@@ -176,8 +176,12 @@ export function setupKeyboard(
 			isMac &&
 			e.metaKey &&
 			!/^(Shift|Control|Alt|Meta|OS|CapsLock)/.test(e.code);
-		const key = shortcutKey(e);
-		if (accel && !e.altKey && (key === 'v' || key === 'V') && !e.repeat) {
+		const letter = shortcutKey(e).toLowerCase();
+		// Copy and cut, with Command or Control on any host (Control+Shift+C in terminals).
+		const copyKey = letter === 'c' || letter === 'x';
+		if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.repeat && copyKey)
+			clipboard.expectCopy();
+		if (accel && !e.altKey && letter === 'v' && !e.repeat) {
 			// Let the browser deliver a paste event to the hidden textarea first, so the
 			// remote clipboard holds the local contents before the shortcut lands.
 			pendingPaste = {
@@ -235,7 +239,6 @@ export function setupKeyboard(
 		const dt = e.clipboardData;
 		const text = dt?.getData('text/plain');
 		if (text) {
-			clipboard.noteLocal(text);
 			send(cmd.clipboard(text));
 			flushPaste();
 			return;

@@ -20,7 +20,7 @@
 //! tells them from other apps' (X11 compares the owner window). When voxl exits, the
 //! compositor drops its selection with the connection, so no paste waits on it.
 
-use crate::desktop::{hash, publish, ClipContent, ClipboardMode, MAX_IMAGE};
+use crate::desktop::{publish, ClipContent, ClipboardMode, MAX_IMAGE};
 use crate::hub::Hub;
 use bytes::Bytes;
 use nix::errno::Errno;
@@ -46,6 +46,9 @@ use wayland_protocols::ext::data_control::v1::client::{
 const MAX_TEXT: usize = 32 << 20;
 /// Offered with voxl's own selections, so the watcher skips them.
 const MARKER: &str = "application/x-voxl-clipboard";
+/// On Klipper's offer when it puts the last copy back because the app that owned it
+/// closed. Nobody copied anything: a viewer may have copied something newer since.
+const KLIPPER_RESTORE: &str = "application/x-kde-onlyReplaceEmpty";
 /// What text from viewers is offered as (wl-copy's list): Wayland apps ask for the
 /// first two, XWayland's bridge and some toolkits for the X names.
 const TEXT_TYPES: [&str; 5] = [
@@ -127,7 +130,6 @@ struct State {
     source: Option<ExtDataControlSourceV1>,
     reading: Option<Reading>,
     writes: Vec<Writing>,
-    last_image: Option<u64>,
     /// Set when the compositor ends the data device.
     finished: bool,
 }
@@ -167,7 +169,6 @@ pub fn spawn(hub: Arc<Hub>, mode: ClipboardMode) -> Result<ClipboardHandle, Stri
         source: None,
         reading: None,
         writes: Vec::new(),
-        last_image: None,
         finished: false,
     };
     // Takes the initial selection event, and fails here if data control is refused.
@@ -320,11 +321,11 @@ impl State {
         };
         let (types, data): (&[&str], Bytes) = match content {
             ClipContent::Text(t) => {
-                *self.hub.last_clipboard.lock() = Some(t.clone());
+                self.hub.paste_echo.note(t.as_bytes());
                 (&TEXT_TYPES, Bytes::from(t.into_bytes()))
             }
             ClipContent::Image(png) => {
-                self.last_image = Some(hash(&png));
+                self.hub.paste_echo.note(&png);
                 (&["image/png"], Bytes::from(png))
             }
         };
@@ -355,7 +356,10 @@ impl State {
             .data::<OfferData>()
             .map(|d| d.0.lock().clone())
             .unwrap_or_default();
-        if self.to_client && !self.initial && !types.iter().any(|t| t == MARKER) {
+        if self.to_client
+            && !self.initial
+            && !types.iter().any(|t| t == MARKER || t == KLIPPER_RESTORE)
+        {
             if let Some((mime, png)) = choose(&types) {
                 self.receive(&o, mime, png);
             }
@@ -390,7 +394,7 @@ impl State {
             match read(&r.fd, &mut chunk) {
                 Ok(0) => {
                     let r = self.reading.take().unwrap();
-                    publish(&self.hub, r.png, r.buf, &mut self.last_image);
+                    publish(&self.hub, r.png, r.buf);
                     return;
                 }
                 Ok(n) => {
@@ -685,8 +689,9 @@ mod tests {
             msg,
             serde_json::json!({"t": "clip", "d": "voxltest desktop text"})
         );
-        // The same text again isn't resent.
+        // The same text copied again is sent again: the viewer's own clipboard may hold
+        // something else by then.
         copy(&["voxltest desktop text"]);
-        assert!(drain(500).is_empty());
+        assert_eq!(drain(500).len(), 1);
     }
 }
