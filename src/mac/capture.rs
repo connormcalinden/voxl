@@ -35,6 +35,9 @@ const RESUME_WAIT: Duration = Duration::from_secs(1);
 /// (for instance while the display is asleep or locked).
 const RETRY_BASE: Duration = Duration::from_millis(500);
 const RETRY_MAX: Duration = Duration::from_secs(5);
+/// How long the picture may stay out of date after a frame that couldn't be read,
+/// before capture is set up again to get a whole one.
+const LOST_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Band {
@@ -215,6 +218,8 @@ pub struct Capturer {
     retry_delay: Duration,
     last_check: Instant,
     rebuild: bool,
+    /// Since when `current` lacks changes whose frame couldn't be read.
+    lost: Option<Instant>,
 }
 
 /// 16x16 macroblock diff between two locked NV12 frames of size `w`x`h`, coalescing
@@ -429,6 +434,7 @@ impl Capturer {
             retry_delay: RETRY_BASE,
             last_check: Instant::now(),
             rebuild: false,
+            lost: None,
         };
         // The stream opens with a full frame; have it before anything is encoded.
         let t = Instant::now();
@@ -563,6 +569,10 @@ impl Capturer {
         if let Some(mut f) = frame {
             if self.stale.is_none() {
                 self.next = Some(f);
+                if self.lost.is_some() {
+                    // The damage of the unreadable frame is spent; this one covers it.
+                    rects = vec![(0, 0, self.width, self.height)];
+                }
             } else {
                 // Startup and resume require readable pixels before /wait or a
                 // screenshot can treat the display as current. A later complete
@@ -648,6 +658,10 @@ impl Capturer {
             f.lock();
             if f.matches(self.width as usize, self.height as usize) {
                 self.current = Some(Arc::new(f));
+                self.lost = None;
+            } else {
+                log::warn!("a screen frame could not be read");
+                self.lost.get_or_insert_with(Instant::now);
             }
         }
     }
@@ -717,7 +731,12 @@ impl Capturer {
 
     /// The display changed or the stream ended: capture must be set up again.
     pub fn needs_rebuild(&self) -> bool {
+        // A still screen sends no other frame to make up for one that was lost.
+        let outdated = self.stream.is_some()
+            && self.stale.is_none()
+            && self.lost.is_some_and(|t| t.elapsed() >= LOST_WAIT);
         self.rebuild
+            || outdated
             || self
                 .stream
                 .as_ref()

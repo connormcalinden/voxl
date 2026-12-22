@@ -92,6 +92,9 @@ impl Relay {
                 let mut due = Instant::now();
                 #[cfg(target_os = "macos")]
                 let mut clock = None;
+                // Nobody listened until now, whether or not this thread got to park:
+                // a listener may be there before its first pass.
+                let mut idle = true;
                 loop {
                     if audio.receiver_count() == 0 {
                         #[cfg(target_os = "macos")]
@@ -104,9 +107,12 @@ impl Relay {
                             cv.wait(&mut g);
                         }
                         drop(g);
+                        idle = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut idle) {
                         crate::mic::clear(&queue);
                         due = Instant::now();
-                        continue;
                     }
                     #[cfg(target_os = "macos")]
                     {
@@ -442,7 +448,8 @@ mod tests {
             mic.send(crate::mic::MicMsg::Pcm(1, Bytes::from(stale_pcm.clone())))
                 .unwrap();
         }
-        std::thread::sleep(Duration::from_millis(40));
+        // Long enough for the decoder to queue it all on a busy machine.
+        std::thread::sleep(Duration::from_millis(200));
 
         // Subscribing wakes mic-out and clears the stale pre-subscription backlog so
         // the first frame emitted is silence rather than 120 ms old audio.

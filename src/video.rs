@@ -766,6 +766,8 @@ fn capture_loop(
                 pending_rows[1].fill(true);
             }
             cap.damaged = true;
+            // Damage from while nobody watched says nothing about this frame's latency.
+            cap.damaged_at = None;
             full_next = true;
         }
         let paintover_due = paintover_left > 0
