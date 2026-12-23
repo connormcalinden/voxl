@@ -580,6 +580,9 @@ mod tests {
     use objc2_app_kit::NSAttributedStringAttachmentConveniences as _;
     use objc2_foundation::{NSFileWrapper, NSMutableAttributedString};
 
+    /// AppKit's text and pasteboards are used by one thread at a time, as in voxl itself.
+    static APPKIT: Mutex<()> = Mutex::new(());
+
     /// A pasteboard of the test's own; the user's stays as it is.
     fn pasteboard(kind: &str, data: &NSData) -> Retained<NSPasteboard> {
         let pb = NSPasteboard::pasteboardWithUniqueName();
@@ -622,6 +625,7 @@ mod tests {
 
     #[test]
     fn reads_a_picture_that_is_only_in_rich_text() {
+        let _one = APPKIT.lock();
         let file =
             NSFileWrapper::initRegularFileWithContents(NSFileWrapper::alloc(), &picture(40, 20));
         file.setPreferredFilename(Some(&NSString::from_str("a.png")));
@@ -690,6 +694,7 @@ mod tests {
 
     #[test]
     fn sends_text_and_pictures_together() {
+        let _one = APPKIT.lock();
         let bold = NSFont::boldSystemFontOfSize(13.0);
         let link = NSURL::URLWithString(&NSString::from_str("https://example.com/")).unwrap();
         let data = rtfd(&[
@@ -720,6 +725,7 @@ mod tests {
 
     #[test]
     fn sends_more_than_a_picture_only_if_there_is_more() {
+        let _one = APPKIT.lock();
         let one = pasteboard(RTFD, &rtfd(&[attach("a.png", &picture(40, 20))]));
         assert!(rich_copy(&one, "").is_none());
         let two = pasteboard(
@@ -739,6 +745,7 @@ mod tests {
 
     #[test]
     fn makes_large_pictures_small_enough_to_go_together() {
+        let _one = APPKIT.lock();
         let (w, h) = (2000, 1500);
         let noise = NSData::with_bytes(&encode_png(&noise(w, h), w, h).unwrap());
         let parts: Vec<_> = (0..3)
@@ -755,6 +762,7 @@ mod tests {
 
     #[test]
     fn turns_a_photo_the_way_its_camera_was_held() {
+        let _one = APPKIT.lock();
         let rep = NSBitmapImageRep::imageRepWithData(&picture(40, 20)).unwrap();
         let jpeg = unsafe {
             rep.representationUsingType_properties(
@@ -773,6 +781,7 @@ mod tests {
 
     #[test]
     fn shrinks_a_picture_that_is_too_large() {
+        let _one = APPKIT.lock();
         let (w, h) = (2600, 2000);
         let pb = pasteboard(
             "public.png",
