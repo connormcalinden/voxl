@@ -597,12 +597,35 @@ mod tests {
     use objc2_app_kit::NSAttributedStringAttachmentConveniences as _;
     use objc2_foundation::{NSFileWrapper, NSMutableAttributedString};
 
-    /// A pasteboard of the test's own; the user's stays as it is.
-    fn pasteboard(kind: &str, data: &NSData) -> Retained<NSPasteboard> {
-        let pb = NSPasteboard::pasteboardWithUniqueName();
-        pb.clearContents();
-        assert!(pb.setData_forType(Some(data), &NSString::from_str(kind)));
-        pb
+    /// A pasteboard of the test's own; the user's stays as it is. Named after the process,
+    /// so test runs side by side can't share one.
+    struct Board(Retained<NSPasteboard>);
+
+    impl std::ops::Deref for Board {
+        type Target = NSPasteboard;
+        fn deref(&self) -> &NSPasteboard {
+            &self.0
+        }
+    }
+
+    impl Drop for Board {
+        fn drop(&mut self) {
+            let _: () = unsafe { objc2::msg_send![&*self.0, releaseGlobally] };
+        }
+    }
+
+    fn pasteboard(kind: &str, data: &NSData) -> Board {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("voxl-test-{}-{n}", std::process::id());
+        let pb = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+        let count = pb.clearContents();
+        assert!(
+            pb.setData_forType(Some(data), &NSString::from_str(kind)),
+            "{name}: change count {count}, now {}",
+            pb.changeCount()
+        );
+        Board(pb)
     }
 
     fn size(png: &[u8]) -> (u32, u32) {
