@@ -218,6 +218,7 @@ function main() {
 					app.desk.w = app.desk.h = 0;
 					release();
 					cursor.reset();
+					clipboard.desktopChanged();
 					settings.disconnected();
 					mic.setup(false);
 					camera.setup(null);
@@ -236,6 +237,12 @@ function main() {
 				break;
 			case 'clipImage':
 				clipboard.onRemoteImage(m.buf);
+				break;
+			case 'clipTaken':
+				clipboard.desktopChanged();
+				break;
+			case 'clipRich':
+				clipboard.onRemoteRich(m.buf);
 				break;
 			case 'mic':
 				if (!m.on && mic.live) mic.stop();

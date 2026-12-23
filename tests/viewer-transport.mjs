@@ -295,6 +295,19 @@ function testTransport() {
 	upload[0] = 0x04;
 	assert.deepEqual(new Uint8Array(images[0].buf), upload);
 
+	// Copied text with pictures travels the same way and keeps its own type.
+	for (const [i, part] of parts.entries()) {
+		part[0] = i === parts.length - 1 ? 0x08 : 0x05;
+		socket.receive(part.buffer);
+	}
+	upload[0] = 0x08;
+	const rich = received.at(-1);
+	assert.equal(rich.t, 'clipRich');
+	assert.deepEqual(new Uint8Array(rich.buf), upload);
+	socket.receive(new Uint8Array([8, 1, 2]).buffer);
+	assert.equal(received.at(-1).t, 'clipRich');
+	assert.equal(received.at(-1).buf.byteLength, 3);
+
 	// Display switch during a transfer. Refused connections retry quickly,
 	// and an old socket's incomplete image cannot leak into the next one.
 	socket.receive(parts[0].buffer);

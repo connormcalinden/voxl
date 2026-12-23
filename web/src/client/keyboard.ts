@@ -239,7 +239,8 @@ export function setupKeyboard(
 		const dt = e.clipboardData;
 		const text = dt?.getData('text/plain');
 		if (text) {
-			send(cmd.clipboard(text));
+			// The desktop still has what it sent, pictures and formatting included.
+			if (!clipboard.fromDesktop(text)) send(cmd.clipboard(text));
 			flushPaste();
 			return;
 		}
@@ -252,6 +253,7 @@ export function setupKeyboard(
 			flushPaste();
 			return;
 		}
+		clipboard.desktopChanged();
 		// Hold the paste shortcut until the image is on the remote clipboard.
 		if (pendingPaste) {
 			clearTimeout(pendingPaste.timer);

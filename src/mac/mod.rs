@@ -70,6 +70,7 @@ struct Settings {
     max_pixels: f64,
     fps: u32,
     show_cursor: bool,
+    rich_clipboard: bool,
     hardware_encoder: bool,
 }
 
@@ -81,6 +82,7 @@ static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
     max_pixels: 2560.0 * 1600.0,
     fps: 60,
     show_cursor: false,
+    rich_clipboard: true,
     hardware_encoder: false,
 });
 
@@ -93,6 +95,7 @@ pub fn init(a: &HashMap<String, String>) {
         let mut s = SETTINGS.lock();
         s.display = display;
         s.show_cursor = show_cursor;
+        s.rich_clipboard = crate::truthy(a.get("rich-clipboard"), true);
         s.hardware_encoder = crate::hardware_encoder(a.get("encoder"));
         s.scale = a
             .get("capture-scale")
@@ -300,6 +303,11 @@ pub fn fps() -> u32 {
 
 pub fn hardware_encoder() -> bool {
     SETTINGS.lock().hardware_encoder
+}
+
+/// Whether copied text goes to viewers with its formatting and pictures.
+pub fn rich_clipboard() -> bool {
+    SETTINGS.lock().rich_clipboard
 }
 
 pub fn show_cursor() -> bool {

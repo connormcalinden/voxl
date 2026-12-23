@@ -24,6 +24,8 @@ struct Clipboard {
     updates: broadcast::Receiver<Message>,
     acks: watch::Receiver<u64>,
     remaining: Bytes,
+    /// Type byte of the message `remaining` is from; it ends the transfer.
+    kind: u8,
     sent: u64,
     deadline: Instant,
 }
@@ -44,7 +46,7 @@ pub(super) fn channel() -> (impl Fn(Out) + Send + Sync, watch::Sender<u64>, Writ
             Out::Bin(b) if b.first() == Some(&0x02) => {
                 let _ = sound.send((Instant::now(), b));
             }
-            Out::Bin(b) if b.first() == Some(&0x04) => {
+            Out::Bin(b) if matches!(b.first(), Some(0x04 | 0x08)) => {
                 let _ = clipboard.send(Message::Binary(b));
             }
             Out::Bin(b) => {
@@ -66,6 +68,7 @@ pub(super) fn channel() -> (impl Fn(Out) + Send + Sync, watch::Sender<u64>, Writ
         updates,
         acks,
         remaining: Bytes::new(),
+        kind: 0,
         sent: 0,
         deadline: Instant::now(),
     };
@@ -93,6 +96,7 @@ impl Clipboard {
             };
             match msg {
                 Message::Binary(b) if b.len() > CLIP_PART + 1 && *self.acks.borrow() > 0 => {
+                    self.kind = b[0];
                     self.remaining = b.slice(1..);
                 }
                 // Legacy viewers have never sent cc and expect one whole PNG.
@@ -126,7 +130,7 @@ impl Clipboard {
             self.remaining.split_to(CLIP_PART)
         };
         let mut packet = Vec::with_capacity(part.len() + 1);
-        packet.push(if last { 0x04 } else { 0x05 });
+        packet.push(if last { self.kind } else { 0x05 });
         packet.extend_from_slice(&part);
         if !last {
             self.sent += 1;
@@ -242,6 +246,24 @@ mod tests {
         assert_eq!(rx.recv().await, Some(Message::Text(text.into())));
         assert_eq!(rx.recv().await, Some(Message::Binary(image(3))));
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_ends_with_the_type_of_its_message() {
+        let (send, cc, mut writer) = channel();
+        cc.send_replace(1);
+        for kind in [0x08, 0x04] {
+            let mut msg = image(CLIP_PART + 3).to_vec();
+            msg[0] = kind;
+            send(Out::Bin(msg.into()));
+            for expected in [0x05, kind] {
+                let Some(Message::Binary(b)) = writer.next().await else {
+                    panic!("expected clipboard chunk")
+                };
+                assert_eq!(b[0], expected);
+                cc.send_modify(|n| *n += 1);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

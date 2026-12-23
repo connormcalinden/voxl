@@ -369,6 +369,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                 image.extend_from_slice(&b[1..]);
                 if b[0] == 0x11 {
                     let png = std::mem::take(&mut image);
+                    clipboard_taken(&s.hub, client.id);
                     send_input(
                         &s.hub,
                         &client,
@@ -412,6 +413,14 @@ fn num<T: std::str::FromStr>(it: &mut std::str::Split<'_, char>) -> Option<T> {
     it.next()?.trim().parse().ok()
 }
 
+/// Viewer `from` replaces what is on the desktop's clipboard. The others don't get the new
+/// contents, but must not take what they last got for what is there.
+fn clipboard_taken(hub: &Hub, from: u64) {
+    for c in hub.clients.lock().iter().filter(|c| c.id != from) {
+        c.send(Out::Text(r#"{"t":"clipTaken"}"#.into()));
+    }
+}
+
 fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
     let input = hub.input.lock();
     #[cfg(target_os = "macos")]
@@ -428,7 +437,7 @@ fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
 /// Commands a --read-only viewer may send: acks, video and audio on/off, its frame rate,
 /// keyframe requests and ping replies. Everything else acts on the desktop (input, clipboard,
 /// microphone, camera, resizing) and is dropped. The web client keeps the same list.
-const READ_ONLY_COMMANDS: &[&str] = &["a", "g", "v", "au", "fr", "kf", "po", "px"];
+const READ_ONLY_COMMANDS: &[&str] = &["a", "g", "v", "au", "fr", "kf", "po", "px", "rc"];
 
 fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collections::VecDeque<u32>) {
     let (cmd, rest) = t.split_once(',').unwrap_or((t, ""));
@@ -505,9 +514,12 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
         }
         "r" => input(InputEvent::ReleaseAll),
-        "c" => input(InputEvent::Clipboard(crate::desktop::ClipContent::Text(
-            rest.to_string(),
-        ))),
+        "c" => {
+            clipboard_taken(&s.hub, c.id);
+            input(InputEvent::Clipboard(crate::desktop::ClipContent::Text(
+                rest.to_string(),
+            )));
+        }
         "v" => {
             let on = rest == "1";
             c.video.store(on, Ordering::Relaxed);
@@ -520,6 +532,8 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         }
         // px,1: this viewer shows exact patches over the video.
         "px" => c.exact.store(rest == "1", Ordering::Relaxed),
+        // rc: this viewer takes copied text with its formatting and pictures.
+        "rc" => c.rich.store(true, Ordering::Relaxed),
         // fr,n: the most frames per second this viewer can use. The host never sends more
         // than --framerate, nor fewer than another viewer needs.
         "fr" => {
@@ -991,6 +1005,25 @@ mod tests {
         assert!(matches!(mic.try_recv(), Ok(MicMsg::Stop(id)) if id == owner));
         assert!(hub.clients.lock().is_empty());
         server.abort();
+    }
+
+    #[test]
+    fn a_paste_tells_only_the_other_viewers() {
+        let Fixture { state, .. } = fixture(false);
+        let viewer = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let client = state.hub.subscribe(move |m| {
+                if let Out::Text(t) = m {
+                    let _ = tx.send(t);
+                }
+            });
+            (client, rx)
+        };
+        let ((one, to_one), (_two, to_two)) = (viewer(), viewer());
+        handle_text(&state, &one, "c,text", &mut Default::default());
+        let taken = |t: String| t == r#"{"t":"clipTaken"}"#;
+        assert!(to_two.try_iter().any(taken));
+        assert!(!to_one.try_iter().any(taken));
     }
 
     #[test]

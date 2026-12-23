@@ -145,6 +145,7 @@ function connect() {
 		if (sock !== ws) return;
 		post({ t: 'status', s: 'open' });
 		if (exact.on()) send(cmd.exact);
+		send(cmd.clipRich);
 		send(cmd.video(wantVideo));
 		send(cmd.audio(wantAudio));
 	});
@@ -179,9 +180,11 @@ function connect() {
 				post({ t: 'cursor', buf: e.data }, [e.data]);
 				break;
 			case Bin.ClipPart:
+			case Bin.ClipRich:
 			case Bin.ClipImage: {
-				if (b[0] === Bin.ClipImage && !imageSize) {
-					post({ t: 'clipImage', buf: e.data }, [e.data]);
+				const t = b[0] === Bin.ClipRich ? 'clipRich' : 'clipImage';
+				if (b[0] !== Bin.ClipPart && !imageSize) {
+					post({ t, buf: e.data }, [e.data]);
 					break;
 				}
 				if (
@@ -200,7 +203,7 @@ function connect() {
 					break;
 				}
 				const image = new Uint8Array(imageSize + 1);
-				image[0] = Bin.ClipImage;
+				image[0] = b[0];
 				let offset = 1;
 				for (const part of imageParts) {
 					image.set(part, offset);
@@ -208,7 +211,7 @@ function connect() {
 				}
 				imageParts = [];
 				imageSize = 0;
-				post({ t: 'clipImage', buf: image.buffer }, [image.buffer]);
+				post({ t, buf: image.buffer }, [image.buffer]);
 				break;
 			}
 		}

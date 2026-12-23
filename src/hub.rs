@@ -44,6 +44,8 @@ pub struct Client {
     pub decoder: Mutex<Decoder>,
     /// Shows exact patches over the video (exact.rs).
     pub exact: AtomicBool,
+    /// Takes copied text with its formatting and pictures (rich.rs).
+    pub rich: AtomicBool,
 }
 
 pub struct RateEst {
@@ -479,6 +481,7 @@ impl Hub {
             path: Mutex::new(Path::new(Instant::now())),
             decoder: Mutex::new(Decoder::new(Instant::now())),
             exact: AtomicBool::new(false),
+            rich: AtomicBool::new(false),
         });
         self.clients.lock().push(c.clone());
         self.clients_cv.notify_all();

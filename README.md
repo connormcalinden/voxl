@@ -188,6 +188,7 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--paintover-crf`, `--paintover-burst`, `--paintover-delay-ms` | `16`, `3`, `150`                   | sharpening when the screen goes still                                                                             |
 | `--exact-text`                                                 | `on`                               | send settled text losslessly, over the video, to viewers that can show it                                         |
 | `--enable-clipboard`                                           | `true`                             | `true`, `in`, `out` or `false`                                                                                    |
+| `--rich-clipboard`                                             | `true`                             | macOS: copied text reaches viewers with its formatting and pictures                                               |
 | `--audio-enabled`, `--audio-device-name`, `--audio-bitrate`    | `true`, `output.monitor`, `128000` | desktop audio                                                                                                     |
 | `--enable-resize`, `--resize-scale`                            | `false`, `1.5`                     | desktop follows the viewer's window; desktop pixels per CSS pixel                                                 |
 | `--microphone-enabled`, `--microphone-fifo`                    | `false`, `/tmp/voxl-mic.fifo`      | browser microphone into the FIFO a PulseAudio pipe source reads                                                   |
@@ -238,6 +239,10 @@ screens the toolbar is at the bottom.
 
 Large clipboard images travel in 64 KiB parts when both ends support it. Slow
 transfers count as connection activity. Older peers still use whole images.
+
+Text copied on a Mac arrives as plain text first. If it has formatting or pictures, a
+version with both replaces it a moment later, so the app you paste into can choose.
+Large pictures in it are made smaller to fit 15 MB in all.
 
 To run the Linux browser tests, build the debug binary with `cargo build --locked`,
 run `npm ci` and `npx playwright-core install --with-deps chromium`, then run

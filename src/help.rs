@@ -125,6 +125,8 @@ Desktop (this Mac's screen):
   --encoder                     x264 (default) or videotoolbox (the Mac's media
                                 engine, experimental; falls back to x264)
   --enable-clipboard            true, in, out or false (default true)
+  --rich-clipboard              send copied text with its formatting and
+                                pictures (default true)
   --audio-enabled               system audio (default true)
   --audio-bitrate               Opus bitrate (default 128000)
   --microphone-enabled          the browser's microphone into the Mac

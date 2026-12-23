@@ -52,6 +52,8 @@ mod portal;
 mod qp;
 mod rate;
 mod record;
+#[cfg(any(target_os = "macos", test))]
+mod rich;
 mod rt;
 #[cfg(target_os = "linux")]
 mod screen;

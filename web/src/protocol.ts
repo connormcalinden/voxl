@@ -17,7 +17,9 @@ export const Bin = {
 	Clear: 0x06,
 	/** Server: exact pixels of settled text (src/exact.rs has the layout), shown over the video. */
 	Patch: 0x07,
-	/** Intermediate parts of a PNG. The usual image type ends the transfer. */
+	/** Server: copied text with formatting and pictures: lengths of text and HTML (u32), both, PNG. */
+	ClipRich: 0x08,
+	/** Intermediate parts of a clipboard message. Its own type ends the transfer. */
 	ClipPart: 0x05,
 	ClipPartUp: 0x15,
 	/** Client: clipboard image (PNG). */
@@ -91,6 +93,8 @@ export type ServerMessage =
 			encoder?: string | null;
 	  }
 	| { t: 'clip'; d: string }
+	/** Another viewer put something else on the desktop's clipboard. */
+	| { t: 'clipTaken' }
 	| { t: 'mic'; on: boolean }
 	| { t: 'voice' | 'webcam'; key: string }
 	/** This viewer holds the camera (or no longer does); `want`: an app is reading it. */
@@ -124,6 +128,8 @@ export const cmd = {
 	exact: 'px,1',
 	keyframe: 'kf',
 	clipChunks: 'cc',
+	/** This viewer takes `Bin.ClipRich`. */
+	clipRich: 'rc',
 	renewVoice: 'vr',
 	renewCamera: 'cr',
 	pong: (sent: number) => `po,${sent}`,
@@ -188,7 +194,7 @@ export type FromWorker =
 	| { t: 'cameraRate'; factor: number }
 	| { t: 'status'; s: 'open' | 'closed' }
 	| { t: 'cursor'; buf: ArrayBuffer }
-	| { t: 'clipImage'; buf: ArrayBuffer }
+	| { t: 'clipImage' | 'clipRich'; buf: ArrayBuffer }
 	| { t: 'log'; s: string }
 	/** The worker draws on the canvas from now on instead of writing to the tracks. */
 	| { t: 'canvas' }
