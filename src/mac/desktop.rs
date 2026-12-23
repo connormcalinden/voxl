@@ -57,6 +57,14 @@ const MAX_PICTURES: usize = 50;
 /// Largest HTML passed on from the app that was copied from.
 const MAX_HTML: usize = 2 << 20;
 
+/// Held around AppKit's pasteboard, rich text and picture code. The cursor, the clipboard
+/// and pastes have threads of their own, and AppKit crashes when some of it overlaps.
+static APPKIT: Mutex<()> = Mutex::new(());
+
+/// How long a paste, or capture starting, waits for a copy being read. Input waits with a
+/// paste, and reading can take as long as the app that was copied from likes.
+const APPKIT_WAIT: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 struct ClipState {
     /// Pasteboard change count after our own last write (not echoed back to clients).
@@ -77,6 +85,7 @@ impl ClipboardHandle {
         if !self.to_server {
             return;
         }
+        let _one = APPKIT.try_lock_for(APPKIT_WAIT);
         let pb = NSPasteboard::generalPasteboard();
         let mut st = self.state.lock();
         pb.clearContents();
@@ -138,6 +147,7 @@ pub fn spawn(
 /// Whether the system cursor can be read; if not, capture draws it into the video.
 #[allow(deprecated)]
 pub fn cursor_readable() -> bool {
+    let _one = APPKIT.try_lock_for(APPKIT_WAIT);
     NSCursor::currentSystemCursor().is_some()
 }
 
@@ -152,6 +162,7 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
         }
         // The change count is cheap to read; a copy reaches viewers within 50 ms.
         std::thread::sleep(Duration::from_millis(50));
+        let _one = APPKIT.lock();
         let n = pb.changeCount();
         if n == seen {
             continue;
@@ -473,7 +484,12 @@ fn cursor_loop(hub: Arc<Hub>) {
             continue;
         }
         let scale = super::GEOMETRY.lock().map(|g| g.scale()).unwrap_or(1.0);
+        // While a copy is being read, the cursor keeps its shape.
+        let one = APPKIT.try_lock_for(Duration::from_millis(5));
         objc2::rc::autoreleasepool(|_| {
+            if one.is_none() {
+                return;
+            }
             let Some(cursor) = NSCursor::currentSystemCursor() else {
                 return;
             };
@@ -528,6 +544,7 @@ fn cursor_loop(hub: Arc<Hub>) {
             *hub.cursor.lock() = Some(b.clone());
             hub.broadcast(|| Out::Bin(b.clone()));
         });
+        drop(one);
         std::thread::sleep(Duration::from_millis(33));
     }
 }
@@ -579,9 +596,6 @@ mod tests {
     use super::*;
     use objc2_app_kit::NSAttributedStringAttachmentConveniences as _;
     use objc2_foundation::{NSFileWrapper, NSMutableAttributedString};
-
-    /// AppKit's text and pasteboards are used by one thread at a time, as in voxl itself.
-    static APPKIT: Mutex<()> = Mutex::new(());
 
     /// A pasteboard of the test's own; the user's stays as it is.
     fn pasteboard(kind: &str, data: &NSData) -> Retained<NSPasteboard> {
