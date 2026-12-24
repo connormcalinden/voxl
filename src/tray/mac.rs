@@ -104,10 +104,12 @@ pub fn run(parse: impl Fn(&str) -> Option<Menu> + Send + 'static) -> ! {
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(-2.0);
     status.setMenu(Some(&menu));
     if let Some(button) = status.button(mtm) {
-        let data = NSData::with_bytes(include_bytes!("../../web/favicon.ico"));
+        let data = NSData::with_bytes(include_bytes!("mac.png"));
         match NSImage::initWithData(NSImage::alloc(), &data) {
             Some(image) => {
-                image.setSize(NSSize::new(16.0, 16.0));
+                image.setSize(NSSize::new(18.0, 18.0));
+                // macOS draws it black or white, whichever the menu bar needs.
+                image.setTemplate(true);
                 button.setImage(Some(&image));
             }
             None => button.setTitle(&NSString::from_str("Voxl")),
