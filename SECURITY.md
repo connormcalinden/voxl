@@ -28,6 +28,16 @@ voxl runs with `--read-only`, type, click, use the clipboard and move files. So:
   sits behind its platform's proxy. On macOS and Windows, where it streams your own
   screen, it listens on `127.0.0.1`, as does the experimental `--backend portal` for a
   Linux desktop. `--addr` changes either.
+- **The UDP port:** unless `--quic=false` is given, voxl also listens on UDP on the same
+  address and port, for video and sound over QUIC. That connection is always encrypted.
+  It carries nothing until the viewer presents a random key, which voxl hands to a
+  signed-in viewer over the WebSocket and which works once and for 30 seconds. A key can't
+  sign in, and input, files and the clipboard don't go this way. The viewer learns the
+  certificate and the key over the WebSocket, so on an unencrypted page away from
+  localhost QUIC adds no protection. Behind a reverse proxy, video and sound can go
+  straight to the viewer and not through the proxy; use `--quic=false` if everything has to
+  pass it. To make the connection, voxl tells signed-in viewers, read-only ones included,
+  this machine's private and VPN addresses.
 - **Other sites:** voxl only answers requests for an IP address, `localhost` or a host
   `--allowed-hosts` names, and turns away browsers' requests from other sites' pages
   unless `--allowed-origins` names them. That keeps out DNS rebinding and pages that
@@ -35,4 +45,16 @@ voxl runs with `--read-only`, type, click, use the clipboard and move files. So:
 - **Files:** the Files panel only reaches `--files-root` (`$HOME` by default); nothing
   outside it is reachable. `--file-transfers=none` turns transfers off.
 - **Watch-only viewers:** `--read-only` refuses input, clipboard writes, the
-  microphone, uploads and resizing.
+  microphone, uploads and resizing. It also refuses the virtual display and the list of
+  machines to wake.
+- **Diagnostics:** `/diagnostics` and **Copy for AI** need the login, and read-only
+  viewers can use them. They hold voxl's settings and its last 200 log lines, with
+  passwords, tokens, addresses and names taken out. That is done by pattern and can miss
+  something, so read a report before you publish it. voxl never sends one anywhere.
+- **Waking machines:** a signed-in viewer can change the list in `peers.json`, wake the
+  machines in it and see whether they answer. For that, voxl connects to the addresses in
+  the list, so such a viewer can find out which addresses and ports on this machine's
+  network are open. A wake packet only turns a machine on; it carries no password and
+  gives no access.
+- **The virtual display (macOS):** any viewer that can control the Mac can add one. It
+  stays for up to 30 seconds after they disconnect.

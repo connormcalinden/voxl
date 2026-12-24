@@ -1,6 +1,16 @@
-# Voxl desktop build 13
+# Voxl desktop build 14
 
 For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep the previous executable until you have tested remote control and a call. This build was compiled on Linux for macOS 14+ (Apple Silicon and Intel) and CachyOS x86-64. From build 10 the Mac executable is signed with one certificate that stays the same, so macOS keeps its permissions across updates (see [Mac permissions](#mac-permissions)). Its x264 and Opus are built in, so it no longer needs Homebrew, and removing or upgrading those formulas cannot stop it from starting.
+
+## What's new in build 14
+
+- **Copes with lost packets.** On Wi-Fi or a VPN that loses packets, video and sound can now use a second connection (QUIC over UDP) that repairs most losses instead of waiting. It needs a direct way to the host: if you open Voxl through a reverse proxy, the browser must also reach the host's own address on the network. See [Let the second connection through](#let-the-second-connection-through). Otherwise everything works over the WebSocket as before. On a clean wired network you won't notice a difference. `--quic=false` turns it off.
+- **A Mac display that matches your window** (experimental). Choose **Match this window** in the Display picker, and the Mac gets an extra display with the shape and sharpness of your browser window. It goes away when you choose another display, or 30 seconds after you disconnect. It relies on a part of macOS that Apple doesn't document, so a macOS update can break it. `--virtual-display=off` turns it off.
+- **Wake a sleeping computer.** Under **Session settings → Machines**, a computer that is awake and running Voxl can wake others on the same network. See [Wake a sleeping computer](#wake-a-sleeping-computer).
+- **See where the delay comes from.** Session settings split it into host, network (estimated), decode and display.
+- **Copy for AI.** One button in Session settings copies a report about both computers, to paste into a chat or a bug report. Voxl sends it nowhere. Passwords, addresses and names are taken out, but read it before you post it in public.
+
+Update both computers to use all of this in both directions. Older viewers and hosts still work with this build, without the new features.
 
 ## What's new in build 13
 
@@ -29,13 +39,13 @@ Both changes are in the Mac host. Nothing changes on Linux.
 
 Refresh the viewer page after the host updates.
 
-## Upgrading from builds 3–12
+## Upgrading from builds 3–13
 
 The Mac host serves the updated viewer. Keep the existing pairing key, password and LaunchAgent settings. No new driver or browser permission is required by the extension.
 
 1. **Update while disconnected.** If automatic updates are enabled, the next scheduled check can install this build, on a Mac only if it already runs build 10 or later. On a Mac with an older build, do this upgrade by hand, as below. Later ones can be automatic. To check and apply from a local Mac session, run `python3 ~/.local/share/voxl-updates/voxl-update apply`. Confirm the installed build in the output or updater log.
 2. **For a manual upgrade**, extract the Mac ZIP and run `./check-mac` before stopping the host. Back up the executable, replace it in place and restart the same service with both `--microphone-extension` and `--camera-extension`. Run `./setup-camera files` in the new folder. The first build signed with the certificate has to be approved once under [Mac permissions](#mac-permissions). Restore the backup and restart the original service if the new host fails.
-3. **Coming from build 5 or older, reload the Meet extension** (builds 6 to 12 already have the same version) in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.5.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
+3. **Coming from build 5 or older, reload the Meet extension** (builds 6 to 13 already have the same version) in `brave://extensions` or `chrome://extensions` on the host. Confirm **1.5.0** and refresh Meet. Automatic updates replace the unpacked files but an open browser can still have the previous code loaded.
 4. **Refresh the Voxl viewer** on CachyOS with **Ctrl+Shift+R**. Share both devices and select **Voxl Camera** and **Voxl Microphone** in Meet. Confirm video, speech and keyboard input.
 
 ### Check the media connections
@@ -82,6 +92,32 @@ macOS remembers which program you allowed to record the screen and control the M
 5. Change the path in the LaunchAgent, or in the script it starts, and restart the service. To go back, restore the old path. The old build keeps its own approval.
 
 Do not re-sign the executable. That replaces the certificate, and macOS asks again. `./check-mac` tests for the right one. Do not disable macOS security protections.
+
+## Let the second connection through
+
+Voxl works without this. It only matters on connections that lose packets.
+
+- **Address.** With `--addr=127.0.0.1`, behind a reverse proxy on the same computer, only that computer itself can use the second connection. For others, the host has to listen on an address they can reach, such as its LAN or VPN address. That also opens the page and its login on that address, over plain HTTP unless you use HTTPS, so set a strong password and don't do this on a network you don't trust. The proxy and the updater's `--addr` have to use the same address.
+- **Firewall.** Allow incoming **UDP** on Voxl's port, normally 6901. If only the viewer should reach it, limit the rule to that computer's address. On a Mac, macOS may ask whether Voxl can accept incoming connections.
+- **Browser.** If you open Voxl through a reverse proxy, choose **Allow** under **Session settings → Direct connection**. Chrome or Brave then asks whether the page can access devices on your local network. Allow that too.
+
+Under **Video over**, Session settings show `QUIC` or `WebSocket`. If the second connection fails, Voxl goes back to the WebSocket by itself.
+
+## Match your window on the Mac
+
+`./voxl --check-virtual-display` tests this on your Mac. Run it at a time when a display appearing for a few seconds doesn't matter. It adds one, captures it, resizes it and removes it.
+
+Choose **Match this window** in the toolbar's Display picker, and another display to leave. macOS treats it like a monitor you plugged in: windows can open on it, and they move to another display when it goes away. Every viewer sees the same display. If macOS doesn't offer what Voxl needs, the choice isn't there.
+
+## Wake a sleeping computer
+
+The computer that sends the wake packet has to be awake, run Voxl and be on the same network.
+
+1. On the computer that sleeps, open **Session settings → Machines**, copy its MAC address and follow any warning. On a Mac, turn on **Wake for network access** in System Settings. On a PC, wake-on-LAN may also have to be turned on in the firmware. Use a cable if you can; Wi-Fi often doesn't wake.
+2. On the other computer's Voxl page, add it under **Machines** with that MAC address and the address of its Voxl page. Use its own address on the network. A reverse proxy can answer while the computer behind it sleeps, so it would look awake.
+3. Let it sleep and try **Wake** while you can still reach it. A packet that was sent can still have no effect, and only a test shows it.
+
+`voxl wake NAME` does the same from a terminal. Voxl only reads the sleep settings and never changes them. Voxl has to start by itself on the sleeping computer, and it may still be locked after waking. A sleeping computer doesn't check for updates either. Section 5 of SETUP.md has the steps for each system and what can't be woken.
 
 ## Frame rate
 

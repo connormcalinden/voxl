@@ -15,7 +15,8 @@
 Low-latency desktop streaming for the browser, written in Rust. voxl streams an X11
 display, a Mac's screen or a Windows desktop as H.264 over a WebSocket to a small web
 client that decodes with WebCodecs, with input, clipboard, audio, microphone, file and
-folder transfer and dynamic resolution.
+folder transfer and dynamic resolution. Where the browser can reach the host directly,
+video and sound can use QUIC instead, which copes better with lost packets.
 
 ## Quick start
 
@@ -95,7 +96,9 @@ To reproduce, see [`bench/`](bench/README.md).
   of that internet path.
 - **Links:** a bottleneck with a deep queue: a TCP proxy for the WebSocket servers, and
   `tc netem` for Neko's WebRTC media and Sunshine's video (UDP). None of them drop
-  packets, where UDP with error correction would have the edge.
+  packets, where UDP with error correction would have the edge. voxl's numbers are for
+  its WebSocket; its [QUIC connection](#lossy-connections-quic) came later and isn't in
+  this table.
 
 ## Usage
 
@@ -207,6 +210,7 @@ for smooth scrolling. voxl accepts selkies' command-line flags; other selkies fl
 | `--allowed-origins`                                            | none                               | other sites whose pages may connect, such as a page that embeds voxl's client (`*` any site)                      |
 | `--tls`                                                        | `false`                            | serve HTTPS with a self-signed certificate, made on first start and reused (see [HTTPS](#https))                  |
 | `--tls-cert`, `--tls-key`                                      | none                               | serve HTTPS with this PEM certificate chain and key                                                               |
+| `--quic`                                                       | `true`                             | send video and sound over UDP too, for viewers that can use it (see [Lossy connections](#lossy-connections-quic)) |
 | `--files-root`                                                 | `$HOME`                            | folder the Files panel can see; nothing outside it is reachable                                                   |
 | `--upload-dir`                                                 | `Downloads`                        | folder (under the root) the panel opens and uploads into; created on first upload                                 |
 | `--max-upload-mb`                                              | `0` (no limit)                     | largest accepted upload                                                                                           |
@@ -223,6 +227,14 @@ screens the toolbar is at the bottom.
   dropped stripe updates. A still desktop may use very few frames. **Show stats on desktop**
   pins the numbers in the top left. Hosts with dynamic resizing also offer a
   **Desktop scale** control, unless the URL already specifies a scale.
+- **Delay** splits the time a frame takes into host, network, decode and display, with
+  the median and the 95th percentile of each. The network part is an estimate: half the
+  round trip plus the waiting seen in when frames arrive. Display ends when the browser
+  gets the picture, so your monitor's own delay comes on top.
+- **Copy for AI** copies a report to paste into a chat or a bug report (see
+  [Reporting a problem](#reporting-a-problem)).
+- **Machines** wakes your other computers (see [Waking a sleeping
+  machine](#waking-a-sleeping-machine)).
 - **Camera** and **Microphone** let you choose inputs and switch while sharing.
   **Test locally** opens a mirrored preview or input meter without sending media
   to the desktop. Use it if the browser needs permission before listing devices.
@@ -291,6 +303,98 @@ a private key in the printed folder. Keep the folder private. To update,
 rerun the installer, click **Reload** on the extensions page, and refresh Meet.
 To remove it, remove the extension from the browser and omit
 `--camera-extension` and `--microphone-extension` when starting Voxl.
+
+### Reporting a problem
+
+**Session settings → Copy for AI** puts a report in Markdown on your clipboard: the
+browser, its system and GPU, the connection, delay, decoder and recent errors, then the
+host's version, system, encoder, settings and last 200 log lines. voxl sends it nowhere;
+it's yours to paste. If the browser refuses the clipboard, the text appears in a box to
+copy by hand.
+
+Passwords, tokens, network and MAC addresses, host names, user names and home folders are
+taken out. That works by recognizing them, so it can miss something unusual: read the
+report before you post it in public. Flags that could hold something private are listed by
+name, without their value. An older host sends no report of its own, so you get the
+viewer's half only.
+
+Scripts get the host's half as JSON from `/diagnostics`, with the same login as `/stats`.
+Read-only viewers can fetch it too.
+
+### Lossy connections (QUIC)
+
+Everything can go over the WebSocket, and always does at first. When it can, the viewer
+also opens a second connection to the host, WebTransport (HTTP/3 over QUIC, which is UDP),
+and video and desktop sound move there. A packet lost on the way then no longer holds up
+what follows: spare data repairs most losses, and the viewer asks once more for what is
+still missing. Input, clipboard, files, the microphone and the camera stay on the
+WebSocket. On a wired network that loses nothing, expect no difference.
+
+It needs:
+
+- **A direct way to the host over UDP**, on the same port number as the page (6901). Open
+  it in the host's firewall. A reverse proxy or SSH tunnel carries only the WebSocket, but
+  a page loaded through one still gets QUIC if the browser can also reach the host's own
+  address on the LAN or a VPN such as Tailscale.
+- **An `--addr` the viewer can reach.** On `127.0.0.1`, the default on a Mac, on Windows
+  and with `--backend portal`, QUIC works only from the same machine. voxl offers private
+  and VPN addresses, never public ones; a page opened at a public address can still use
+  that address.
+- **A browser with WebTransport and certificate hashes**, on HTTPS or localhost. voxl has
+  been tested with Chromium. Others that support both should work; the rest stay on the
+  WebSocket.
+- **Your permission, sometimes.** When the page comes through a proxy, recent Chromium
+  browsers ask before it may reach devices on your local network. voxl doesn't bring that
+  question up by itself: choose **Allow** under **Session settings → Direct connection**.
+  If you say no, everything stays on the WebSocket.
+
+No certificate has to be installed: voxl makes one for QUIC in memory and tells the page,
+over the WebSocket, exactly which one to accept.
+
+If the second connection can't be made or stops working, the stream carries on over the
+WebSocket and the viewer tries again after 30 seconds, then every 5 minutes. **Session
+settings** shows which one is in use, the loss and how many packets were repaired. Turn off
+**Direct connection** there to stay on the WebSocket in that browser; `--quic=false` turns
+it off for everyone and leaves the UDP port closed.
+
+### Waking a sleeping machine
+
+A sleeping computer can't answer, so another one on the same network has to send the wake
+packet: any machine there that runs voxl and is awake.
+
+1. On the machine you want to wake, open **Session settings → Machines** and copy its MAC
+   address. Follow the advice if a warning is shown.
+2. On the machine that stays awake, open the same section and add the first one: a name,
+   its MAC address and, if you like, the address of its voxl page. Use its own address on
+   the network: a reverse proxy can answer while the machine behind it sleeps.
+3. When it's asleep, choose **Wake** there. voxl watches for up to 90 seconds and offers
+   **Open** once it answers. Without a page address it can't tell whether the machine
+   woke.
+
+From a terminal, without a running voxl:
+
+```sh
+voxl wake --list              # the machines in the list
+voxl wake office-mac          # by name
+voxl wake 02:00:5e:10:00:01   # or by MAC address
+```
+
+The list is in `~/.config/voxl/peers.json` (`%APPDATA%\voxl\peers.json` on Windows), and
+you can edit it by hand. Anyone who can sign in to a voxl that isn't `--read-only` can see
+and change it and wake the machines in it. The page only wakes machines in the list.
+
+Limits:
+
+- It wakes a sleeping machine, not always one that is shut down: that depends on its
+  firmware. Many laptops don't wake on battery or with the lid closed, and Wi-Fi often
+  doesn't work at all. Use a cable where you can.
+- The packets don't cross routers or VPNs, so the sender has to be on the same network.
+- Waking has to be allowed on the machine itself: on a Mac, **Wake for network access** in
+  System Settings; on Linux, wake-on-LAN for the network card; on a PC, often a firmware
+  setting too. [SETUP.md](desktop/SETUP.md) has the steps. voxl checks what it can and tells
+  you what to change. It never changes these settings, and it can't always tell.
+- "Sent" means the packets left. Nothing confirms that they arrived.
+- Waking doesn't unlock or log in to the machine, and voxl has to be set to run there.
 
 ### Dropping files into the desktop
 
@@ -416,6 +520,29 @@ connects and on viewer input, as a local user would (it stays locked if it locke
 the display falls asleep under a running voxl, voxl exits; run it under launchd with
 `KeepAlive` and the next start wakes the display and streams again.
 
+**Match this window** in the Display picker (experimental) adds a virtual display to the Mac
+with the shape and sharpness of your browser window, and streams that. It follows the
+window when you resize it. Choose another display to leave; it's also removed 30 seconds
+after the last viewer who wanted it disconnects, and when voxl exits. If the Mac has no
+other display by then, it stays, as there would be nothing to stream. Before using it, know
+that:
+
+- It's a real display to macOS, beside the others. New windows can open there and your
+  mouse can move onto it. When it goes away, macOS moves its windows to the displays that
+  are left. voxl doesn't make it the main display or turn the others off.
+- All viewers see the display that is streamed, so choosing it changes the picture for
+  everyone, and they all reconnect for a moment. Read-only viewers can't choose it.
+- It uses a part of macOS that Apple doesn't document, so any update can break it. voxl
+  then doesn't offer it, and everything else works as before.
+  `voxl --check-virtual-display` tests it on your Mac; it adds a display for a moment and
+  removes it.
+- Sizes go from 640x480 to 3840x2400 points. `--max-capture-pixels` still limits what is
+  streamed, so a large window can be less sharp than the display itself.
+
+`--virtual-display=auto` only creates one when a viewer asks, or at start on a Mac without
+any active display (1920x1200 then). `on` creates one as soon as a viewer connects, and
+`off` never does.
+
 | macOS flag             | Default                             |                                                                                        |
 | ---------------------- | ----------------------------------- | -------------------------------------------------------------------------------------- |
 | `--display`            | main display                        | display to stream: an index (0 is the main display) or a display ID; logged at startup |
@@ -423,6 +550,7 @@ the display falls asleep under a running voxl, voxl exits; run it under launchd 
 | `--max-capture-pixels` | `4096000` (2560x1600)               | pixel budget for the automatic scale: x264's cost grows with area                      |
 | `--encoder`            | `x264`                              | `videotoolbox` encodes on the Mac's media engine (experimental); falls back to x264    |
 | `--microphone-device`  | first loopback device found         | output device (name or prefix) to play the browser microphone into                     |
+| `--virtual-display`    | `auto`                              | `auto`, `on` or `off`: a display shaped like the viewer's window (see above)           |
 | `--resize-scale`       | the capture scale                   | so a viewer's window maps to the same number of points on the Mac                      |
 | `--show-cursor`        | `false` (`true` with `--read-only`) | include the host cursor in the video stream (for viewers/observers)                    |
 
@@ -524,17 +652,21 @@ voxl --addr=0.0.0.0 --tls
 ## FAQ
 
 **Why a WebSocket and not WebRTC?** One WebSocket goes wherever a web page does: through
-reverse proxies, tunnels and sandbox preview URLs, with no TURN servers or UDP ports to
-open. The browser decodes each frame the moment it arrives with WebCodecs, without
-WebRTC's jitter buffer, and voxl runs its own rate control, which keeps latency low on a
-clean link. The trade-off is TCP: on a link that drops packets (bad Wi-Fi, a weak mobile
-signal) a lost packet holds up the frames behind it, where WebRTC can skip ahead.
+reverse proxies, tunnels and sandbox preview URLs, with no TURN servers or UDP ports that
+have to be open. The browser decodes each frame the moment it arrives with WebCodecs,
+without WebRTC's jitter buffer, and voxl runs its own rate control, which keeps latency
+low on a clean link. The trade-off is TCP: on a link that drops packets (bad Wi-Fi, a weak
+mobile signal) a lost packet holds up the frames behind it. So where the browser can reach
+the host over UDP, voxl moves video and sound to a [QUIC
+connection](#lossy-connections-quic) with error correction. Unlike WebRTC it has no TURN
+relay or NAT traversal: through a proxy alone, the stream stays on the WebSocket and the
+trade-off remains.
 
 **How is it different from Moonlight and Sunshine?** They're for playing games on your
 own GPU machine through the Moonlight app, and for that they're the better fit. voxl was
 built for things like software factories that use headless VMs and sandboxes (CI,
-computer-use agents), usually on Xvfb with no GPU. It streams them to a plain browser tab
-over one WebSocket and has APIs for agents.
+computer-use agents), usually on Xvfb with no GPU. It streams them to a plain browser tab,
+needs no more than one WebSocket to do it, and has APIs for agents.
 
 **How is it different from RustDesk?** RustDesk is an open-source alternative to
 TeamViewer and AnyDesk, for reaching your own computers or helping someone with theirs:
@@ -555,7 +687,8 @@ HTTPS pages and on localhost. To watch from another machine, start voxl with `--
 SSH and open `localhost`.
 
 **Is it safe to expose?** voxl asks for a password by default but serves plain HTTP
-unless `--tls` or `--tls-cert` is given, so serve it over HTTPS away from localhost. See
+unless `--tls` or `--tls-cert` is given, so serve it over HTTPS away from localhost. voxl
+also listens on UDP on the same port unless `--quic=false` is given. See
 [SECURITY.md](SECURITY.md).
 
 **Which browsers and devices work?** Any browser with WebCodecs, on an HTTPS page or
