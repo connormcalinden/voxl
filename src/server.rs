@@ -40,6 +40,8 @@ pub struct AppState {
     /// Viewers only watch: input, clipboard writes and the microphone are refused (--read-only).
     pub read_only: bool,
     pub recorder: Arc<crate::record::Recorder>,
+    /// Video and audio beside the WebSocket (--quic).
+    pub quic: Arc<crate::quic::Quic>,
     /// The web client's page, with its title filled in (`index_html`).
     pub index: Bytes,
     /// The page's icon and its content type (--favicon).
@@ -215,7 +217,8 @@ pub(crate) fn stats_json(hub: &Hub) -> serde_json::Value {
                 let path = c.path.lock();
                 (path.own_queue(std::time::Instant::now()) as u64, path.standing() as u64)
             };
-            serde_json::json!({"id": c.id, "video": c.video.load(Ordering::Relaxed), "inflight": n, "oldest_ms": age,
+            let (transport, lost) = s.quic.transport(c.id);
+            serde_json::json!({"id": c.id, "transport": transport, "lost": lost, "video": c.video.load(Ordering::Relaxed), "inflight": n, "oldest_ms": age,
                 "min_rtt_ms": c.min_rtt_ms.load(Ordering::Relaxed), "queue_ms": queue, "others_queue_ms": others, "delivered_kbps": (c.delivered.lock().rate_bps / 1000.0) as u64})
         })
         .collect();
@@ -284,7 +287,11 @@ fn session_guard() -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(s): State<AppState>) -> Response {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     #[cfg(unix)]
     let guard = match session_guard() {
         Ok(file) => Some(file),
@@ -296,18 +303,20 @@ async fn ws_handler(ws: WebSocketUpgrade, State(s): State<AppState>) -> Response
             None
         }
     };
+    let origin = crate::access::origin(&headers).map(str::to_owned);
     ws.max_message_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             #[cfg(unix)]
             let _guard = guard;
-            handle_socket(socket, s).await
+            handle_socket(socket, s, origin).await
         })
 }
 
-async fn handle_socket(socket: WebSocket, s: AppState) {
+async fn handle_socket(socket: WebSocket, s: AppState, origin: Option<String>) {
     use futures_util::StreamExt;
     let (sink, mut stream) = socket.split();
-    let (send, chunks, outgoing) = writer::channel();
+    let link = Arc::new(crate::quic::Link::default());
+    let (send, chunks, outgoing) = writer::channel(link.clone());
     let client = {
         // New connections must not receive the old geometry during a display change.
         #[cfg(target_os = "macos")]
@@ -318,6 +327,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         }
         s.hub.subscribe(send)
     };
+    s.quic.join(&client, &link, origin);
     log::info!("client {} connected", client.id);
     // A viewer arriving at a dimmed Mac sees its screen, as a local user would.
     #[cfg(target_os = "macos")]
@@ -350,7 +360,8 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                 let rtt = rtts.back().copied().unwrap_or(0);
                 let mic = s.mic_relay.as_ref().map(|r| r.microphone_in_use());
                 client.send(Out::Text(serde_json::json!({
-                    "t": "ping", "s": t, "rtt": rtt, "micUsed": mic, "encoder": s.hub.encoder()
+                    "t": "ping", "s": t, "rtt": rtt, "micUsed": mic, "encoder": s.hub.encoder(),
+                    "quic": link.sent()
                 }).to_string()));
                 continue;
             }
@@ -366,6 +377,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             // A viewer can opt into chunked downloads even in read-only mode.
             // It repeats the acknowledgement as each download part arrives.
             Message::Text(t) if t == "cc" => chunks.send_modify(|n| *n += 1),
+            Message::Text(t) if t.starts_with('q') => quic_text(&s, client.id, &link, &t),
             Message::Text(t) => handle_text(&s, &client, t.as_str(), &mut rtts),
             // Every binary message from a viewer acts on the desktop (clipboard images,
             // microphone audio, camera frames), so a read-only viewer's are all dropped.
@@ -412,6 +424,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
         }
     }
     writer.abort();
+    s.quic.leave(client.id);
     send_input(&s.hub, &client, InputEvent::ReleaseAll);
     Device::Mic.stop(&s, client.id);
     Device::Camera.stop(&s, client.id);
@@ -450,6 +463,32 @@ fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
 /// keyframe requests and ping replies. Everything else acts on the desktop (input, clipboard,
 /// microphone, camera, resizing) and is dropped. The web client keeps the same list.
 const READ_ONLY_COMMANDS: &[&str] = &["a", "g", "v", "au", "fr", "kf", "po", "px", "rc"];
+
+/// What a viewer says about its QUIC connection. It only concerns how it gets the picture,
+/// so read-only viewers may, too.
+/// - qt,1: it can use one; qt,0: it's back on the WebSocket.
+/// - qn,seq: this video message is missing.
+/// - qf,highest seq,received,lost,recovered: datagrams since the last one.
+fn quic_text(s: &AppState, client: u64, link: &crate::quic::Link, t: &str) {
+    let (cmd, rest) = t.split_once(',').unwrap_or((t, ""));
+    let mut it = rest.split(',');
+    match cmd {
+        "qt" => s.quic.ask(client, rest == "1"),
+        "qn" => {
+            if let Some(seq) = num(&mut it) {
+                link.nack(seq);
+            }
+        }
+        "qf" => {
+            if let (Some(highest), Some(received), Some(lost), Some(recovered)) =
+                (num(&mut it), num(&mut it), num(&mut it), num(&mut it))
+            {
+                link.feedback(highest, received, lost, recovered);
+            }
+        }
+        _ => {}
+    }
+}
 
 fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collections::VecDeque<u32>) {
     let (cmd, rest) = t.split_once(',').unwrap_or((t, ""));
@@ -625,6 +664,9 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    mod quic;
+
     /// Every command the web client sends (web/src/protocol.ts), with arguments.
     const ALL: &[&str] = &[
         "a,1",
@@ -692,6 +734,10 @@ mod tests {
             resize: true,
             read_only,
             recorder: crate::record::Recorder::new(hub.clone(), Duration::from_secs(1)),
+            quic: crate::quic::Quic::new(
+                hub.clone(),
+                Arc::new(crate::access::Access::new(None, None)),
+            ),
             index: Bytes::new(),
             favicon: Bytes::new(),
             favicon_type: "image/x-icon",

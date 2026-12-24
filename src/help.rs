@@ -21,6 +21,9 @@ Server:
                                 and kept (VOXL_TLS_DIR, else %LOCALAPPDATA%\\voxl or
                                 ~/.config/voxl)
   --tls-cert, --tls-key         serve HTTPS with this PEM certificate chain and key
+  --quic                        video and audio over UDP, on the same port, to viewers
+                                that can reach it; the rest get them over the
+                                WebSocket (default true)
 
 Google Meet devices (Chrome, Brave or Edge on this desktop):
   --install-camera-extension    unpack and open setup, then exit (optional value

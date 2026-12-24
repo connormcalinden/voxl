@@ -496,7 +496,8 @@
 			}
 			#settings [hidden],
 			#session-notices [hidden] {
-				display: none;
+				/* Over the rows' own display. */
+				display: none !important;
 			}
 			#settings header,
 			#settings section,
@@ -580,7 +581,8 @@
 				gap: 10px 5px;
 				margin: 12px 0 15px;
 			}
-			#encoder-row {
+			#encoder-row,
+			#transport-row {
 				grid-column: 1 / -1;
 			}
 			#metrics dd {
@@ -1538,11 +1540,26 @@
 						<dt>Encoder</dt>
 						<dd id="encoder"></dd>
 					</div>
+					<div id="transport-row" hidden>
+						<dt>Video over</dt>
+						<dd id="transport"></dd>
+					</div>
 				</dl>
 				<small id="uplink" hidden></small>
 				<label class="line"
 					>Show stats on desktop<input type="checkbox" id="pin-stats"
 				/></label>
+				<label
+					id="direct-row"
+					class="line"
+					hidden
+					title="Video and sound also travel straight to the host over UDP, which copes better with lost packets"
+					>Direct connection<input type="checkbox" id="direct"
+				/></label>
+				<div id="direct-ask" class="line" hidden>
+					<small id="direct-hint"></small
+					><button id="direct-allow">Allow</button>
+				</div>
 				<label id="scale-row" class="line" hidden
 					>Desktop scale<select id="scale">
 						<option value="">Host default</option>

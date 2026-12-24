@@ -52,6 +52,7 @@ mod nvenc;
 mod portal;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod qp;
+mod quic;
 mod rate;
 mod record;
 mod redact;
@@ -621,6 +622,13 @@ async fn serve(a: HashMap<String, String>) {
     // --enable-basic-auth=false.
     let login =
         login::Login::from_args(&a).map(|(l, generated)| (std::sync::Arc::new(l), generated));
+    // --allowed-hosts and --allowed-origins: the host names and other sites voxl answers
+    // besides IP addresses, localhost and its own page (see access.rs).
+    let access = std::sync::Arc::new(access::Access::new(
+        a.get("allowed-hosts").map(|s| s.as_str()),
+        a.get("allowed-origins").map(|s| s.as_str()),
+    ));
+    let quic = quic::Quic::new(hub.clone(), access.clone());
     let state = server::AppState {
         hub: hub.clone(),
         diagnostics: std::sync::Arc::new(diagnostics::Info::new(
@@ -642,6 +650,7 @@ async fn serve(a: HashMap<String, String>) {
             hub.clone(),
             std::time::Duration::from_secs_f64(range_max(a.get("max-record-seconds"), 300.0)),
         ),
+        quic: quic.clone(),
         // --title: the browser tab's title.
         index: server::index_html(
             a.get("title")
@@ -650,12 +659,6 @@ async fn serve(a: HashMap<String, String>) {
         favicon,
         favicon_type,
     };
-    // --allowed-hosts and --allowed-origins: the host names and other sites voxl answers
-    // besides IP addresses, localhost and its own page (see access.rs).
-    let access = std::sync::Arc::new(access::Access::new(
-        a.get("allowed-hosts").map(|s| s.as_str()),
-        a.get("allowed-origins").map(|s| s.as_str()),
-    ));
     let mut app = server::router(state);
     if let Some((l, _)) = &login {
         app = app.layer(axum::middleware::from_fn_with_state(
@@ -699,6 +702,14 @@ async fn serve(a: HashMap<String, String>) {
         .await
         .expect("bind");
     log::info!("listening on {scheme}://{addr}:{port}");
+    // --quic: video and audio over UDP, on the same port, for viewers that can reach it.
+    // Without it they get everything over the WebSocket.
+    if truthy(a.get("quic"), true) {
+        let opened = listener.local_addr().map_err(|e| e.to_string());
+        if let Err(e) = opened.and_then(|tcp| quic.listen(tcp)) {
+            log::warn!("no QUIC, streaming over the WebSocket only: {e}");
+        }
+    }
     // Where to point a browser on this machine.
     let page = match addr.as_str() {
         "0.0.0.0" | "::" => format!("{scheme}://localhost:{port}/"),

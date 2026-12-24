@@ -102,7 +102,7 @@ impl Login {
 }
 
 /// Compares in time that depends only on the lengths, not on where the bytes differ.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -179,6 +179,8 @@ mod tests {
             "/files/list?path=",
             "/wait?idle=500",
             "/stats",
+            // Only served over QUIC, where a one-use key stands for the password.
+            "/qt",
         ] {
             assert!(!admitted(&login, uri, None), "{uri}");
             assert!(

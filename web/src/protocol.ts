@@ -98,7 +98,13 @@ export type ServerMessage =
 			micUsed?: boolean | null;
 			/** The encoder in use now, for display. Older hosts don't say. */
 			encoder?: string | null;
+			/** The last video message sent over QUIC, while video goes that way. */
+			quic?: number | null;
 	  }
+	/** A second connection for video and audio, over UDP (src/quic). */
+	| { t: 'quic'; port: number; hashes: string[]; addrs: string[]; key: string }
+	/** Video goes that way from its message `seq` on. */
+	| { t: 'quicEpoch'; seq: number }
 	| { t: 'clip'; d: string }
 	/** Another viewer put something else on the desktop's clipboard. */
 	| { t: 'clipTaken' }
@@ -204,6 +210,15 @@ export interface Stats {
 	stripes: number;
 	dropped: number;
 	queue: number;
+	/** What video comes by. */
+	transport?: 'websocket' | 'quic';
+	/** Datagrams lost on the way in the last second, before any were made up for. */
+	lossPct?: number;
+	/** Datagrams worked out from the others since this connection was made. */
+	recovered?: number;
+	/** The direct connection, if this browser can: why the host's own addresses aren't
+	 * tried, and whether they answered after the user allowed them. */
+	direct?: { blocked?: 'ask' | 'denied'; trusted: boolean };
 }
 
 /** Worker -> page. Server messages other than ping and close are forwarded as is. */
@@ -216,7 +231,10 @@ export type FromWorker =
 	/** The worker draws on the canvas from now on instead of writing to the tracks. */
 	| { t: 'canvas' }
 	| Stats
-	| Exclude<ServerMessage, { t: 'ping' } | { t: 'close' }>;
+	| Exclude<
+			ServerMessage,
+			{ t: 'ping' } | { t: 'close' } | { t: 'quic' } | { t: 'quicEpoch' }
+	  >;
 
 /** Page -> worker. */
 export type ToWorker =
@@ -231,6 +249,9 @@ export type ToWorker =
 	 * `hello`th hello. None if this browser can't transfer them. */
 	| { t: 'tracks'; hello: number; tracks: WritableStream<VideoFrame>[] }
 	| { t: 'retry' }
+	/** Whether to use QUIC. `trusted`: the host's own addresses are fine to try. `ask`: try
+	 * them now, even if the browser asks the user about it. */
+	| { t: 'direct'; on: boolean; trusted: boolean; ask: boolean }
 	| { t: 'send'; d: string }
 	| { t: 'sendBin'; d: ArrayBuffer; at?: number; head?: number }
 	| { t: 'video'; on: boolean }

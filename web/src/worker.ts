@@ -4,6 +4,7 @@ import { uplink } from './uplink';
 // frames to the page when it presents them through <video>.
 import { exactLayer } from './exact';
 import { Bin, cmd, parseVideoHeader, VIDEO_HEADER_BYTES } from './protocol';
+import { quicSession } from './quic/session';
 import type {
 	FromWorker,
 	PcmChunk,
@@ -24,6 +25,14 @@ const timing = frameTiming();
 /** Frames per second: the host's limit, and what the page asked for. */
 let maxRate: number | undefined;
 let askedRate = 0;
+const quic = quicSession({
+	host: () => new URL(url).hostname,
+	send,
+	video: onVideo,
+	audio: onAudio,
+	keyframe: () => requestKeyframe(true),
+	log: (s) => post({ t: 'log', s }),
+});
 let presentToMain = false;
 let ws: WebSocket | null = null;
 let url = '';
@@ -120,6 +129,7 @@ function disconnected(sock: WebSocket) {
 	if (ws !== sock) return;
 	ws = null;
 	media.reset();
+	quic.reset();
 	sock.close();
 	post({ t: 'status', s: 'closed' });
 	resetDecoder();
@@ -162,6 +172,7 @@ function connect() {
 		const b = new Uint8Array(e.data);
 		switch (b[0]) {
 			case Bin.Video:
+				quic.websocket();
 				onVideo(b);
 				break;
 			case Bin.Clear:
@@ -234,6 +245,8 @@ function onText(s: string) {
 		(m.t === 'voice' ? media.voice : media.camera).attach(url, m.key);
 		return;
 	}
+	if (m.t === 'quic') return quic.offer(m);
+	if (m.t === 'quicEpoch') return quic.epoch(m.seq);
 	if (m.t === 'mic' && !m.on) media.voice.share(false);
 	if (m.t === 'cam') {
 		if (!m.on) media.camera.share(false);
@@ -245,6 +258,7 @@ function onText(s: string) {
 		micUsed = m.micUsed ?? null;
 		encoder = m.encoder ?? null;
 		send(cmd.pong(m.s));
+		quic.ping(m.rtt, m.quic);
 		return;
 	}
 	if (m.t === 'close') {
@@ -270,6 +284,7 @@ function onText(s: string) {
 		layout = m.stripes && m.stripes.length ? m.stripes : [[0, m.h]];
 		resetDecoder();
 		endTracks();
+		quic.hello();
 	}
 	if (m.t === 'hello') hellos++;
 	post(m);
@@ -618,6 +633,7 @@ setInterval(() => {
 	const stats: Stats = {
 		t: 'stats',
 		...media.stats(),
+		...quic.stats(),
 		rtt,
 		micUsed,
 		encoder,
@@ -668,6 +684,9 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 				next: null,
 			}));
 			present(early.splice(0));
+			break;
+		case 'direct':
+			quic.allow(m.on, m.trusted, m.ask);
 			break;
 		case 'retry':
 			connect();
