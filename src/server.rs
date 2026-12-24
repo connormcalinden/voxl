@@ -22,6 +22,8 @@ mod writer;
 #[derive(Clone)]
 pub struct AppState {
     pub hub: Arc<Hub>,
+    /// The flags and names `/diagnostics` needs.
+    pub diagnostics: Arc<crate::diagnostics::Info>,
     /// The desktop backend; file drop into apps (file_drop.rs) needs X11.
     #[cfg(target_os = "linux")]
     pub backend: crate::backend::Backend,
@@ -181,6 +183,7 @@ pub fn router(state: AppState) -> Router {
         .route("/inter.woff2", asset!("inter.woff2", "font/woff2"))
         .route("/healthz", get(health))
         .route("/stats", get(stats))
+        .route("/diagnostics", get(crate::diagnostics::get))
         .route("/ws", get(ws_handler))
         .route("/voice", get(crate::voice::upgrade::<false>))
         .route("/camera", get(crate::voice::upgrade::<true>))
@@ -191,9 +194,16 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn stats(State(s): State<AppState>) -> Response {
-    let st = &s.hub.stats;
-    let clients: Vec<_> = s
-        .hub
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        stats_json(&s.hub).to_string(),
+    )
+        .into_response()
+}
+
+pub(crate) fn stats_json(hub: &Hub) -> serde_json::Value {
+    let st = &hub.stats;
+    let clients: Vec<_> = hub
         .clients
         .lock()
         .iter()
@@ -207,7 +217,7 @@ async fn stats(State(s): State<AppState>) -> Response {
                 "min_rtt_ms": c.min_rtt_ms.load(Ordering::Relaxed), "queue_ms": queue, "others_queue_ms": others, "delivered_kbps": (c.delivered.lock().rate_bps / 1000.0) as u64})
         })
         .collect();
-    let body = serde_json::json!({
+    serde_json::json!({
         "captured": st.captured.load(Ordering::Relaxed),
         "encoded": st.encoded.load(Ordering::Relaxed),
         "bytes": st.bytes.load(Ordering::Relaxed),
@@ -218,19 +228,14 @@ async fn stats(State(s): State<AppState>) -> Response {
         "paintovers": st.paintovers.load(Ordering::Relaxed),
         "keyframes": st.keyframes.load(Ordering::Relaxed),
         "refines": st.refines.load(Ordering::Relaxed),
-        "hardware_stripes": s.hub.hardware_stripes.load(Ordering::Relaxed),
-        "frame_rate": s.hub.frame_rate.load(Ordering::Relaxed),
-        "target_kbps": s.hub.target_kbps.load(Ordering::Relaxed),
+        "hardware_stripes": hub.hardware_stripes.load(Ordering::Relaxed),
+        "frame_rate": hub.frame_rate.load(Ordering::Relaxed),
+        "target_kbps": hub.target_kbps.load(Ordering::Relaxed),
         "damage_events": crate::capture::DAMAGE_EVENTS.load(Ordering::Relaxed),
         "damage_wait_us_total": st.damage_wait_us.load(Ordering::Relaxed),
         "send_lat_us_total": st.send_lat_us.load(Ordering::Relaxed),
         "clients": clients,
-    });
-    (
-        [(header::CONTENT_TYPE, "application/json")],
-        body.to_string(),
-    )
-        .into_response()
+    })
 }
 
 // Large clipboard transfers must make observable progress even on a link
@@ -653,6 +658,7 @@ mod tests {
         let camera = crate::extension::Relay::new(hub.clone());
         let s = AppState {
             hub: hub.clone(),
+            diagnostics: Default::default(),
             #[cfg(target_os = "linux")]
             backend: crate::backend::Backend::X11 { display: None },
             audio: true,
@@ -1004,6 +1010,78 @@ mod tests {
         assert!(matches!(input.try_recv(), Ok(InputEvent::ReleaseAll)));
         assert!(matches!(mic.try_recv(), Ok(MicMsg::Stop(id)) if id == owner));
         assert!(hub.clients.lock().is_empty());
+        server.abort();
+    }
+
+    /// The status and body of `GET path`, with this Authorization header.
+    #[cfg(target_os = "linux")]
+    async fn http_get(
+        addr: std::net::SocketAddr,
+        path: &str,
+        authorization: &str,
+    ) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{authorization}\r\n"
+        );
+        tcp.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        tcp.read_to_string(&mut reply).await.unwrap();
+        let status = reply.split(' ').nth(1).unwrap().parse().unwrap();
+        let body = reply.split_once("\r\n\r\n").unwrap().1;
+        (status, body.to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn diagnostics_need_the_login_and_never_hold_the_password() {
+        use crate::login::{check, Login};
+        let password = crate::login::random_password();
+        let args = [
+            ("basic-auth-password", password.as_str()),
+            ("framerate", "60"),
+            ("title", "Private"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let Fixture { mut state, .. } = fixture(true);
+        state.diagnostics = Arc::new(crate::diagnostics::Info::new(&args, Some(&password)));
+        let login = Arc::new(Login::new(None, password.clone()));
+        // As serve() puts them together.
+        let app = router(state).layer(axum::middleware::from_fn_with_state(login, check));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(tcp, app).await.unwrap();
+        });
+        for (path, header) in [
+            ("/diagnostics", ""),
+            ("/diagnostics?token=wrong", ""),
+            ("/diagnostics", "Authorization: Bearer wrong\r\n"),
+        ] {
+            let (status, body) = http_get(addr, path, header).await;
+            assert_eq!(status, 401, "{path} {header}");
+            assert!(!body.contains("flags"));
+        }
+        let bearer = format!("Authorization: Bearer {password}\r\n");
+        let (status, body) = http_get(addr, "/diagnostics", &bearer).await;
+        assert_eq!(status, 200);
+        assert!(!body.contains(&password) && !body.contains("Private"));
+        let d: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(d["flags"]["framerate"], "60");
+        assert!(d["flags"]["title"].is_string());
+        assert_eq!(d["size"], serde_json::json!({"w": 1280, "h": 800}));
+        assert_eq!(d["read_only"], true);
+        assert_eq!(d["capture"], "x11");
+        assert!(d["os_version"].is_string() && d["log"].is_array());
+        // The same numbers as /stats.
+        let (_, stats) = http_get(addr, "/stats", &bearer).await;
+        let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+        assert_eq!(
+            d["stats"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            stats.as_object().unwrap().keys().collect::<Vec<_>>()
+        );
         server.abort();
     }
 

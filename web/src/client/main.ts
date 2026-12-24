@@ -7,6 +7,7 @@ import { createAudio } from './audio';
 import { createCamera } from './camera';
 import { createClipboard } from './clipboard';
 import { createCursor } from './cursor';
+import { createDiagnostics } from './diagnostics';
 import { createFiles } from './files';
 import { createFrameRate } from './framerate';
 import { setupKeyboard } from './keyboard';
@@ -146,6 +147,7 @@ function main() {
 	const resize = createResize(app);
 	const frameRate = createFrameRate(app);
 	const settings = createSettings(app, camera.device, mic, release);
+	const diagnostics = createDiagnostics(app);
 	mic.setup(false);
 	camera.setup(null);
 	window.addEventListener('pagehide', () => {
@@ -213,6 +215,7 @@ function main() {
 				statusEl.style.display = 'none';
 				break;
 			case 'status':
+				diagnostics.status(m.s);
 				if (m.s === 'closed') {
 					reconnecting = true;
 					app.desk.w = app.desk.h = 0;
@@ -260,12 +263,14 @@ function main() {
 				window.fps = Math.round(m.fps);
 				window.voxlStats = m;
 				settings.stats(m);
+				diagnostics.stats(m);
 				break;
 			case 'canvas':
 				video.showCanvas();
 				break;
 			case 'log':
 				console.warn('[voxl]', m.s);
+				diagnostics.note(m.s);
 				break;
 		}
 	});

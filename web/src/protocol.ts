@@ -3,6 +3,8 @@
 // start with a type byte, text messages are JSON from the server and short
 // comma-separated commands from the client.
 
+import type { DelayReport } from './timing';
+
 /** Type byte of binary messages. */
 export const Bin = {
 	/** Server: H.264 stripe update (16-byte header, then Annex-B). */
@@ -162,6 +164,8 @@ export const VIDEO_HEADER_BYTES = 16;
 // ---- page <-> worker ----
 
 export interface StripeFrame {
+	/** The frame it is part of. */
+	id: number;
 	i: number;
 	y: number;
 	frame: VideoFrame;
@@ -183,6 +187,8 @@ export interface Stats {
 	kbps: number;
 	decodeMs: number;
 	pipeMs: number;
+	/** Where the delay comes from; left out with too few recent frames to say. */
+	delay?: DelayReport;
 	codec: string | null;
 	stripes: number;
 	dropped: number;
