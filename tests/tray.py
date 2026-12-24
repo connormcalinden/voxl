@@ -18,6 +18,8 @@ from pathlib import Path
 
 VOXL = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/voxl").resolve()
 PORT = 6901
+# X servers share /tmp for their locks, so one that no desktop uses.
+DISPLAY = next(n for n in range(7000 + os.getpid() % 900, 9000) if not Path(f"/tmp/.X{n}-lock").exists())
 
 
 def outside():
@@ -134,10 +136,10 @@ def restarted(old):
 
 
 xvfb = subprocess.Popen(
-    [os.environ.get("XVFB", "Xvfb"), ":77", "-screen", "0", "640x480x24", "-nolisten", "tcp"],
+    [os.environ.get("XVFB", "Xvfb"), f":{DISPLAY}", "-screen", "0", "640x480x24", "-nolisten", "tcp"],
     stderr=subprocess.DEVNULL,
 )
-until("Xvfb", lambda: os.path.exists("/tmp/.X11-unix/X77"))
+until("Xvfb", lambda: os.path.exists(f"/tmp/.X11-unix/X{DISPLAY}"))
 name = dbus.service.BusName(WATCHER, bus)
 Watcher(bus, "/StatusNotifierWatcher")
 log = Path(os.environ["HOME"], "log")
@@ -148,7 +150,7 @@ argv += ["--audio-enabled=false"]
 
 def start(*more):
     with log.open("ab") as out:
-        return subprocess.Popen([*argv, *more], env=dict(os.environ, DISPLAY=":77"), stderr=out)
+        return subprocess.Popen([*argv, *more], env=dict(os.environ, DISPLAY=f":{DISPLAY}"), stderr=out)
 
 
 voxl = start()
@@ -227,4 +229,5 @@ try:
     print("ok")
 finally:
     voxl.kill()
-    xvfb.kill()
+    xvfb.terminate()  # removes its lock
+    xvfb.wait()
