@@ -1,0 +1,358 @@
+[
+	{
+		"in": "[2026-12-24T16:06:33Z INFO  voxl::server] listening on http://0.0.0.0:6901",
+		"out": "[2026-12-24T16:06:33Z INFO  voxl::server] listening on http://<any-ip>:6901"
+	},
+	{
+		"in": "listening on https://192.168.178.20:16902",
+		"out": "listening on https://<private-ip>:16902"
+	},
+	{
+		"in": "listening on http://:::6901",
+		"out": "listening on http://[<any-ip>]:6901"
+	},
+	{
+		"in": "listening on https://fd12:3456::7:6901",
+		"out": "listening on https://[<private-ip>]:6901"
+	},
+	{
+		"in": "open http://localhost:6901/?token=0123456789abcdef0123456789abcdef to sign in (the password is 0123456789abcdef0123456789abcdef; choose one with --basic-auth-password or VOXL_PASSWORD)",
+		"out": "open http://localhost:6901/?<query> to sign in (the password is <secret>; choose one with --basic-auth-password or VOXL_PASSWORD)"
+	},
+	{
+		"in": "open http://[fd12:3456::7]:6901/?token=0123456789abcdef0123456789abcdef to sign in",
+		"out": "open http://[<private-ip>]:6901/?<query> to sign in"
+	},
+	{
+		"in": "login on: sign in at https://desk.example.org:6901/ with the password, or open https://desk.example.org:6901/?token=<password>",
+		"out": "login on: sign in at https://<host>:6901/ with the password, or open https://<host>:6901/?<query>"
+	},
+	{
+		"in": "login off (--enable-basic-auth=false): anyone who reaches http://localhost:6901/ can use this desktop",
+		"out": "login off (--enable-basic-auth=false): anyone who reaches http://localhost:6901/ can use this desktop"
+	},
+	{
+		"in": "made a self-signed certificate for 127.0.0.1, ::1, connor-desk, localhost, *.example.org in /home/connor/.config/voxl/voxl-tls.pem; browsers warn about it once",
+		"out": "made a self-signed certificate for <loopback-ip>, <loopback-ip>, <name>, localhost, *.example.org in ~/.config/voxl/voxl-tls.pem; browsers warn about it once",
+		"names": ["connor-desk", "connor"]
+	},
+	{
+		"in": "HTTPS with the certificate /Users/connor/Library/Application Support/voxl/voxl-tls.pem",
+		"out": "HTTPS with the certificate ~/Library/Application Support/voxl/voxl-tls.pem"
+	},
+	{
+		"in": "HTTPS with the certificate C:\\Users\\Connor B\\AppData\\Local\\voxl\\voxl-tls.pem",
+		"out": "HTTPS with the certificate ~\\AppData\\Local\\voxl\\voxl-tls.pem"
+	},
+	{
+		"in": "file transfer: upload and download under /home/connor/Desktop",
+		"out": "file transfer: upload and download under ~/Desktop"
+	},
+	{
+		"in": "uploaded /home/connor/Desktop/My tax (2025).pdf (120034 bytes)",
+		"out": "uploaded <path> (120034 bytes)"
+	},
+	{
+		"in": "zipping /srv/share/Secret plans: Permission denied (os error 13)",
+		"out": "zipping <path>: Permission denied (os error 13)"
+	},
+	{
+		"in": "refused GET /files: this page's address isn't allowed",
+		"out": "refused GET /files: this page's address isn't allowed"
+	},
+	{
+		"in": "portal: restore token saved to /home/connor/.local/state/voxl/portal-restore-token",
+		"out": "portal: restore token saved to ~/.local/state/voxl/portal-restore-token"
+	},
+	{
+		"in": "portal: can't save the restore token to /home/connor/.local/state/voxl/portal-restore-token: No such file or directory (os error 2); the next start will ask again",
+		"out": "portal: can't save the restore token to ~/.local/state/voxl/portal-restore-token: No such file or directory (os error 2); the next start will ask again"
+	},
+	{
+		"in": "portal: no restore token granted; the next start will ask again",
+		"out": "portal: no restore token granted; the next start will ask again"
+	},
+	{
+		"in": "portal: starting the session (with the restore token from the last run)",
+		"out": "portal: starting the session (with the restore token from the last run)"
+	},
+	{
+		"in": "portal input: device \"KWin virtual pointer\": pointer, button, scroll",
+		"out": "portal input: device \"KWin virtual pointer\": pointer, button, scroll"
+	},
+	{
+		"in": "portal input: the desktop's keyboard layout has no key for keysym 0x1f600 (Some('x')); it can't be typed",
+		"out": "portal input: the desktop's keyboard layout has no key for keysym 0x1f600 (Some('x')); it can't be typed"
+	},
+	{
+		"in": "portal input: pointer mapped to 2560x1440 at 1920,0 (by position) for a 2560x1440 capture",
+		"out": "portal input: pointer mapped to 2560x1440 at 1920,0 (by position) for a 2560x1440 capture"
+	},
+	{
+		"in": "audio: default output is now alsa_output.pci-0000_0a_00.4.analog-stereo",
+		"out": "audio: default output is now alsa_output.pci-0000_0a_00.4.analog-stereo"
+	},
+	{
+		"in": "audio: default output is now bluez_output.AC_DE_48_00_11_22.1",
+		"out": "audio: default output is now bluez_output.<mac>.1"
+	},
+	{
+		"in": "microphone: playing into \"Connor’s AirPods Pro\"; apps record from its input",
+		"out": "microphone: playing into \"<name>’s AirPods Pro\"; apps record from its input"
+	},
+	{
+		"in": "microphone off: no output device \"BlackHole\" (install a loopback device, e.g. `brew install blackhole-2ch`, or pick one with --microphone-device). Output devices: Mary Jones's MacBook Pro Speakers, LG HDR 4K",
+		"out": "microphone off: no output device \"BlackHole\" (install a loopback device, e.g. `brew install blackhole-2ch`, or pick one with --microphone-device). Output devices: <name>'s MacBook Pro Speakers, LG HDR 4K"
+	},
+	{
+		"in": "microphone: no $XDG_RUNTIME_DIR, so voxl is not adding its Voxl Microphone input; writing to /tmp/voxl-mic-4242.fifo",
+		"out": "microphone: no $XDG_RUNTIME_DIR, so voxl is not adding its Voxl Microphone input; writing to /tmp/voxl-mic-4242.fifo"
+	},
+	{
+		"in": "microphone: the sound server's pipe source reads /run/user/1000/voxl-mic-4242.fifo",
+		"out": "microphone: the sound server's pipe source reads /run/user/1000/voxl-mic-4242.fifo"
+	},
+	{
+		"in": "microphone off (client 3, 12.5 s, 40 ms dropped, 2 underruns)",
+		"out": "microphone off (client 3, 12.5 s, 40 ms dropped, 2 underruns)"
+	},
+	{
+		"in": "mic clock: 250 wakeups in 5.002s, longest gap 21.3 ms",
+		"out": "mic clock: 250 wakeups in 5.002s, longest gap 21.3 ms"
+	},
+	{
+		"in": "camera: writing to /dev/video10 (\"Voxl\", v4l2loopback), YUYV 1280x720 at 30 fps; apps on the desktop can pick it",
+		"out": "camera: writing to /dev/video10 (\"Voxl\", v4l2loopback), YUYV 1280x720 at 30 fps; apps on the desktop can pick it"
+	},
+	{
+		"in": "camera: added \"Voxl Camera\" (PipeWire node 87); apps on the desktop can pick it",
+		"out": "camera: added \"Voxl Camera\" (PipeWire node 87); apps on the desktop can pick it"
+	},
+	{
+		"in": "Google Meet relay listening on 127.0.0.1:16874",
+		"out": "Google Meet relay listening on <loopback-ip>:16874"
+	},
+	{
+		"in": "capturing display 1 with ScreenCaptureKit at 3456x2234 (direct NV12)",
+		"out": "capturing display 1 with ScreenCaptureKit at 3456x2234 (direct NV12)"
+	},
+	{
+		"in": "display 0: DP-1 2560x1440 at (0, 0) (primary)",
+		"out": "display 0: DP-1 2560x1440 at (0, 0) (primary)"
+	},
+	{
+		"in": "display set to 1728x1117 points (3456x2234 streamed)",
+		"out": "display set to 1728x1117 points (3456x2234 streamed)"
+	},
+	{
+		"in": "capturing 2560x1440 @ 120 fps, preset ultrafast threads 4",
+		"out": "capturing 2560x1440 @ 120 fps, preset ultrafast threads 4"
+	},
+	{
+		"in": "client 7 stalled (12 frames, 850 ms); going on without it",
+		"out": "client 7 stalled (12 frames, 850 ms); going on without it"
+	},
+	{
+		"in": "NVENC unavailable (driver 560.35.3 is too old: needs 570.0 or newer); encoding with x264",
+		"out": "NVENC unavailable (driver 560.35.3 is too old: needs 570.0 or newer); encoding with x264"
+	},
+	{
+		"in": "portal: frames are converted on the GPU: NVIDIA GeForce RTX 3080 Ti (/dev/dri/renderD128)",
+		"out": "portal: frames are converted on the GPU: NVIDIA GeForce RTX 3080 Ti (/dev/dri/renderD128)"
+	},
+	{
+		"in": "configure 0x3a00007 1920x1080 at 10,20",
+		"out": "configure 0x3a00007 1920x1080 at 10,20"
+	},
+	{
+		"in": "smooth scrolling via XTEST device 4 (axes 2/3)",
+		"out": "smooth scrolling via XTEST device 4 (axes 2/3)"
+	},
+	{
+		"in": "VideoToolbox unavailable (OSStatus -12903); encoding with x264",
+		"out": "VideoToolbox unavailable (OSStatus -12903); encoding with x264"
+	},
+	{
+		"in": "screen capture resume failed (timed out); retrying in 1.5s",
+		"out": "screen capture resume failed (timed out); retrying in 1.5s"
+	},
+	{
+		"in": "[2026-12-24T16:06:33.123Z WARN  voxl::mac::screen] no frame from ScreenCaptureKit yet",
+		"out": "[2026-12-24T16:06:33.123Z WARN  voxl::mac::screen] no frame from ScreenCaptureKit yet",
+		"names": ["mac"]
+	},
+	{
+		"in": "accept: Connection reset by peer (os error 104)",
+		"out": "accept: Connection reset by peer (os error 104)"
+	},
+	{
+		"in": "voxl::capture::add at src/capture.rs:120:9",
+		"out": "voxl::capture::add at src/capture.rs:120:9"
+	},
+	{
+		"in": "stripe 0 decoder error: EncodingError: Decoding error.",
+		"out": "stripe 0 decoder error: EncodingError: Decoding error."
+	},
+	{
+		"in": "configure failed NotSupportedError: avc1.640034 at 3840x2160",
+		"out": "configure failed NotSupportedError: avc1.640034 at 3840x2160"
+	},
+	{
+		"in": "drawing on the canvas: tracks not received",
+		"out": "drawing on the canvas: tracks not received"
+	},
+	{
+		"in": "TypeError: x is null at https://desk.example.org:8443/client.js:1:2345",
+		"out": "TypeError: x is null at https://<host>:8443/client.js:1:2345"
+	},
+	{
+		"in": "WebSocket connection to 'wss://voxl.example.org/ws?token=hunter2' failed",
+		"out": "WebSocket connection to 'wss://<host>/ws?<query> failed"
+	},
+	{
+		"in": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+		"out": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+	},
+	{
+		"in": "ANGLE (NVIDIA, Vulkan 1.4.312 (NVIDIA NVIDIA GeForce RTX 3080 Ti (0x00002208)), NVIDIA-580.95.5.0)",
+		"out": "ANGLE (NVIDIA, Vulkan 1.4.312 (NVIDIA NVIDIA GeForce RTX 3080 Ti (0x00002208)), NVIDIA-580.95.5.0)"
+	},
+	{
+		"in": "libvoxl 0.4.1, viewer 9f3c1a2b4d5e6f70, 12.5 MiB, 97.5%, 50.03 Mbps, macOS 26.5",
+		"out": "libvoxl 0.4.1, viewer 9f3c1a2b4d5e6f70, 12.5 MiB, 97.5%, 50.03 Mbps, macOS 26.5"
+	},
+	{
+		"in": "--basic-auth-password=hunter;2, --port=6901",
+		"out": "--basic-auth-password=<secret>, --port=6901"
+	},
+	{
+		"in": "voxl --basic-auth-password hunter2 --tls",
+		"out": "voxl --basic-auth-password <secret> --tls"
+	},
+	{
+		"in": "VOXL_PASSWORD='two words' voxl",
+		"out": "VOXL_PASSWORD='<secret>' voxl"
+	},
+	{
+		"in": "{\"password\":\"a\\\"b\",\"port\":6901,\"token\":null}",
+		"out": "{\"password\":\"<secret>\",\"port\":6901,\"token\":null}"
+	},
+	{
+		"in": "body \"{\\\"token\\\":\\\"hunter2\\\",\\\"fps\\\":60}\"",
+		"out": "body \"{\\\"token\\\":\\\"<secret>\\\",\\\"fps\\\":60}\""
+	},
+	{
+		"in": "{\"t\":\"voice\",\"key\":\"hunter2\",\"session\":\"x9\"}",
+		"out": "{\"t\":\"voice\",\"key\":\"<secret>\",\"session\":\"<secret>\"}"
+	},
+	{
+		"in": "frame 12 key=true size=1200 session=q7Zp",
+		"out": "frame 12 key=true size=1200 session=<secret>"
+	},
+	{
+		"in": "Authorization: Basic dm94bDpodW50ZXIy",
+		"out": "Authorization: <secret>"
+	},
+	{
+		"in": "\"cookie\": \"voxl=hunter2; a=b\", \"host\": \"x\"",
+		"out": "\"cookie\": \"<secret>\", \"host\": \"x\""
+	},
+	{
+		"in": "sent Bearer eyJhbGciOi.J9.x-y",
+		"out": "sent Bearer <secret>"
+	},
+	{
+		"in": "basic authentication is on",
+		"out": "basic authentication is on"
+	},
+	{
+		"in": "proxy http://bob:hunter2@proxy.corp:3128/ refused",
+		"out": "proxy http://<secret>@<host>:3128/ refused"
+	},
+	{
+		"in": "GET /ws?token=hunter2&x=1 failed",
+		"out": "GET /ws?token=<secret> failed"
+	},
+	{
+		"in": "got dGhpcyBpcyBhIHNlY3JldCE0Nzg5 back, and 7d444840-9dc0-11d1-b245-5ffdce74fad2",
+		"out": "got <secret> back, and <secret>"
+	},
+	{
+		"in": "target x86_64-unknown-linux-gnu, voxl-aarch64-apple-darwin-0.4.1",
+		"out": "target x86_64-unknown-linux-gnu, voxl-aarch64-apple-darwin-0.4.1"
+	},
+	{
+		"in": "peers 10.1.2.3:5000, 172.20.0.9, 100.101.102.103 and 8.8.8.8.",
+		"out": "peers <private-ip>:5000, <private-ip>, <private-ip> and <public-ip>."
+	},
+	{
+		"in": "from fe80::1c2d:3eff:fe4f:5a6b%enp5s0: refused",
+		"out": "from <private-ip>: refused"
+	},
+	{
+		"in": "[2001:db8::5]:443 and 2001:db8:1:2:3:4:5:6, ::ffff:192.168.1.5",
+		"out": "[<public-ip>]:443 and <public-ip>, <private-ip>"
+	},
+	{
+		"in": "bound to [::]:6901",
+		"out": "bound to [<any-ip>]:6901"
+	},
+	{
+		"in": "card enx00e04c680001 ac:de:48:00:11:22 AC-DE-48-00-11-22 acde.4800.1122",
+		"out": "card enx<mac> <mac> <mac> <mac>"
+	},
+	{
+		"in": "version 1.2.3, 256.1.1.1, 1.2.3.4.5 and v1.2.3.4 at 16:06:33",
+		"out": "version 1.2.3, 256.1.1.1, 1.2.3.4.5 and v1.2.3.4 at 16:06:33"
+	},
+	{
+		"in": "Connor-Desk: connor logged in, reconnected",
+		"out": "<name>: <name> logged in, reconnected",
+		"names": ["connor-desk", "connor"]
+	},
+	{
+		"in": "lookup nas.local and mail.example.com. failed for bob@studio",
+		"out": "lookup <host> and <host>. failed for <name>@<host>"
+	},
+	{
+		"in": "com.apple.screencapture, libx264.so, client.js, org.freedesktop.portal.Desktop, playwright@1.66.0",
+		"out": "com.apple.screencapture, libx264.so, client.js, org.freedesktop.portal.Desktop, playwright@1.66.0"
+	},
+	{
+		"in": "PulseAudio's Monitor and NVIDIA's Encoder",
+		"out": "PulseAudio's Monitor and NVIDIA's Encoder"
+	},
+	{
+		"in": "Jürgen: grüße JÜRGENs 😀 jürgen",
+		"out": "<name>: grüße JÜRGENs 😀 <name>",
+		"names": ["Jürgen"]
+	},
+	{
+		"in": "cannot open \"/home/bob/My Films/a b.mp4\" (gone)",
+		"out": "cannot open \"~/<path>\" (gone)"
+	},
+	{
+		"in": "/home/bob/src/voxl/target/debug/voxl: started",
+		"out": "~/<path>: started"
+	},
+	{
+		"in": "/mnt/disk/home/bob/Downloads/cv.pdf, /Users/Shared/x",
+		"out": "/mnt/disk/home/<name>/Downloads/<path>, /Users/Shared/x"
+	},
+	{
+		"in": "path \"C:\\\\Users\\\\bob\\\\Documents\\\\cv.docx\"",
+		"out": "path \"~\\\\Documents\\\\<path>\""
+	},
+	{
+		"in": "first bob@studio\nsecond 10.0.0.7",
+		"out": "first <name>@<host>\nsecond <private-ip>"
+	},
+	{
+		"in": "cannot read ~/Documents/cv.pdf or ~/diary.txt, ~ or a~/b",
+		"out": "cannot read ~/Documents/<path> or ~/<path>, ~ or a~/b"
+	},
+	{
+		"in": "http://nas.example.org/home/bob/x?y",
+		"out": "http://<host>/home/<name>/<path>"
+	}
+]

@@ -27,6 +27,7 @@ mod corners;
 mod desktop;
 #[cfg(target_os = "linux")]
 mod desktop_x11;
+mod diagnostics;
 mod encoder;
 mod exact;
 mod extension;
@@ -40,6 +41,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod input_x11;
 mod login;
+mod logring;
 #[cfg(target_os = "macos")]
 mod mac;
 mod mic;
@@ -52,6 +54,7 @@ mod portal;
 mod qp;
 mod rate;
 mod record;
+mod redact;
 #[cfg(any(target_os = "macos", test))]
 mod rich;
 mod rt;
@@ -208,8 +211,7 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         }
         return;
     }
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .try_init();
+    logring::init("info");
     // A panic on any thread ends the process, as in voxl's own release build (panic = "abort"),
     // rather than leaving the server up without that thread when the embedder unwinds.
     #[cfg(panic = "unwind")]
@@ -588,8 +590,16 @@ async fn serve(a: HashMap<String, String>) {
     // Ctrl+C does. X11 keeps SIGHUP's default.
     #[cfg(all(target_os = "linux", feature = "portal"))]
     let on_hangup = !backend.is_x11();
+    // The login (see login.rs): a password, given or made up at startup, unless
+    // --enable-basic-auth=false.
+    let login =
+        login::Login::from_args(&a).map(|(l, generated)| (std::sync::Arc::new(l), generated));
     let state = server::AppState {
         hub: hub.clone(),
+        diagnostics: std::sync::Arc::new(diagnostics::Info::new(
+            &a,
+            login.as_ref().map(|(l, _)| l.password()),
+        )),
         audio: audio_on,
         epoch: Instant::now(),
         files,
@@ -619,10 +629,6 @@ async fn serve(a: HashMap<String, String>) {
         a.get("allowed-hosts").map(|s| s.as_str()),
         a.get("allowed-origins").map(|s| s.as_str()),
     ));
-    // The login (see login.rs): a password, given or made up at startup, unless
-    // --enable-basic-auth=false.
-    let login =
-        login::Login::from_args(&a).map(|(l, generated)| (std::sync::Arc::new(l), generated));
     let mut app = server::router(state);
     if let Some((l, _)) = &login {
         app = app.layer(axum::middleware::from_fn_with_state(

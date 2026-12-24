@@ -13,12 +13,17 @@ import type {
 	StripeFrame,
 	ToWorker,
 } from './protocol';
+import { frameTiming } from './timing';
 
 declare const self: DedicatedWorkerGlobalScope;
 
 const noDraw = /nodraw/.test(self.location.search);
 const media = uplink(post, send);
 const exact = exactLayer();
+const timing = frameTiming();
+/** Frames per second: the host's limit, and what the page asked for. */
+let maxRate: number | undefined;
+let askedRate = 0;
 let presentToMain = false;
 let ws: WebSocket | null = null;
 let url = '';
@@ -236,6 +241,7 @@ function onText(s: string) {
 	}
 	if (m.t === 'ping') {
 		rtt = m.rtt || null;
+		timing.rtt(m.rtt ?? 0);
 		micUsed = m.micUsed ?? null;
 		encoder = m.encoder ?? null;
 		send(cmd.pong(m.s));
@@ -247,6 +253,8 @@ function onText(s: string) {
 	}
 	if (m.t === 'hello' && canvas) {
 		failures = 0;
+		maxRate = m.maxFrameRate;
+		timing.rate(maxRate, askedRate);
 		clipChunks = !!m.clipChunks;
 		if (m.readOnly) media.reset();
 		else media.capabilities(!!m.mediaUplinks);
@@ -280,6 +288,7 @@ function resetDecoder() {
 	for (const g of early.splice(0)) g.frame.close();
 	frames.clear();
 	order.length = 0;
+	timing.reset();
 }
 
 function requestKeyframe(always = false) {
@@ -363,11 +372,12 @@ function makeDecoder(i: number, codec: string): VideoDecoder {
 			const id = sd.ids.get(frame.timestamp);
 			sd.ids.delete(frame.timestamp);
 			const f = id === undefined ? undefined : frames.get(id);
-			if (!f) {
+			if (id === undefined || !f) {
 				frame.close();
 				return;
 			}
-			f.got.push({ i, y: layout[i] ? layout[i][0] : 0, frame });
+			f.got.push({ id, i, y: layout[i] ? layout[i][0] : 0, frame });
+			timing.decoded(id, performance.now());
 			flush();
 		},
 		error: (e) => {
@@ -392,7 +402,7 @@ function makeDecoder(i: number, codec: string): VideoDecoder {
 interface Out {
 	writer: WritableStreamDefaultWriter<VideoFrame>;
 	writing: boolean;
-	next: VideoFrame | null;
+	next: StripeFrame | null;
 }
 /** One <video> track per stripe, once the page has built them for this layout. */
 let outs: Out[] = [];
@@ -404,7 +414,7 @@ let hellos = 0;
 /** The page is building new tracks: end the old ones. */
 function endTracks() {
 	for (const o of outs) {
-		o.next?.close();
+		o.next?.frame.close();
 		o.next = null;
 		o.writer.close().catch(() => {});
 	}
@@ -423,21 +433,22 @@ function useCanvas(why: string) {
 }
 
 // At most one write in flight per track; a newer frame replaces a waiting one.
-function write(o: Out, frame: VideoFrame) {
+function write(o: Out, g: StripeFrame) {
 	if (o.writing) {
-		o.next?.close();
-		o.next = frame;
+		o.next?.frame.close();
+		o.next = g;
 		return;
 	}
 	o.writing = true;
+	timing.shown(g.id, performance.now());
 	o.writer
-		.write(frame)
+		.write(g.frame)
 		.catch((e) => {
 			if (outs.includes(o)) useCanvas(String(e));
 		})
 		.finally(() => {
 			// The track closes frames it takes, but not ones it refuses or gets a copy of.
-			frame.close();
+			g.frame.close();
 			o.writing = false;
 			const next = o.next;
 			o.next = null;
@@ -449,6 +460,7 @@ function draw(parts: StripeFrame[]) {
 	for (const g of parts) {
 		if (ctx && !noDraw) ctx.drawImage(g.frame, 0, g.y);
 		g.frame.close();
+		timing.shown(g.id, performance.now());
 	}
 }
 
@@ -464,7 +476,7 @@ function present(parts: StripeFrame[]) {
 	}
 	for (const g of parts) {
 		const o = outs[g.i];
-		if (o) write(o, g.frame);
+		if (o) write(o, g);
 		else g.frame.close();
 	}
 }
@@ -507,7 +519,10 @@ function onVideo(b: Uint8Array) {
 		order.push(h.frame);
 		st.pipeMs += h.pipe / 10;
 	}
-	if (--f.due === 0) send(cmd.received(h.frame));
+	if (--f.due === 0) {
+		send(cmd.received(h.frame));
+		timing.arrived(h.frame, h.pipe / 10, performance.now());
+	}
 	const sd = stripeState(h.stripe);
 	if (sd.waitingKey && !h.key) {
 		f.need--;
@@ -610,6 +625,7 @@ setInterval(() => {
 		kbps: (st.bytes * 8) / 1000 / dt,
 		decodeMs: n ? st.decodeMs / n : 0,
 		pipeMs: n ? st.pipeMs / n : 0,
+		delay: timing.report(now),
 		codec: stripes[0]?.codec ?? null,
 		stripes: layout.length,
 		dropped: st.dropped,
@@ -661,6 +677,10 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 				media.voice.share(m.d === cmd.mic(true));
 			if (m.d === cmd.camera(true) || m.d === cmd.camera(false))
 				media.camera.share(m.d === cmd.camera(true));
+			if (m.d.startsWith('fr,')) {
+				askedRate = Number(m.d.slice(3));
+				timing.rate(maxRate, askedRate);
+			}
 			send(m.d);
 			break;
 		case 'sendBin':

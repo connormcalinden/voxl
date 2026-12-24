@@ -177,7 +177,8 @@ Files and recordings:
   -h, --help                    print this and exit
   -V, --version                 print the version and exit
 
-Agents and scripts can use GET /screenshot, /record and /wait; see
+Agents and scripts can use GET /screenshot, /record, /wait and /diagnostics (how voxl
+runs and its last log lines, without private details, for a bug report); see
 https://github.com/tembo/voxl#for-agents-and-scripts
 ";
 
@@ -188,6 +189,14 @@ fn desktop() -> String {
         return format!("{}{CAMERA}{}", &DESKTOP[..i], &DESKTOP[i..]);
     }
     DESKTOP.to_string()
+}
+
+/// Whether this voxl's help has a flag of that name.
+pub fn lists(flag: &str) -> bool {
+    [USAGE, &desktop(), PORTAL, FILES]
+        .iter()
+        .flat_map(|text| text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')))
+        .any(|word| word.strip_prefix("--") == Some(flag))
 }
 
 /// Which of the two the arguments ask for, if either. Help wins over version.
@@ -254,6 +263,13 @@ mod tests {
             request(&args(&["--version", "--help"])),
             Some(Request::Help)
         );
+    }
+
+    #[test]
+    fn lists_whole_flag_names_only() {
+        assert!(lists("port") && lists("basic-auth-password") && lists("read-only"));
+        assert!(lists("max-kbps") && lists("min-kbps"));
+        assert!(!lists("por") && !lists("") && !lists("hunter2") && !lists("true"));
     }
 
     #[test]
