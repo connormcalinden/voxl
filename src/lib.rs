@@ -64,6 +64,7 @@ mod tls;
 mod video;
 mod voice;
 mod wait;
+mod wake;
 mod webcam;
 #[cfg(windows)]
 mod win;
@@ -174,6 +175,15 @@ pub(crate) fn truthy(v: Option<&String>, default: bool) -> bool {
 /// told to stop. Takes over the calling thread, which on macOS has to be the main thread.
 pub fn run(args: impl IntoIterator<Item = String>) {
     let args: Vec<String> = args.into_iter().collect();
+    // `voxl wake ...` is a command of its own: no server, and its own --help. Only as the
+    // first word, so a flag's value (--title wake) stays one.
+    if args.first().is_some_and(|a| a == "wake") {
+        let code = wake::cli::run(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--update-id") {
         println!("{}", env!("VOXL_VIEWER"));
         return;
@@ -724,6 +734,16 @@ async fn serve(a: HashMap<String, String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wake_is_a_command_and_other_words_are_still_ignored() {
+        let args = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // Returns, so it started no server.
+        super::run(args(&["wake", "--help"]));
+        let flags = super::parse_args(args(&["wakeup", "--port", "1", "--title", "wake", "x"]));
+        assert_eq!((&*flags["port"], &*flags["title"]), ("1", "wake"));
+        assert_eq!(flags.len(), 2);
+    }
+
     #[test]
     fn x264_after_four_quick_restarts() {
         let file = std::env::temp_dir().join(format!("voxl-starts-{}", std::process::id()));

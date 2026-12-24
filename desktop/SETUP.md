@@ -78,6 +78,67 @@ Leave that terminal open. Visit **http://127.0.0.1:16901/** in Chrome, Brave or 
 
 If the camera is black, check the viewer camera permission, the selected Meet camera, and the host terminal for a relay error. The picture clears when sharing stops or the viewer disconnects. If the mic is missing, reload the extension (version 1.5.0) and refresh Meet. Check that the toolbar microphone is on and the browser supports audio track generation. The mic goes silent on mute or disconnect. For supported Linux desktop applications you can use the optional native PipeWire camera by passing `./start --camera-extension=false --camera-enabled` instead of using the Meet extension.
 
+## 5. Wake a sleeping host from another one
+
+A sleeping computer can't answer its own Voxl page. If another computer on the same network runs Voxl and is awake, that one can wake it. Open its page, then **Session settings → Machines**. Add the sleeping computer once, with its name and MAC address, and click **Wake**. Its MAC address is shown in the same place on its own page. From a terminal, use
+
+```sh
+./voxl wake --list             # saved machines, and this computer's MAC addresses
+./voxl wake "Office Mac"       # or a MAC address: ./voxl wake 58:11:22:ab:cd:ef
+```
+
+The **Machines** section also says what Voxl found that would stop this computer being woken. Voxl only reads those settings. It never changes them.
+
+**What works, and what can't**
+
+| The host is | Mac, Apple silicon | Linux PC |
+| --- | --- | --- |
+| Asleep, on a network cable | Should work with **Wake for network access** on. Test yours, as some people report that it isn't reliable | Works if the network card, its driver and the BIOS support it and wake-on-LAN is on |
+| Asleep, on Wi-Fi | Often fails. It depends on the router, and Apple doesn't promise it | Usually can't. Few Wi-Fi cards support it, and it needs its own setup |
+| Hibernated or shut down | Can't be woken. Someone has to press the power button | Only on a cable, and only if the BIOS allows it. Many PCs need a setting for it |
+| A laptop on battery | Only if its setting is **Always** | Usually can't |
+| Unplugged, or its power strip is off | Can't be woken | Can't be woken |
+
+- The packet doesn't cross to another network. The Voxl that sends it must be on the same local network as the sleeping computer, not only on the same VPN.
+- Waking a computer doesn't unlock or sign in to it. After a full start, Voxl runs only once its user has signed in.
+- A Voxl address behind a reverse proxy answers even while the computer behind it sleeps. For the awake check, save the computer's own address, such as `http://192.168.1.20:6901`. If it only listens on 127.0.0.1, leave the address out.
+
+### Mac
+
+1. On a desktop Mac, turn on **System Settings → Energy → Wake for network access**. On a laptop it is under **Battery → Options**: choose **Only on Power Adapter** or **Always**. To see the setting in a terminal, run `pmset -g custom | grep womp`. 1 means on.
+2. Use a network cable. The built-in port is the safest choice, because a USB or Thunderbolt adapter can lose power during sleep. Use the MAC address of the port the cable is in.
+3. Keep a laptop on its power adapter with the lid open or a display connected. Apple doesn't document waking a closed laptop.
+4. Put the Mac to sleep, wait a few minutes, and try it before you rely on it. `pmset -g log | grep -i wake` shows later what woke it.
+
+A woken Mac may keep its screen dark and go back to sleep within a minute. Open its Voxl page soon: connecting turns the screen on. If the Mac doesn't wake reliably, turn on **Prevent automatic sleeping when the display is off** in the same settings. It then stays reachable with its screen off.
+
+When a Mac sends the packets, macOS may ask whether Voxl may find devices on your local network. Allow it, or nothing is sent. The setting is under **Privacy & Security → Local Network**.
+
+### Linux
+
+1. Find the network card's name with `ip link`, then check it. `sudo` is needed because Linux hides this setting from other users.
+
+   ```sh
+   sudo ethtool eno1 | grep Wake-on
+   ```
+
+   `Supports Wake-on` must contain `g`. `Wake-on: g` means it is on, and `d` means off.
+
+2. To turn it on for good with NetworkManager (CachyOS, Fedora, Ubuntu desktop), run this with your card's name, then restart the computer.
+
+   ```sh
+   nmcli connection modify "$(nmcli -e no -g GENERAL.CONNECTION device show eno1)" 802-3-ethernet.wake-on-lan magic
+   ```
+
+   With systemd-networkd, set `WakeOnLan=magic` in the card's `.link` file. `sudo ethtool -s eno1 wol g` turns it on until the next restart.
+
+3. If you use TLP, set `WOL_DISABLE=N` in its configuration. It turns wake-on-LAN off otherwise.
+4. To wake the PC after it is shut down, turn on wake-on-LAN in the BIOS as well. It can be called **Wake on LAN**, **Power On By PCI-E** or **Resume by LAN**. Turn off **ErP** or **Deep Sleep**, which cut the card's power. If the light at the network port goes out when the PC is off, it can't be woken.
+
+### Windows
+
+In Device Manager, open the network card's properties. Under **Power Management**, tick **Allow this device to wake the computer** and **Only allow a magic packet to wake the computer**. This works from sleep and hibernation. Windows doesn't support it after a normal shutdown, because **fast startup** turns it off.
+
 ## Licenses
 
 Voxl is MIT licensed. The executables include [x264](https://www.videolan.org/developers/x264.html) (GPL-2.0-or-later), so the executables as a whole are under the GPL. Their complete source is [this fork](https://github.com/connormcalinden/voxl) at the release's tag, with x264's patches in `patches/x264` and the x264 version and build steps in `desktop/build`. The Mac executable also includes [Opus](https://opus-codec.org/) (BSD).

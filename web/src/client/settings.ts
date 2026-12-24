@@ -3,6 +3,7 @@ import type { App } from './app';
 import { el } from './app';
 import { preference, remember } from './device';
 import type { createDevice } from './device';
+import { createMachines } from './machines';
 
 type Device = ReturnType<typeof createDevice>;
 
@@ -24,6 +25,7 @@ export function createSettings(
 		'meta[name="voxl-viewer"]'
 	)?.content;
 	const history = document.getElementById('history')!;
+	const machines = createMachines(app);
 	const samples: number[] = [];
 	let resumeCamera = false;
 	let resumeMic = false;
@@ -43,6 +45,7 @@ export function createSettings(
 		panel.showModal();
 		cam.open();
 		mic.open();
+		machines.open();
 		draw();
 	});
 	panel.addEventListener('keydown', (e) => e.stopPropagation());
@@ -173,6 +176,7 @@ export function createSettings(
 		upgrade.dataset.version = m.viewer;
 		retry.hidden = true;
 		el('release-input').hidden = app.readOnly;
+		machines.connected();
 		connection.textContent = 'Connected';
 		connection.classList.add('connected');
 		draw();
@@ -188,6 +192,7 @@ export function createSettings(
 		connection.textContent = 'Reconnecting';
 		retry.hidden = false;
 		el('release-input').hidden = true;
+		machines.disconnected();
 		latest = undefined;
 		el('uplink').hidden = true;
 		samples.length = 0;
