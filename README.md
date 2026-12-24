@@ -357,6 +357,24 @@ settings** shows which one is in use, the loss and how many packets were repaire
 **Direct connection** there to stay on the WebSocket in that browser; `--quic=false` turns
 it off for everyone and leaves the UDP port closed.
 
+### The tray icon
+
+On a Mac, and on a Wayland desktop through the portal, voxl shows an icon in the menu bar or the
+system tray. Its menu says who is connected and where to connect, and has the settings you would
+otherwise give as flags: frame rate, quality, data limit, encoder, sound, clipboard, file
+transfers and so on. (GNOME needs its AppIndicator extension to show such icons. Windows has none
+yet.)
+
+- voxl restarts four seconds after your last choice, in the same process. Viewers reconnect by
+  themselves.
+- What you pick is kept in `~/.config/voxl/settings-<port>.json` and applies instead of the flag
+  of the same name. **Undo all changes made here** goes back to the flags.
+- If voxl doesn't stay up for 20 seconds with a change, it undoes that change at its next start.
+- The address, the port and the login aren't in the menu. **Viewers can only watch** can't be
+  turned on while a viewer is in control, as they couldn't turn it off again.
+- `--tray=false` removes the icon and ignores what was picked. `--tray` shows it on an X11
+  display too.
+
 ### Waking a sleeping machine
 
 A sleeping computer can't answer, so another one on the same network has to send the wake

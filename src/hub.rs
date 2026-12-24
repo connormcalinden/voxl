@@ -342,6 +342,8 @@ pub struct Hub {
     #[cfg(target_os = "macos")]
     pub input_floor: AtomicU64,
     pub clients: Mutex<Vec<Arc<Client>>>,
+    /// When a viewer last did something on the desktop (`now_ms`).
+    pub last_input: AtomicU64,
     /// Signalled whenever clients connect, disconnect or toggle audio.
     pub clients_cv: Condvar,
     pub next_id: AtomicU64,
@@ -405,6 +407,13 @@ impl PasteEcho {
     }
 }
 
+/// For `last_input`: milliseconds since 1970.
+pub fn now_ms() -> u64 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |t| t.as_millis() as u64)
+}
+
 /// The hardware encoder of this platform.
 pub const HARDWARE: &str = if cfg!(target_os = "macos") {
     "VideoToolbox"
@@ -422,6 +431,7 @@ impl Hub {
             #[cfg(target_os = "macos")]
             input_floor: AtomicU64::new(0),
             clients: Mutex::new(Vec::new()),
+            last_input: AtomicU64::new(0),
             clients_cv: Condvar::new(),
             next_id: AtomicU64::new(1),
             stats: Stats::default(),

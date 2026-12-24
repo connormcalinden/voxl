@@ -41,6 +41,12 @@ else
   esac
   echo "VideoToolbox may not work on this Mac. Voxl encodes with x264 unless started with --encoder=videotoolbox, so this doesn't stop the update."
 fi
+# Shows the menu bar icon for a second, for information only.
+if (echo '{"tip":"","items":[]}'; sleep 1) | ./voxl tray-helper; then
+  echo "The menu bar icon works."
+else
+  echo "The menu bar icon doesn't work on this Mac. Nothing else in Voxl needs it, so this doesn't stop the update."
+fi
 # Whether another machine's Voxl can wake this Mac, for information only. This reads the
 # setting and sends nothing; SETUP.md says more.
 echo "Checking whether this Mac can be woken over the network, for information only:"

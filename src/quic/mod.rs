@@ -18,7 +18,7 @@
 //! last one, so that a viewer can tell a new epoch's first message from a missing one: a
 //! `seq` that far ahead isn't waited for or asked for again.
 
-mod addresses;
+pub mod addresses;
 mod cert;
 mod congestion;
 mod fec;

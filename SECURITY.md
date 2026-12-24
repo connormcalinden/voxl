@@ -51,6 +51,8 @@ voxl runs with `--read-only`, type, click, use the clipboard and move files. So:
   viewers can use them. They hold voxl's settings and its last 200 log lines, with
   passwords, tokens, addresses and names taken out. That is done by pattern and can miss
   something, so read a report before you publish it. voxl never sends one anywhere.
+- **The tray icon:** a viewer in control of the desktop can use its menu, like anything else on
+  that desktop. It can't change the address, the port or the login.
 - **Waking machines:** a signed-in viewer can change the list in `peers.json`, wake the
   machines in it and see whether they answer. For that, voxl connects to the addresses in
   the list, so such a viewer can find out which addresses and ports on this machine's

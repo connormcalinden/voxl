@@ -65,6 +65,8 @@ mod screen;
 mod screen_x11;
 mod server;
 mod tls;
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+mod tray;
 mod video;
 /// Only its decisions, for the tests: on a Mac it's mac::virtual_host.
 #[cfg(all(test, not(target_os = "macos")))]
@@ -192,6 +194,11 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         }
         return;
     }
+    // The process that shows the tray icon (tray/mod.rs), started by voxl itself.
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+    if args.first().is_some_and(|a| a == tray::HELPER) {
+        tray::helper();
+    }
     if args.iter().any(|a| a == "--update-id") {
         println!("{}", env!("VOXL_VIEWER"));
         return;
@@ -234,6 +241,8 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         return;
     }
     logring::init("info");
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+    let a = tray::apply(a);
     // A panic on any thread ends the process, as in voxl's own release build (panic = "abort"),
     // rather than leaving the server up without that thread when the embedder unwinds.
     #[cfg(panic = "unwind")]
@@ -726,6 +735,24 @@ async fn serve(a: HashMap<String, String>) {
         ),
         None => log::info!("login off (--enable-basic-auth=false): anyone who reaches {page} can use this desktop"),
     }
+    // --tray: an icon with voxl's settings, on a desktop somebody may be sitting at.
+    #[cfg(target_os = "macos")]
+    let live = true;
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    let live = on_hangup;
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+    if truthy(a.get("tray"), live) {
+        let made_up = login.as_ref().filter(|(_, generated)| *generated);
+        let password = made_up.map(|(l, _)| l.password().to_string());
+        let place = match addr.parse::<std::net::IpAddr>() {
+            Ok(ip) if !ip.is_loopback() => quic::addresses::candidates(ip)
+                .first()
+                .map(|ip| format!("{scheme}://{}/", std::net::SocketAddr::new(*ip, port))),
+            _ => None,
+        };
+        let place = place.unwrap_or_else(|| page.clone());
+        tray::start(hub.clone(), a.clone(), place, password);
+    }
     let shutdown_hub = hub.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
@@ -750,6 +777,8 @@ async fn serve(a: HashMap<String, String>) {
         #[cfg(windows)]
         let _ = tokio::signal::ctrl_c().await;
         log::info!("shutting down");
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "portal")))]
+        tray::stopping();
         if let Some(tx) = shutdown_hub.input.lock().as_ref() {
             let _ = tx.send(input::InputEvent::Shutdown);
         }

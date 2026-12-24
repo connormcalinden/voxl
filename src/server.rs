@@ -456,6 +456,8 @@ fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
     #[cfg(not(target_os = "macos"))]
     let _ = client;
     if let Some(tx) = input.as_ref() {
+        hub.last_input
+            .store(crate::hub::now_ms(), Ordering::Relaxed);
         let _ = tx.send(event);
     }
 }

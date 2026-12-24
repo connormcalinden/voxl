@@ -97,6 +97,7 @@ const SHOWN: &[(&str, Kind)] = {
         ("show-cursor", Bool),
         ("stripes", Number),
         ("tls", Bool),
+        ("tray", Bool),
         ("video-bitrate", Number),
         ("virtual-display", OneOf(&["auto", "on", "off"])),
     ]

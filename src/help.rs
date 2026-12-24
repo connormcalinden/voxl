@@ -103,6 +103,9 @@ A Wayland desktop through the XDG desktop portal (experimental):
                                 or a $DISPLAY that isn't XWayland's points at X11)
   --display                     with portal: the monitor to stream, by connector
                                 name (DP-1) or index from the left (default: all)
+  --tray                        with portal: an icon in the system tray with voxl's
+                                settings (default true). What is picked there
+                                applies instead of the flags; false also ignores that
   --show-cursor                 with portal: draw the cursor into the video
                                 (default: true with --read-only, else false)
   --portal-capture              auto: convert frames on the GPU where that works,
@@ -131,6 +134,9 @@ Desktop (this Mac's screen):
                                 gets it at once; off (default auto)
   --check-virtual-display       test adding, capturing and removing an extra
                                 display, and exit
+  --tray                        an icon in the menu bar with voxl's settings
+                                (default true). What is picked there applies
+                                instead of the flags; false also ignores that
   --max-capture-pixels          pixel budget for the automatic scale
                                 (default 4096000)
   --encoder                     x264 (default) or videotoolbox (the Mac's media

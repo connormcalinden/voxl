@@ -6,7 +6,7 @@ mod api;
 pub mod cli;
 mod interfaces;
 mod packet;
-mod peers;
+pub(crate) mod peers;
 mod setup;
 #[cfg(test)]
 mod tests;
