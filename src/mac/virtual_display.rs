@@ -621,9 +621,16 @@ fn pause() {
 fn wait_for(id: u32, want: Spec, ended: &AtomicBool) -> Result<(), String> {
     let start = Instant::now();
     let mut sized: Option<Instant> = None;
+    let mut main: Option<Instant> = None;
     loop {
         let now = look(id);
         let seen = plan::judge(&now, want);
+        // It must never keep the menu bar. macOS may pass it around while displays change.
+        if seen != Seen::Main {
+            main = None;
+        } else if main.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(500) {
+            return Err("macOS made it the main display".into());
+        }
         match seen {
             Seen::Ready => return Ok(()),
             Seen::Unconfirmed | Seen::Scale => {
@@ -663,6 +670,8 @@ struct Display {
     object: Option<Retained<AnyObject>>,
     id: u32,
     limit: (u32, u32),
+    /// How it was asked for (`Attempt::both`): resizing has to ask in the same way.
+    both: bool,
     ended: Arc<AtomicBool>,
     _queue: DispatchRetained<DispatchQueue>,
 }
@@ -687,6 +696,7 @@ impl Display {
                 object: Some(made),
                 id: 0,
                 limit: a.limit,
+                both: a.both,
                 ended,
                 _queue: queue,
             };
@@ -826,13 +836,9 @@ impl VirtualDisplay {
         if self.alive() && want == self.spec {
             return Ok(());
         }
-        let limit = self.display.limit;
+        let (limit, both) = (self.display.limit, self.display.both);
         let pixels = want.pixels();
-        let ask = |spec| Attempt {
-            spec,
-            limit,
-            both: false,
-        };
+        let ask = |spec| Attempt { spec, limit, both };
         if self.alive() && pixels.0 <= limit.0 && pixels.1 <= limit.1 {
             let changed = self
                 .display

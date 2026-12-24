@@ -209,7 +209,7 @@ pub fn run(args: impl IntoIterator<Item = String>) {
     }
     #[cfg(target_os = "macos")]
     if args.iter().any(|a| a == "--check-virtual-display") {
-        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
             .format_timestamp(None)
             .try_init();
         mac::check_virtual::run();

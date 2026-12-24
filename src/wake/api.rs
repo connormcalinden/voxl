@@ -139,6 +139,10 @@ async fn answers(url: &str, lookups: Arc<Semaphore>) -> bool {
     let Ok((host, port)) = peers::address(url) else {
         return false;
     };
+    // An address needs no lookup, so slow ones can't hold it up.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return tokio::net::TcpStream::connect((ip, port)).await.is_ok();
+    }
     let Ok(running) = lookups.acquire_owned().await else {
         return false;
     };
@@ -313,7 +317,7 @@ async fn wake(State(api): State<Arc<Api>>, headers: HeaderMap, data: Bytes) -> R
                 return Ok((retry, refuse(StatusCode::TOO_MANY_REQUESTS, &why)).into_response());
             }
             let sent = (api.wake)(peer.mac).map_err(failed)?;
-            log::info!("sent {sent} wake packets for {:?}", peer.name);
+            log::info!("sent {sent} wake packets");
             Ok(axum::Json(json!({ "sent": sent })).into_response())
         })
         .await

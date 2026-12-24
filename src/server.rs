@@ -200,12 +200,13 @@ pub fn router(state: AppState) -> Router {
 async fn stats(State(s): State<AppState>) -> Response {
     (
         [(header::CONTENT_TYPE, "application/json")],
-        stats_json(&s.hub).to_string(),
+        stats_json(&s).to_string(),
     )
         .into_response()
 }
 
-pub(crate) fn stats_json(hub: &Hub) -> serde_json::Value {
+pub(crate) fn stats_json(s: &AppState) -> serde_json::Value {
+    let hub = &s.hub;
     let st = &hub.stats;
     let clients: Vec<_> = hub
         .clients

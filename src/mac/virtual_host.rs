@@ -297,7 +297,10 @@ impl Life {
                 if mac.real(self.home).is_none() {
                     return mac.tell(client, "this Mac has no other display");
                 }
-                self.give_up("another viewer chose a different display", now);
+                self.give_up(
+                    "the display was just changed; try again in a few seconds",
+                    now,
+                );
                 self.leave = true;
                 self.retry = None;
             }
@@ -359,7 +362,10 @@ impl Life {
                 self.end(mac);
             }
             Phase::On if id != self.id => {
-                self.give_up("another viewer chose a different display", now);
+                self.give_up(
+                    "the display was just changed; try again in a few seconds",
+                    now,
+                );
                 self.end(mac);
             }
             Phase::On => {}

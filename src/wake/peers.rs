@@ -64,6 +64,10 @@ fn read(path: &Path) -> Result<Vec<Peer>, String> {
     match std::fs::metadata(path) {
         Ok(m) if !m.is_file() => return Err("not a file".into()),
         Ok(_) => {}
+        // Saving would replace the link, when what it leads to may only be unplugged.
+        Err(e) if e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(path).is_ok() => {
+            return Err("a link to a file that isn't there".into())
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.to_string()),
     }

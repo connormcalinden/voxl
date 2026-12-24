@@ -10,7 +10,7 @@ import { el } from './app';
 /** The host waits as long again before it acts. */
 const DEBOUNCE_MS = 250;
 /** Creating a display and switching to it takes a few seconds at most. */
-const ANSWER_MS = 15_000;
+const ANSWER_MS = 25_000;
 const ERROR_MS = 6000;
 /** Connections that ask without ever getting the display. */
 const TRIES = 3;

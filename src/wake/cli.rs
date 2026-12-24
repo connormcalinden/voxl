@@ -105,6 +105,9 @@ pub fn run(args: &[String]) -> i32 {
         Ok(Command::List) => {
             let peers = peers::load();
             print!("{}", list(peers.as_deref().ok(), &super::interfaces()));
+            for warning in super::setup::warnings() {
+                println!("\n{warning}");
+            }
             peers.map(|_| ())
         }
         Ok(Command::Wake(who)) => find(&who, peers::load).and_then(|(mac, what)| {

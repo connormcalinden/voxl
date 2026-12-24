@@ -91,13 +91,13 @@ The **Machines** section also says what Voxl found that would stop this computer
 
 **What works, and what can't**
 
-| The host is | Mac, Apple silicon | Linux PC |
-| --- | --- | --- |
-| Asleep, on a network cable | Should work with **Wake for network access** on. Test yours, as some people report that it isn't reliable | Works if the network card, its driver and the BIOS support it and wake-on-LAN is on |
-| Asleep, on Wi-Fi | Often fails. It depends on the router, and Apple doesn't promise it | Usually can't. Few Wi-Fi cards support it, and it needs its own setup |
-| Hibernated or shut down | Can't be woken. Someone has to press the power button | Only on a cable, and only if the BIOS allows it. Many PCs need a setting for it |
-| A laptop on battery | Only if its setting is **Always** | Usually can't |
-| Unplugged, or its power strip is off | Can't be woken | Can't be woken |
+| The host is                          | Mac, Apple silicon                                                                                        | Linux PC                                                                            |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Asleep, on a network cable           | Should work with **Wake for network access** on. Test yours, as some people report that it isn't reliable | Works if the network card, its driver and the BIOS support it and wake-on-LAN is on |
+| Asleep, on Wi-Fi                     | Often fails. It depends on the router, and Apple doesn't promise it                                       | Usually can't. Few Wi-Fi cards support it, and it needs its own setup               |
+| Hibernated or shut down              | Can't be woken. Someone has to press the power button                                                     | Only on a cable, and only if the BIOS allows it. Many PCs need a setting for it     |
+| A laptop on battery                  | Only if its setting is **Always**                                                                         | Usually can't                                                                       |
+| Unplugged, or its power strip is off | Can't be woken                                                                                            | Can't be woken                                                                      |
 
 - The packet doesn't cross to another network. The Voxl that sends it must be on the same local network as the sleeping computer, not only on the same VPN.
 - Waking a computer doesn't unlock or sign in to it. After a full start, Voxl runs only once its user has signed in.

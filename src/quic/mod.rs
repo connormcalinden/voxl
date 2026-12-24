@@ -77,6 +77,8 @@ struct Viewer {
     /// The `Origin` of its WebSocket.
     origin: Option<String>,
     offered: Option<Instant>,
+    /// Its last `qt` was a yes. A session that got its key before a no isn't used.
+    wanted: bool,
 }
 
 impl Quic {
@@ -132,6 +134,7 @@ impl Quic {
             link: link.clone(),
             origin,
             offered: None,
+            wanted: false,
         };
         self.viewers.lock().insert(client.id, viewer);
     }
@@ -151,6 +154,7 @@ impl Quic {
         let Some(v) = viewers.get_mut(&client) else {
             return;
         };
+        v.wanted = on;
         if !on {
             let link = v.link.clone();
             drop(viewers);
@@ -285,7 +289,10 @@ impl Quic {
         let attached = {
             // Held throughout, so that `leave` can't come between.
             let viewers = self.viewers.lock();
-            let Some(v) = viewers.get(&id) else { return };
+            let Some(v) = viewers.get(&id).filter(|v| v.wanted) else {
+                conn.close(VarInt::from_u32(0), b"");
+                return;
+            };
             let sent = Arc::new(AtomicU64::new(link::NONE));
             let to = Arc::new(Outgoing {
                 conn: conn.clone(),

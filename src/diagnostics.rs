@@ -5,11 +5,13 @@
 
 use crate::server::AppState;
 use axum::extract::State;
-use axum::http::header;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Shown in place of the value of a flag that isn't harmless or isn't as expected.
 const HIDDEN: &str = "(set, value hidden)";
@@ -135,7 +137,12 @@ pub struct Info {
     /// Of this machine, its user and the hosts it answers for.
     names: Vec<String>,
     home: Option<String>,
+    /// The log as last returned. Cleaning it takes a while, so many requests share one.
+    kept: tokio::sync::Mutex<Option<(Instant, Vec<String>)>>,
 }
+
+/// How long a cleaned log is good for.
+const KEPT: Duration = Duration::from_secs(2);
 
 impl Info {
     /// `password` is the one in use, which may have been made up here.
@@ -163,7 +170,23 @@ impl Info {
             names: names(args, home.as_deref()),
             secrets,
             home,
+            kept: Default::default(),
         }
+    }
+
+    /// The log, cleaned off the threads that serve the stream and once at a time.
+    async fn recent(self: &Arc<Self>) -> Vec<String> {
+        let mut kept = self.kept.lock().await;
+        if let Some((at, log)) = kept.as_ref().filter(|(at, _)| at.elapsed() < KEPT) {
+            let _ = at;
+            return log.clone();
+        }
+        let info = self.clone();
+        let log = tokio::task::spawn_blocking(move || info.log(&crate::logring::lines()))
+            .await
+            .unwrap_or_default();
+        *kept = Some((Instant::now(), log.clone()));
+        log
     }
 
     /// A log message as it may leave this machine, on one line.
@@ -361,7 +384,12 @@ fn capture(_s: &AppState) -> &'static str {
     return "unknown";
 }
 
-pub async fn get(State(s): State<AppState>) -> Response {
+pub async fn get(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    // Another site's page can't read the answer, but shouldn't be able to ask for it either.
+    let site = headers.get("sec-fetch-site").map(|v| v.as_bytes());
+    if matches!(site, Some(b"cross-site" | b"same-site")) && !headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let (hub, info) = (&s.hub, &s.diagnostics);
     #[allow(unused_mut)]
     let mut body = json!({
@@ -382,8 +410,8 @@ pub async fn get(State(s): State<AppState>) -> Response {
         "target_kbps": hub.target_kbps.load(Ordering::Relaxed),
         "read_only": s.read_only,
         "flags": info.flags,
-        "stats": crate::server::stats_json(hub),
-        "log": info.log(&crate::logring::lines()),
+        "stats": crate::server::stats_json(&s),
+        "log": info.recent().await,
     });
     #[cfg(target_os = "macos")]
     {

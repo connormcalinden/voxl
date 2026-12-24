@@ -172,17 +172,18 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
             continue;
         }
         objc2::rc::autoreleasepool(|_| unsafe {
-            let text = pb
+            let copied = pb
                 .stringForType(NSPasteboardTypeString)
                 .map(|s| s.to_string())
                 .unwrap_or_default();
+            let text = without_marks(&copied);
             let image = if blank(&text) {
                 copied_image(&pb)
             } else {
                 None
             };
             let Some(data) = image else {
-                if text.is_empty() || hub.paste_echo.is_echo(text.as_bytes()) {
+                if text.is_empty() || hub.paste_echo.is_echo(copied.as_bytes()) {
                     return;
                 }
                 let msg = serde_json::json!({"t": "clip", "d": text}).to_string();
@@ -319,6 +320,11 @@ fn read_rich(text: &NSAttributedString) -> (Vec<Option<Run>>, Vec<Retained<NSDat
         at = end;
     }
     (parts, pictures)
+}
+
+/// Plain text has a mark where each picture was, which other systems show as a box ("OBJ").
+fn without_marks(text: &str) -> String {
+    text.replace('\u{fffc}', "")
 }
 
 /// Whether copied text says nothing itself: only spaces and the placeholders of pictures.
@@ -658,6 +664,7 @@ mod tests {
         assert!(blank(""));
         assert!(blank("\u{fffc}\n"));
         assert!(!blank("a \u{fffc}"));
+        assert_eq!(without_marks("a \u{fffc}b"), "a b");
     }
 
     #[test]

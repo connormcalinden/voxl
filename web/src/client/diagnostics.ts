@@ -149,7 +149,7 @@ async function host(): Promise<{ ok: boolean; text: string }> {
 				'',
 				'### Host log',
 				'',
-				lines.length ? block(lines.join('\n')) : 'Empty.',
+				lines.length ? block(redact(lines.join('\n'))) : 'Empty.',
 			].join('\n'),
 		};
 	} catch (e) {

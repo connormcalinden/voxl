@@ -154,13 +154,37 @@ pub fn origin(headers: &HeaderMap) -> Option<&str> {
     value(headers, header::ORIGIN)
 }
 
+/// The log target of refused requests. Anyone who reaches the port can cause them and choose
+/// their text, so `logring` leaves them out of what a bug report gets.
+pub const REFUSED: &str = "voxl::refused";
+
+/// Logs a refused request, at most one every few seconds and not much of it: a stranger must
+/// not be able to fill the log.
+fn log_refusal(method: &axum::http::Method, path: &str, why: &str) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+    static LAST: parking_lot::Mutex<(Option<std::time::Instant>, u32)> =
+        parking_lot::Mutex::new((None, 0));
+    let others = {
+        let mut last = LAST.lock();
+        if last.0.is_some_and(|t| t.elapsed() < EVERY) {
+            last.1 = last.1.saturating_add(1);
+            return;
+        }
+        last.0 = Some(std::time::Instant::now());
+        std::mem::take(&mut last.1)
+    };
+    let short = |s: &str, most| s.chars().take(most).collect::<String>();
+    let (path, why) = (short(path, 100), short(why, 300));
+    log::warn!(target: REFUSED, "refused {method} {path}: {why} ({others} more since the last one)");
+}
+
 /// Middleware for every route: answers 403 instead of running the handler for a request
 /// [`Access`] turns away.
 pub async fn check(State(access): State<Arc<Access>>, req: Request, next: Next) -> Response {
     let host =
         value(req.headers(), header::HOST).or_else(|| req.uri().authority().map(|a| a.as_str()));
     if let Some(why) = access.refuse(host, origin(req.headers())) {
-        log::warn!("refused {} {}: {why}", req.method(), req.uri().path());
+        log_refusal(req.method(), req.uri().path(), &why);
         return (StatusCode::FORBIDDEN, why).into_response();
     }
     next.run(req).await

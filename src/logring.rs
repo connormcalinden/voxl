@@ -53,7 +53,9 @@ impl Log for Logger {
     fn log(&self, r: &Record) {
         self.stderr.log(r);
         // Keep what stderr got (RUST_LOG applies to both), without the debugging noise.
-        if r.level() <= Level::Info && self.stderr.matches(r) {
+        // Nor what strangers can write.
+        let kept = r.level() <= Level::Info && r.target() != crate::access::REFUSED;
+        if kept && self.stderr.matches(r) {
             self.ring.push(Line {
                 at: self.started.elapsed(),
                 level: r.level(),
@@ -134,6 +136,7 @@ mod tests {
             log(Level::Info, "voxl", &format!("line {i}"));
             log(Level::Debug, "voxl", "debug");
             log(Level::Error, "quiet", "filtered out");
+            log(Level::Warn, crate::access::REFUSED, "a stranger's words");
         }
         let lines = RING.lines();
         assert_eq!(lines.len(), LINES);

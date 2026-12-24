@@ -74,8 +74,9 @@ impl Wire {
     fn over(&self, now: Instant, window: Duration) -> Option<(f64, f64)> {
         let recent = self.new.iter().rev();
         let recent = recent.take_while(|(at, _)| now.saturating_duration_since(*at) < window);
-        let (got, lost, bytes) = recent.fold((0, 0, 0), |(g, l, b), (_, a)| {
-            (g + a.received, l + a.lost, b + a.bytes)
+        let (got, lost, bytes) = recent.fold((0u64, 0u64, 0usize), |(g, l, b), (_, a)| {
+            let bytes = b.saturating_add(a.bytes);
+            (g + a.received as u64, l + a.lost as u64, bytes)
         });
         let sent = got as f64 + lost as f64;
         (sent >= 15.0).then(|| (lost as f64 / sent, bytes as f64 * 8.0 / millis(window)))
@@ -144,7 +145,15 @@ impl Path {
     /// Video goes to this viewer in datagrams, and `new` is what became of them.
     pub fn datagrams(&mut self, now: Instant, new: Arrivals) {
         let wire = self.wire.get_or_insert_default();
-        wire.new.push_back((now, new));
+        // A viewer reports every 50 ms. One that floods must not make this list long.
+        match wire.new.back_mut() {
+            Some((at, last)) if now.saturating_duration_since(*at) < ms(20) => {
+                last.received = last.received.saturating_add(new.received);
+                last.lost = last.lost.saturating_add(new.lost);
+                last.bytes = last.bytes.saturating_add(new.bytes);
+            }
+            _ => wire.new.push_back((now, new)),
+        }
         while (wire.new.front()).is_some_and(|(at, _)| now - *at > Self::KEEP) {
             wire.new.pop_front();
         }
