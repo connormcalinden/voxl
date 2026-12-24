@@ -595,7 +595,10 @@ fn undisturbed() -> Result<(), String> {
         return Err(format!("macOS won't list this Mac's displays ({e})"));
     }
     let ids = &ids[..(n as usize).min(ids.len())];
-    if ids.iter().any(|&id| unsafe { CGDisplayIsInMirrorSet(id) } != 0) {
+    if ids
+        .iter()
+        .any(|&id| unsafe { CGDisplayIsInMirrorSet(id) } != 0)
+    {
         return Err(
             "this Mac mirrors its displays, and adding one could change their resolution; \
              stop mirroring in System Settings > Displays first"
