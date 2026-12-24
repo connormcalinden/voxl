@@ -10,7 +10,8 @@ import { preference, remember } from './device';
 
 const DEBOUNCE_MS = 250;
 
-export function createResize(app: App) {
+/** `paused`: the desktop is a display made for a viewer's window (virtual.ts). */
+export function createResize(app: App, paused: () => boolean) {
 	let scale = 0;
 	let last = '';
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -25,7 +26,7 @@ export function createResize(app: App) {
 	});
 
 	function send() {
-		if (!scale || !window.innerWidth || !window.innerHeight) return;
+		if (paused() || !scale || !window.innerWidth || !window.innerHeight) return;
 		const s = override > 0 ? override : Number(select.value) || scale;
 		const w = Math.round(window.innerWidth * s);
 		const h = Math.round(window.innerHeight * s);
@@ -63,5 +64,5 @@ export function createResize(app: App) {
 		clearTimeout(timer);
 		timer = setTimeout(send, DEBOUNCE_MS);
 	});
-	return { setup };
+	return { setup, send };
 }

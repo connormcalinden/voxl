@@ -7,11 +7,13 @@
 //! - desktop: cursor images from NSCursor, clipboard sync through NSPasteboard
 //! - audio: system audio from ScreenCaptureKit
 //! - screen: dynamic resolution by switching display modes
+//! - virtual_display, virtual_host: an extra display with the shape of a viewer's window
 //! - mic: browser microphone played into a loopback output device
 
 pub mod audio;
 pub mod capture;
 pub mod check_encoder;
+pub mod check_virtual;
 pub mod desktop;
 pub mod ffi;
 pub mod input;
@@ -19,6 +21,8 @@ pub mod mic;
 pub mod screen;
 mod still;
 pub mod stream;
+pub mod virtual_display;
+pub mod virtual_host;
 pub mod vt;
 
 use ffi::*;
@@ -28,6 +32,8 @@ use std::time::{Duration, Instant};
 
 extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    /// Also those that are asleep, which aren't active.
+    fn CGGetOnlineDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
 }
 
 /// Schedules the calling thread like those that draw an app's interface. macOS starts threads
@@ -88,8 +94,13 @@ static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
 
 /// Reads the macOS options and checks the privacy permissions voxl needs.
 pub fn init(a: &HashMap<String, String>) {
-    let display = awake_display(a.get("display").map(|s| s.as_str()));
     let read_only = crate::truthy(a.get("read-only"), false);
+    let mode = virtual_host::Mode::from_flag(a.get("virtual-display").map(|s| s.as_str()));
+    virtual_host::init(mode, read_only);
+    if !cfg!(test) && mode != virtual_host::Mode::Off && !any_display() {
+        virtual_host::create_at_start();
+    }
+    let display = awake_display(a.get("display").map(|s| s.as_str()));
     let show_cursor = crate::truthy(a.get("show-cursor"), read_only);
     {
         let mut s = SETTINGS.lock();
@@ -180,6 +191,28 @@ fn pick_display(arg: Option<&str>) -> u32 {
     }
 }
 
+/// Whether this Mac has a display to capture. One that's only asleep is woken, and one may
+/// still be on its way just after the Mac started.
+fn any_display() -> bool {
+    // Without Screen Recording nothing can be captured, whatever is there.
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        return true;
+    }
+    for i in 0..30 {
+        if !active_displays().is_empty() {
+            return true;
+        }
+        let mut online = 0u32;
+        unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut online) };
+        if online == 0 && i >= 5 {
+            break;
+        }
+        wake_display();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    false
+}
+
 /// The display to capture, as `pick_display`, woken first if it's asleep. ScreenCaptureKit
 /// can't capture a sleeping display, so voxl would exit, and under launchd start and exit
 /// again until something else woke the display. It's given 30 s, and may come back
@@ -263,6 +296,15 @@ pub fn request_display(hub: &crate::hub::Hub, id: u32, client: u64) -> Result<bo
     Ok(true)
 }
 
+/// A connected display that isn't the virtual one: `prefer`, or else the main one.
+pub fn real_display(prefer: u32) -> Option<u32> {
+    let mut real = active_displays();
+    real.retain(|&id| !virtual_host::is_virtual(id));
+    real.contains(&prefer)
+        .then_some(prefer)
+        .or(real.first().copied())
+}
+
 pub fn select_display(id: u32) -> Result<(), String> {
     if !active_displays().contains(&id) {
         return Err("display is no longer connected".into());
@@ -282,8 +324,12 @@ pub fn select_display(id: u32) -> Result<(), String> {
 }
 
 pub fn display_info() -> serde_json::Value {
-    let displays: Vec<_> = active_displays()
+    let selected = display();
+    let on = virtual_host::is_virtual(selected);
+    let mut displays: Vec<_> = active_displays()
         .into_iter()
+        // It's only there while it's shown.
+        .filter(|&id| !virtual_host::is_virtual(id))
         .enumerate()
         .map(|(i, id)| {
             let suffix = if unsafe { CGDisplayIsMain(id) } != 0 {
@@ -294,7 +340,14 @@ pub fn display_info() -> serde_json::Value {
             serde_json::json!({ "id": id, "name": format!("Display {}{suffix}", i + 1) })
         })
         .collect();
-    serde_json::json!({ "selected": display(), "available": displays })
+    if on {
+        displays.push(serde_json::json!({ "id": selected, "name": "Virtual display" }));
+    }
+    let mut info = serde_json::json!({ "selected": selected, "available": displays });
+    if let Some(offer) = virtual_host::info(selected) {
+        info["virtual"] = offer;
+    }
+    info
 }
 
 pub fn fps() -> u32 {
@@ -340,6 +393,9 @@ pub fn size_for(w: f64, h: f64) -> (u32, u32) {
 }
 
 fn native_scale(display: u32) -> f64 {
+    if let Some(k) = virtual_host::native_scale(display) {
+        return k;
+    }
     unsafe {
         let m = CGDisplayCopyDisplayMode(display);
         if m.is_null() {

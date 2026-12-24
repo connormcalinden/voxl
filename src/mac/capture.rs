@@ -482,6 +482,10 @@ impl Capturer {
             me.pump()?;
         }
         if me.next.is_none() {
+            // A virtual display is no use without a picture while there is a real one.
+            if super::virtual_host::is_virtual(display) && super::real_display(0).is_some() {
+                return Err("macOS sends no picture of it".into());
+            }
             log::warn!("no frame from ScreenCaptureKit yet");
         }
         me.grab(me.full())?;
@@ -525,6 +529,12 @@ impl Capturer {
                     }
                     Err(e) => {
                         let wait = self.retry_delay;
+                        // Viewers without a picture are better off on a real display.
+                        if wait >= RETRY_BASE * 4
+                            && super::virtual_host::is_virtual(self.geometry.display)
+                        {
+                            super::virtual_host::unusable(e.clone());
+                        }
                         self.retry_at = Some(Instant::now() + wait);
                         self.retry_delay = (self.retry_delay * 2).min(RETRY_MAX);
                         log::warn!(

@@ -5,12 +5,16 @@ import { cmd } from '../protocol';
 import type { Hello } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
+import type { Virtual } from './virtual';
 
 /** localStorage key that remembers trackpad mode on this device. */
 const TRACKPAD_KEY = 'voxl-trackpad';
+/** The option for a display made for this window, beside the displays' IDs. */
+const MATCH = 'match';
 
 export function setupToolbar(
 	app: App,
+	virtual: Virtual,
 	onFullscreenChange: () => void,
 	onTrackpad: (on: boolean) => void
 ) {
@@ -22,7 +26,7 @@ export function setupToolbar(
 	const displayBtn = el<HTMLButtonElement>('display-btn');
 	const displayLabel = el('display-label');
 	const menu = el('display-menu');
-	let selected = 0;
+	let selected = '';
 	const options = () => [...menu.children] as HTMLElement[];
 
 	function openMenu() {
@@ -43,10 +47,12 @@ export function setupToolbar(
 			kbd.focus({ preventScroll: true });
 	}
 	function pick(option: HTMLElement) {
-		const id = Number(option.dataset.id);
-		if (id !== selected) {
+		const { id } = option.dataset;
+		if (id && id !== selected) {
 			app.send(cmd.releaseAll);
-			app.send(cmd.display(id));
+			if (id === MATCH) virtual.start();
+			else if (virtual.wanted) virtual.leave(Number(id));
+			else app.send(cmd.display(Number(id)));
 			displayBtn.disabled = true;
 		}
 		closeMenu(true);
@@ -192,12 +198,18 @@ export function setupToolbar(
 	return (info: Hello['displays']) => {
 		applyTrackpad();
 		closeMenu(false);
-		picker.hidden = !info || info.available.length < 2 || app.readOnly;
+		const available = (info?.available ?? [])
+			// Made for this window, so it has the option below.
+			.filter((d) => !virtual.on || d.id !== info?.selected)
+			.map((d) => ({ id: String(d.id), name: d.name }));
+		if (virtual.offered)
+			available.push({ id: MATCH, name: 'Match this window' });
+		picker.hidden = available.length < 2 || app.readOnly;
 		displayBtn.disabled = false;
-		selected = info?.selected ?? 0;
-		const available = info?.available ?? [];
-		displayLabel.textContent =
-			available.find((d) => d.id === selected)?.name ?? '';
+		selected = virtual.on ? MATCH : String(info?.selected ?? '');
+		displayLabel.textContent = virtual.on
+			? 'This window'
+			: (available.find((d) => d.id === selected)?.name ?? '');
 		menu.replaceChildren(
 			...available.map((d) => {
 				const option = document.createElement('div');
@@ -205,7 +217,7 @@ export function setupToolbar(
 				option.setAttribute('role', 'option');
 				option.setAttribute('aria-selected', String(d.id === selected));
 				option.tabIndex = -1;
-				option.dataset.id = String(d.id);
+				option.dataset.id = d.id;
 				option.textContent = d.name;
 				return option;
 			})

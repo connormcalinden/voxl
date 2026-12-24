@@ -314,7 +314,10 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     log::info!("client {} connected", client.id);
     // A viewer arriving at a dimmed Mac sees its screen, as a local user would.
     #[cfg(target_os = "macos")]
-    crate::mac::wake_display();
+    {
+        crate::mac::wake_display();
+        crate::mac::virtual_host::viewer_connected(client.id);
+    }
     let hello = s.hub.hello();
     if let Some(c) = s.hub.cursor.lock().clone() {
         client.send(Out::Bin(c));
@@ -406,6 +409,8 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     Device::Mic.stop(&s, client.id);
     Device::Camera.stop(&s, client.id);
     s.hub.remove_client(client.id);
+    #[cfg(target_os = "macos")]
+    crate::mac::virtual_host::viewer_gone(client.id);
     log::info!("client {} disconnected", client.id);
 }
 
@@ -459,13 +464,18 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                         if let Err(e) = result {
                             log::warn!("display switch: {e}");
                         }
-                        c.send(Out::Text(s.hub.hello()));
-                        // The hello resets the viewer's decoder: it waits for a keyframe.
-                        c.started.store(false, Ordering::Relaxed);
-                        c.needs_keyframe.store(true, Ordering::Relaxed);
-                        s.hub.wake();
+                        s.hub.repeat_hello(c);
                     }
                 }
+            }
+        }
+        // vd,1,w,h,hidpi: stream an extra display of this size in points, made for this
+        // viewer's window; vd,0: go back to the display from before.
+        #[cfg(target_os = "macos")]
+        "vd" => {
+            use crate::mac::virtual_host;
+            if let Some(command) = virtual_host::parse(rest) {
+                virtual_host::command(&s.hub, c.id, command);
             }
         }
         "a" => {
@@ -633,6 +643,8 @@ mod tests {
         "kf",
         "po,1",
         "ds,4294967295",
+        "vd,1,1500,900,1",
+        "vd,0",
     ];
 
     struct Fixture {
