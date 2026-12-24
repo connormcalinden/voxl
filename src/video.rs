@@ -178,12 +178,29 @@ pub fn spawn(
                 shown = crate::mac::display();
                 continue;
             }
+            // The virtual display follows its viewer's window.
+            #[cfg(target_os = "macos")]
+            if crate::mac::virtual_host::resize_waiting() {
+                let ours = shown == crate::mac::display();
+                crate::mac::virtual_host::apply_resize();
+                if ours {
+                    shown = crate::mac::display();
+                }
+            }
             // The display was disconnected, and capture moved to another one.
             #[cfg(target_os = "macos")]
             if shown != crate::mac::display() {
                 shown = crate::mac::display();
                 hub.resize_req.lock().take();
                 reopen_screen(&cfg, &hub, &mut screen);
+                crate::mac::virtual_host::moved(shown, None);
+            }
+            // macOS may settle on another size than asked for, or its user pick one.
+            #[cfg(target_os = "macos")]
+            if crate::mac::virtual_host::is_virtual(shown) {
+                if let Err(e) = crate::mac::select_display(shown) {
+                    log::warn!("virtual display: {e}");
+                }
             }
             let req = hub.resize_req.lock().take();
             if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
@@ -191,7 +208,14 @@ pub fn spawn(
                     log::warn!("resize to {w}x{h} failed: {e}");
                 }
             }
-            p = match build(&cfg, &hub) {
+            let built = build(&cfg, &hub);
+            #[cfg(target_os = "macos")]
+            let built = built.or_else(|e| {
+                let p = recover(e, &cfg, &hub, &mut screen)?;
+                shown = crate::mac::display();
+                Ok::<_, String>(p)
+            });
+            p = match built {
                 Ok(p) => p,
                 Err(e) => {
                     log::error!("video restart failed: {e}");
@@ -220,12 +244,48 @@ fn restore_screen(screen: &mut Option<crate::screen::Screen>) {
 #[cfg(target_os = "macos")]
 fn reopen_screen(cfg: &VideoConfig, hub: &Arc<Hub>, screen: &mut Option<crate::screen::Screen>) {
     restore_screen(screen);
-    if cfg.enable_resize {
+    // The virtual display has only the size it was given.
+    if cfg.enable_resize && !crate::mac::virtual_host::is_virtual(crate::mac::display()) {
         *screen = crate::screen::Screen::open(None)
             .inspect_err(|e| log::warn!("dynamic resolution unavailable: {e}"))
             .ok();
     }
     *hub.resize_max.lock() = screen.as_ref().map(|s| s.max());
+}
+
+/// Capture didn't start (`error`). A real display takes the virtual one's place.
+#[cfg(target_os = "macos")]
+fn recover(
+    error: String,
+    cfg: &VideoConfig,
+    hub: &Arc<Hub>,
+    screen: &mut Option<crate::screen::Screen>,
+) -> Result<Pipeline, String> {
+    let mut left = None;
+    if crate::mac::virtual_host::is_virtual(crate::mac::display()) {
+        if let Some(id) = crate::mac::real_display(0) {
+            log::warn!("virtual display: {error}; going back to display {id}");
+            crate::mac::select_display(id)?;
+            reopen_screen(cfg, hub, screen);
+            left = Some(id);
+        }
+    }
+    // macOS may still be rearranging the displays, after one was added or removed.
+    let mut result = Err(error.clone());
+    for i in 0..4 {
+        if i > 0 || left.is_none() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        result = build(cfg, hub);
+        if result.is_ok() {
+            break;
+        }
+    }
+    let pipeline = result?;
+    if let Some(id) = left {
+        crate::mac::virtual_host::moved(id, Some(error));
+    }
+    Ok(pipeline)
 }
 
 #[cfg(target_os = "macos")]
@@ -247,10 +307,18 @@ fn switch_display(
         .recv_timeout(Duration::from_secs(2))
         .map_err(|e| e.to_string())
         .and_then(|_| open(request.id));
+    let mut error = None;
     let pipeline = attempt.or_else(|e| {
         log::warn!("display switch: {e}; restoring the previous display");
-        open(previous)
+        error = Some(e);
+        open(previous).or_else(|e| {
+            // It may have been unplugged since.
+            let left = crate::mac::real_display(0).filter(|&id| id != previous);
+            left.map_or(Err(e), &mut open)
+        })
     })?;
+    // Before viewers are let in again.
+    crate::mac::virtual_host::switched(crate::mac::display(), error);
     *hub.input.lock() = Some(request.sender);
     Ok(pipeline)
 }
@@ -786,6 +854,10 @@ fn capture_loop(
     loop {
         #[cfg(target_os = "macos")]
         if hub.display_req.lock().is_some() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if crate::mac::virtual_host::resize_waiting() {
             return Ok(());
         }
         if hub.resize_req.lock().is_some() || cap.needs_rebuild() {

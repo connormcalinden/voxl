@@ -56,6 +56,8 @@ extern "C" {
     pub fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: isize, enc: u32) -> bool;
     pub fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool;
     pub fn CFBooleanGetValue(b: CFTypeRef) -> bool;
+    pub fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, once: bool) -> i32;
+    pub static kCFRunLoopDefaultMode: CFStringRef;
 }
 pub const kCFNumberSInt64Type: isize = 4;
 pub const kCFNumberDoubleType: isize = 13;
@@ -86,6 +88,7 @@ extern "C" {
     pub fn CGMainDisplayID() -> u32;
     pub fn CGGetActiveDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
     pub fn CGDisplayIsMain(id: u32) -> u32;
+    pub fn CGDisplayIsInMirrorSet(id: u32) -> u32;
     pub fn CGDisplayBounds(id: u32) -> CGRect;
     pub fn CGDisplayPixelsWide(id: u32) -> usize;
     pub fn CGDisplayPixelsHigh(id: u32) -> usize;

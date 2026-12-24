@@ -141,6 +141,8 @@ bitflags = { version = "2", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { version = "0.31", features = ["event"] }
 objc2 = "0.6"
+# Catches Objective-C exceptions (src/mac/virtual_display.rs).
+objc2-exception-helper = "0.1"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-screen-capture-kit = "0.3"

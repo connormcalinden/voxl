@@ -122,6 +122,12 @@ Desktop (this Mac's screen):
                                 display) or a display ID
   --capture-scale               streamed pixels per point (default: native,
                                 within the budget)
+  --virtual-display             auto: viewers can have an extra display with the
+                                shape of their window, and a Mac without any
+                                display gets one; on: a viewer that connects
+                                gets it at once; off (default auto)
+  --check-virtual-display       test adding, capturing and removing an extra
+                                display, and exit
   --max-capture-pixels          pixel budget for the automatic scale
                                 (default 4096000)
   --encoder                     x264 (default) or videotoolbox (the Mac's media

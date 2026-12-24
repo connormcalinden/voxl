@@ -17,6 +17,7 @@ export HOME="$temp"
 grep -qF -- --camera-extension "$temp/help"
 grep -qF -- --microphone-extension "$temp/help"
 grep -qF -- --check-mic-clock "$temp/help"
+grep -qF -- --check-virtual-display "$temp/help"
 ./voxl --check-mic-clock || {
   echo "Microphone timer check failed. Keep the running host and retry when idle." >&2
   exit 1
@@ -49,4 +50,11 @@ case $(pmset -g custom 2>/dev/null | awk '/ Power:$/ { ac = /^AC / } ac && $1 ==
   0) echo "Wake for network access is off, so it can't be woken. Turn it on in System Settings > Energy, or on a laptop Battery > Options." ;;
   *) echo "Couldn't read Wake for network access. Look in System Settings > Energy, or on a laptop Battery > Options." ;;
 esac
+# Not captured like the encoders' output: it says what is about to happen to the screen.
+if ./voxl --check-virtual-display 2>&1; then :; else
+  case $? in
+    2) echo "Your displays changed during the check. Keep the running host, and look at System Settings > Displays." >&2; exit 1 ;;
+  esac
+  echo "\"Match this window\" may not work on this Mac. Nothing else in Voxl needs it, so this doesn't stop the update."
+fi
 echo "Voxl started and the extension installer passed. The live host was left alone. Follow UPDATE.md and test the stream after updating."

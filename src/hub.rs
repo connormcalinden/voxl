@@ -584,6 +584,15 @@ impl Hub {
         }
     }
 
+    /// Tells `c` how things are once more. That resets its decoder, so it needs a keyframe.
+    #[cfg(target_os = "macos")]
+    pub fn repeat_hello(&self, c: &Client) {
+        c.send(Out::Text(self.hello()));
+        c.started.store(false, Ordering::Relaxed);
+        c.needs_keyframe.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
     /// The keyframe just asked of the encoder didn't come (a hardware encoder may drop a
     /// frame or fail): viewers still waiting for one need another.
     pub fn retry_keyframe(&self) {

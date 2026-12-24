@@ -1,6 +1,6 @@
 // Main thread: layout, input capture, cursor, clipboard, files, microphone and audio.
 // Video decode/paint and the socket live in the worker (worker.ts).
-import type { FromWorker, ToWorker } from '../protocol';
+import type { FromWorker, Hello, ToWorker } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
 import { createAudio } from './audio';
@@ -17,6 +17,7 @@ import { createResize } from './resize';
 import { createSettings } from './settings';
 import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
+import { createVirtual } from './virtual';
 import { createZoom } from './zoom';
 
 /**
@@ -140,11 +141,25 @@ function main() {
 		keyboard.releaseAll();
 	}
 	window.addEventListener('blur', release);
-	const updateDisplays = setupToolbar(app, video.layout, pointer.setTrackpad);
+	let displays: Hello['displays'];
+	const virtual = createVirtual(app, () => {
+		updateDisplays(displays);
+		resize.send();
+	});
+	const updateDisplays = setupToolbar(
+		app,
+		virtual,
+		video.layout,
+		pointer.setTrackpad
+	);
 	const files = createFiles(app);
 	const mic = createMic(app);
 	const camera = createCamera(app);
-	const resize = createResize(app);
+	// A display made for a window, whoever's it is, has the size that viewer gave it.
+	const resize = createResize(
+		app,
+		() => virtual.wanted || !!displays?.virtual?.on
+	);
 	const frameRate = createFrameRate(app);
 	const settings = createSettings(app, camera.device, mic, release);
 	const diagnostics = createDiagnostics(app);
@@ -204,7 +219,9 @@ function main() {
 				files.setup(m.files);
 				mic.setup(!!m.mic && !app.readOnly);
 				camera.setup(m.camera && !app.readOnly ? m.camera : null);
-				updateDisplays(m.displays);
+				displays = m.displays;
+				virtual.hello(m);
+				updateDisplays(displays);
 				resize.setup(app.readOnly ? undefined : m.resize);
 				frameRate.setup(m.maxFrameRate);
 				settings.connected(m);
@@ -226,6 +243,7 @@ function main() {
 					mic.setup(false);
 					camera.setup(null);
 					resize.setup(undefined);
+					virtual.disconnected();
 					frameRate.setup(undefined);
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';
@@ -255,6 +273,9 @@ function main() {
 				break;
 			case 'cameraRate':
 				camera.rate(m.factor);
+				break;
+			case 'vdisp':
+				virtual.failed(m.error);
 				break;
 			case 'camkf':
 				camera.keyframe();

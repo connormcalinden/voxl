@@ -65,6 +65,10 @@ mod screen_x11;
 mod server;
 mod tls;
 mod video;
+/// Only its decisions, for the tests: on a Mac it's mac::virtual_host.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "mac/virtual_host.rs"]
+mod virtual_host;
 mod voice;
 mod wait;
 mod wake;
@@ -201,6 +205,13 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             std::process::exit(1);
         }
         return;
+    }
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == "--check-virtual-display") {
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+            .format_timestamp(None)
+            .try_init();
+        mac::check_virtual::run();
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if args.iter().any(|a| a == "--check-encoder") {
@@ -375,7 +386,11 @@ async fn serve(a: HashMap<String, String>) {
     let open_screen = || screen::Screen::open(&backend);
     #[cfg(not(target_os = "linux"))]
     let open_screen = || screen::Screen::open(display.as_deref());
-    let screen = (enable_resize && !read_only)
+    #[cfg(target_os = "macos")]
+    let fixed = mac::virtual_host::is_virtual(mac::display());
+    #[cfg(not(target_os = "macos"))]
+    let fixed = false;
+    let screen = (enable_resize && !read_only && !fixed)
         .then(|| match open_screen() {
             Ok(s) => {
                 log::info!("dynamic resolution on, up to {}x{}", s.max().0, s.max().1);
@@ -403,6 +418,8 @@ async fn serve(a: HashMap<String, String>) {
         log::error!("video init failed: {e}");
         std::process::exit(1);
     }
+    #[cfg(target_os = "macos")]
+    mac::virtual_host::start(&hub);
     let radius = range_max(a.get("round-corners"), 0.0) as u16;
     // --round-windows=title:radius,...: round specific windows (docks included) by title.
     let named: Vec<(String, u16)> = a

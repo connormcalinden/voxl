@@ -80,7 +80,12 @@ export interface Hello {
 	/** Dynamic resolution: desktop pixels per CSS pixel of the viewer's window. */
 	resize?: { scale: number };
 	/** macOS: one shared display, selected by its CoreGraphics ID. */
-	displays?: { selected: number; available: { id: number; name: string }[] };
+	displays?: {
+		selected: number;
+		available: { id: number; name: string }[];
+		/** The host can add a display that matches this viewer's window. */
+		virtual?: { on: boolean };
+	};
 }
 
 /** JSON text messages from the server. */
@@ -98,6 +103,8 @@ export type ServerMessage =
 	/** Another viewer put something else on the desktop's clipboard. */
 	| { t: 'clipTaken' }
 	| { t: 'mic'; on: boolean }
+	/** The display that matches this window couldn't be made or resized. */
+	| { t: 'vdisp'; error: string }
 	| { t: 'voice' | 'webcam'; key: string }
 	/** This viewer holds the camera (or no longer does); `want`: an app is reading it. */
 	| { t: 'cam'; on: boolean; want?: boolean }
@@ -126,6 +133,10 @@ export const cmd = {
 	/** Ask for a desktop of this size (dynamic resolution). */
 	resize: (w: number, h: number) => `sz,${w},${h}`,
 	display: (id: number) => `ds,${id}`,
+	/** Make (or resize) an extra display of this many points for this window. */
+	virtualDisplay: (w: number, h: number, hidpi: boolean) =>
+		`vd,1,${w},${h},${hidpi ? 1 : 0}`,
+	leaveVirtual: 'vd,0',
 	/** This viewer shows exact patches. */
 	exact: 'px,1',
 	keyframe: 'kf',
