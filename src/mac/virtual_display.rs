@@ -585,6 +585,26 @@ fn active() -> Vec<u32> {
     ids[..(n as usize).min(ids.len())].to_vec()
 }
 
+/// Refuses while the Mac's displays mirror each other: adding one then made macOS 26 put a
+/// mirroring display into another mode, 800x600, and leave it there once ours was gone.
+fn undisturbed() -> Result<(), String> {
+    let mut ids = [0u32; 32];
+    let mut n = 0;
+    let e = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) };
+    if e != 0 {
+        return Err(format!("macOS won't list this Mac's displays ({e})"));
+    }
+    let ids = &ids[..(n as usize).min(ids.len())];
+    if ids.iter().any(|&id| unsafe { CGDisplayIsInMirrorSet(id) } != 0) {
+        return Err(
+            "this Mac mirrors its displays, and adding one could change their resolution; \
+             stop mirroring in System Settings > Displays first"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn look(id: u32) -> Snapshot {
     // First, as this is what refreshes the process's idea of the displays.
     let ids = active();
@@ -783,6 +803,7 @@ impl VirtualDisplay {
     /// same points; `spec` tells.
     pub fn create(spec: Spec) -> Result<Self, String> {
         Self::available()?;
+        undisturbed()?;
         let start = Instant::now();
         let wanted = spec.fit();
         // An identity is tried once: macOS holds on to one that failed.
@@ -836,6 +857,7 @@ impl VirtualDisplay {
         if self.alive() && want == self.spec {
             return Ok(());
         }
+        undisturbed()?;
         let (limit, both) = (self.display.limit, self.display.both);
         let pixels = want.pixels();
         let ask = |spec| Attempt { spec, limit, both };

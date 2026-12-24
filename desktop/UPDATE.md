@@ -110,6 +110,8 @@ Under **Video over**, Session settings show `QUIC` or `WebSocket`. If the second
 
 Choose **Match this window** in the toolbar's Display picker, and another display to leave. macOS treats it like a monitor you plugged in: windows can open on it, and they move to another display when it goes away. Every viewer sees the same display. If macOS doesn't offer what Voxl needs, the choice isn't there.
 
+It doesn't work while the Mac mirrors its displays: macOS could then change a mirroring display's resolution and leave it that way. Voxl says so and changes nothing. Stop mirroring in **System Settings → Displays** to use it.
+
 ## Wake a sleeping computer
 
 The computer that sends the wake packet has to be awake, run Voxl and be on the same network.

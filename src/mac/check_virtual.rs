@@ -60,7 +60,6 @@ const STEP_FAILED: &str = "a step above failed";
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" {
-    fn CGGetOnlineDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayIsActive(id: u32) -> u32;
     fn CGDisplayIsAsleep(id: u32) -> u32;
     fn CGDisplayIsBuiltin(id: u32) -> u32;

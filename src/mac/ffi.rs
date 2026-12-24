@@ -89,6 +89,7 @@ extern "C" {
     pub fn CGGetActiveDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
     pub fn CGDisplayIsMain(id: u32) -> u32;
     pub fn CGDisplayIsInMirrorSet(id: u32) -> u32;
+    pub fn CGGetOnlineDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
     pub fn CGDisplayBounds(id: u32) -> CGRect;
     pub fn CGDisplayPixelsWide(id: u32) -> usize;
     pub fn CGDisplayPixelsHigh(id: u32) -> usize;
