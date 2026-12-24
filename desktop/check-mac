@@ -40,4 +40,13 @@ else
   esac
   echo "VideoToolbox may not work on this Mac. Voxl encodes with x264 unless started with --encoder=videotoolbox, so this doesn't stop the update."
 fi
+# Whether another machine's Voxl can wake this Mac, for information only. This reads the
+# setting and sends nothing; SETUP.md says more.
+echo "Checking whether this Mac can be woken over the network, for information only:"
+./voxl wake --list 2>&1 | sed -n '/^This machine/,$p' || true
+case $(pmset -g custom 2>/dev/null | awk '/ Power:$/ { ac = /^AC / } ac && $1 == "womp" { print $2 }') in
+  1) echo "Wake for network access is on, so it can be woken from sleep, best over a network cable." ;;
+  0) echo "Wake for network access is off, so it can't be woken. Turn it on in System Settings > Energy, or on a laptop Battery > Options." ;;
+  *) echo "Couldn't read Wake for network access. Look in System Settings > Energy, or on a laptop Battery > Options." ;;
+esac
 echo "Voxl started and the extension installer passed. The live host was left alone. Follow UPDATE.md and test the stream after updating."

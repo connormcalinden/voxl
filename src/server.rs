@@ -165,6 +165,7 @@ pub fn router(state: AppState) -> Router {
     let wait_routes = Router::new()
         .route("/wait", get(crate::wait::wait))
         .with_state(state.hub.clone());
+    let wake_routes = crate::wake::router(state.read_only);
     let app = Router::new();
     #[cfg(target_os = "linux")]
     let app = app
@@ -191,6 +192,7 @@ pub fn router(state: AppState) -> Router {
         .merge(file_routes)
         .merge(record_routes)
         .merge(wait_routes)
+        .merge(wake_routes)
 }
 
 async fn stats(State(s): State<AppState>) -> Response {

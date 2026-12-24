@@ -2,6 +2,8 @@
 
 const USAGE: &str = "
 Usage: voxl [--flag=value]...
+       voxl wake <name|MAC>   wake a sleeping machine on this network, then exit
+                              (voxl wake --help)
 
 Streams this machine's desktop to a browser at http://ADDR:PORT/ as H.264 over a
 WebSocket, and prints a link that signs you in. Flags take --name=value or
