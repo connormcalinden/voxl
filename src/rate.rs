@@ -37,6 +37,16 @@ struct Receipt {
     delay: f64,
 }
 
+/// What a viewer's `qf` says of the datagrams since the one before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arrivals {
+    pub received: u32,
+    /// Lost on the way, whether or not parity made up for them.
+    pub lost: u32,
+    /// Message bytes in those received, headers and parity left out.
+    pub bytes: usize,
+}
+
 /// The network between the host and one viewer.
 pub struct Path {
     last: Instant,
@@ -46,6 +56,45 @@ pub struct Path {
     low_since: Instant,
     /// Delay (ms) that sending less didn't take away: a queue others keep filled.
     standing: f64,
+    /// While video goes there in datagrams.
+    wire: Option<Wire>,
+}
+
+/// What became of the datagrams, over the last `Path::KEEP`.
+#[derive(Default)]
+struct Wire {
+    new: VecDeque<(Instant, Arrivals)>,
+    /// The loss (0 to 1) that sending less didn't take away: the link's own.
+    floor: f64,
+}
+
+impl Wire {
+    /// Share lost over the last `window`, and the kbit/s of messages that got through.
+    /// `None` without enough to go by.
+    fn over(&self, now: Instant, window: Duration) -> Option<(f64, f64)> {
+        let recent = self.new.iter().rev();
+        let recent = recent.take_while(|(at, _)| now.saturating_duration_since(*at) < window);
+        let (got, lost, bytes) = recent.fold((0, 0, 0), |(g, l, b), (_, a)| {
+            (g + a.received, l + a.lost, b + a.bytes)
+        });
+        let sent = got as f64 + lost as f64;
+        (sent >= 15.0).then(|| (lost as f64 / sent, bytes as f64 * 8.0 / millis(window)))
+    }
+
+    /// Whether more is lost than a bad link explains: more than `JAM` on top of its own, with
+    /// room for chance where there are few to count.
+    fn jammed(&self, now: Instant) -> Option<(f64, f64)> {
+        let (got, lost) = (self.new.iter().rev())
+            .take_while(|(at, _)| now.saturating_duration_since(*at) < JAM_WINDOW)
+            .fold((0.0, 0.0), |(g, l), (_, a)| {
+                (g + a.received as f64, l + a.lost as f64)
+            });
+        let (sent, most) = (got + lost, (JAM + self.floor).min(1.0));
+        let chance = 2.5 * (sent * most * (1.0 - most)).sqrt();
+        (lost > sent * most + chance)
+            .then(|| self.over(now, JAM_WINDOW))
+            .flatten()
+    }
 }
 
 impl Path {
@@ -58,11 +107,18 @@ impl Path {
             low: [f64::MAX; 2],
             low_since: now,
             standing: 0.0,
+            wire: None,
         }
     }
 
     /// `new` has arrived. `rtt` is the shortest round trip seen lately (ms).
-    pub fn received(&mut self, now: Instant, new: Batch, rtt: f64) {
+    pub fn received(&mut self, now: Instant, mut new: Batch, rtt: f64) {
+        if self.wire.is_some() && new.frames > 1 {
+            // Only the last one is here. The viewer gave the others up.
+            new.bytes /= new.frames;
+            new.frames = 1;
+            new.first_sent = new.last_sent;
+        }
         let could = new.first_sent + Duration::from_secs_f64(rtt.min(self.base()) / 1000.0);
         let delay = millis(now.saturating_duration_since(new.last_sent));
         self.receipts.push_back(Receipt {
@@ -83,6 +139,23 @@ impl Path {
             self.low_since = now;
         }
         self.low[0] = self.low[0].min(delay);
+    }
+
+    /// Video goes to this viewer in datagrams, and `new` is what became of them.
+    pub fn datagrams(&mut self, now: Instant, new: Arrivals) {
+        let wire = self.wire.get_or_insert_default();
+        wire.new.push_back((now, new));
+        while (wire.new.front()).is_some_and(|(at, _)| now - *at > Self::KEEP) {
+            wire.new.pop_front();
+        }
+        if let Some((loss, _)) = wire.over(now, Self::KEEP) {
+            wire.floor = wire.floor.min(loss);
+        }
+    }
+
+    /// Video is back on the WebSocket, which loses nothing.
+    pub fn websocket(&mut self) {
+        self.wire = None;
     }
 
     fn base(&self) -> f64 {
@@ -267,6 +340,15 @@ pub struct RateCtl {
     trial: Option<Trial>,
     /// Others were found to fill the queue lately.
     shared_until: Instant,
+    jam: Option<Jam>,
+}
+
+/// Sending less, to see whether datagrams stop getting lost.
+struct Jam {
+    at: Instant,
+    loss: f64,
+    /// Where the cap goes back to if they don't.
+    before: f64,
 }
 
 /// Sending less, to see whether the queue goes away.
@@ -302,6 +384,10 @@ const SECOND_LOOK: Duration = ms(700);
 const RECHECK: Duration = ms(6000);
 /// How long a path counts as shared after others were found to fill its queue.
 const SHARED: Duration = ms(15_000);
+/// This much loss may be a full link whose queue is too short to show. Less is made up for by
+/// parity, and says nothing without a queue.
+const JAM: f64 = 0.10;
+const JAM_WINDOW: Duration = ms(250);
 
 impl RateCtl {
     pub fn new(now: Instant, max: f64, min: f64) -> Self {
@@ -317,7 +403,84 @@ impl RateCtl {
             step: 0.5,
             trial: None,
             shared_until: past,
+            jam: None,
         }
+    }
+
+    /// Datagrams get lost where TCP would only be late, so a link that got slower may show
+    /// no queue at all: no frame comes through whole. True while that's being found out and
+    /// the cap must not move for another reason. Does nothing for viewers on the WebSocket.
+    fn jammed(&mut self, now: Instant, views: &mut [View]) -> bool {
+        if views.iter().all(|v| v.path.wire.is_none()) {
+            self.jam = None;
+            return false;
+        }
+        let worst = (views.iter())
+            .filter_map(|v| v.path.wire.as_ref()?.jammed(now))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some(jam) = &mut self.jam else {
+            let Some((loss, kbps)) = worst else {
+                return false;
+            };
+            let old = self.target;
+            // Just cut: these may be from before that.
+            if now - self.last_cut < ms(400) && kbps > old * 0.6 {
+                return false;
+            }
+            self.target = (kbps * HEADROOM).max(self.min).min(old);
+            self.jam = Some(Jam {
+                at: now,
+                loss,
+                before: old,
+            });
+            self.last_cut = now;
+            self.step = FIRST_STEP;
+            log::debug!(
+                "rate: {:.0}% lost, target {old:.0} -> {:.0} kbps",
+                loss * 100.0,
+                self.target
+            );
+            return true;
+        };
+        if let Some((loss, kbps)) = worst.filter(|_| now - jam.at >= JAM_WINDOW) {
+            // Far less gets through than is sent: that is no longer chance, and the first
+            // look had some of the time before in it.
+            if kbps < self.target * 0.6 && loss > 0.3 && self.target > self.min {
+                self.target = (kbps * HEADROOM).max(self.min);
+                (jam.at, jam.loss, jam.before) = (now, loss, self.target);
+                self.last_cut = now;
+                return true;
+            }
+        }
+        let since = now - jam.at;
+        // There is a queue after all, and it doesn't go away: that's the better measure.
+        if since >= ms(400) && views.iter().any(|v| v.path.own_queue(now) > QUEUE) {
+            self.jam = None;
+            return false;
+        }
+        if since < VERDICT {
+            return true;
+        }
+        let mut own = false;
+        for wire in views.iter_mut().filter_map(|v| v.path.wire.as_mut()) {
+            match wire.over(now, ms(300)) {
+                Some((loss, _)) if loss > JAM && loss > jam.loss * 0.6 => {
+                    wire.floor = loss;
+                    own = true;
+                }
+                _ => {}
+            }
+        }
+        if own {
+            self.target = self.target.max(jam.before);
+        }
+        log::debug!(
+            "rate: the loss {}, target {:.0} kbps",
+            if own { "is the link's own" } else { "is gone" },
+            self.target
+        );
+        self.jam = None;
+        false
     }
 
     /// `interval` is the time between frames (ms).
@@ -327,6 +490,9 @@ impl RateCtl {
             return;
         }
         self.last_eval = now;
+        if self.jammed(now, views) {
+            return;
+        }
         // Nothing comes through at all: an outage, or a big frame after a sudden drop. What
         // comes next will tell which; until then `Pipe::full` holds everything back.
         let silent =

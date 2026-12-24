@@ -3,6 +3,7 @@ import type { App } from './app';
 import { el } from './app';
 import { preference, remember } from './device';
 import type { createDevice } from './device';
+import { createDirect } from './direct';
 
 type Device = ReturnType<typeof createDevice>;
 
@@ -38,6 +39,7 @@ export function createSettings(
 		remember('pin-stats', pin.checked ? '1' : '0');
 		draw();
 	});
+	const direct = createDirect(app);
 	trigger.addEventListener('click', () => {
 		release();
 		panel.showModal();
@@ -139,6 +141,7 @@ export function createSettings(
 		el('dropped').textContent = m ? String(m.dropped) : '—';
 		el('encoder').textContent = m?.encoder ?? '';
 		el('encoder-row').hidden = !m?.encoder;
+		direct.draw(m);
 		const max = Math.max(50, ...samples);
 		history.setAttribute(
 			'points',
@@ -196,6 +199,7 @@ export function createSettings(
 	function stats(m: Stats) {
 		if (!wasConnected) return;
 		latest = m;
+		direct.stats(m);
 		const info = el('uplink');
 		info.hidden = !(mic.live || cam.live);
 		info.textContent = [
