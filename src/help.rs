@@ -21,6 +21,8 @@ Server:
                                 and kept (VOXL_TLS_DIR, else %LOCALAPPDATA%\\voxl or
                                 ~/.config/voxl)
   --tls-cert, --tls-key         serve HTTPS with this PEM certificate chain and key
+  --advertise                   announce voxl on the local network over
+                                mDNS/Bonjour as _voxl._tcp (default false)
   --quic                        video and audio over UDP, on the same port, to viewers
                                 that can reach it; the rest get them over the
                                 WebSocket (default true)

@@ -3,6 +3,7 @@ import { cmd } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
 import { createTouch } from './touch';
+import type { setupTouchKeyboard } from './touch-keyboard';
 import type { Zoom } from './zoom';
 
 /** DOM button -> X button (left, middle, right, back, forward). */
@@ -24,7 +25,8 @@ export function setupPointer(
 	app: App,
 	zoom: Zoom,
 	onInteract: () => void,
-	releaseKeys: () => void
+	releaseKeys: () => void,
+	touchKeyboard?: ReturnType<typeof setupTouchKeyboard>
 ) {
 	const { surface, send } = app;
 	/** Trackpad mode's cursor: touch screens show no pointer, so the page draws one. */
@@ -121,6 +123,10 @@ export function setupPointer(
 	const deskPerPx = () => app.desk.w / surfaceRect().width;
 
 	const touch = createTouch(app, {
+		tap: () => {
+			if (pos) touchKeyboard?.tap(pos.x, pos.y);
+		},
+		selection: () => touchKeyboard?.selection(),
 		moveTo: (x, y) => move({ clientX: x, clientY: y }, true),
 		moveBy,
 		point: () => moveBy(0, 0, true),

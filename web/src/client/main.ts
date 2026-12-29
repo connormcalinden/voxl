@@ -16,6 +16,7 @@ import { setupPointer } from './pointer';
 import { createResize } from './resize';
 import { createSettings } from './settings';
 import { setupToolbar } from './toolbar';
+import { setupTouchKeyboard } from './touch-keyboard';
 import { createVideo } from './video';
 import { createVirtual } from './virtual';
 import { createZoom } from './zoom';
@@ -108,6 +109,10 @@ function main() {
 		kbd: el<HTMLTextAreaElement>('kbd'),
 		tools: el('tools'),
 		isMac: /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent),
+		// Some Android browsers report a fine primary pointer.
+		isTouch:
+			matchMedia('(pointer: coarse)').matches ||
+			(navigator.maxTouchPoints > 0 && matchMedia('(hover: none)').matches),
 		remoteMac: false,
 		readOnly: false,
 		inIframe: window !== window.top,
@@ -134,7 +139,16 @@ function main() {
 		clipboard.flush();
 	};
 	const keyboard = setupKeyboard(app, clipboard, onInteract);
-	const pointer = setupPointer(app, zoom, onInteract, keyboard.releaseAll);
+	const touchKeyboard = app.isTouch
+		? setupTouchKeyboard(app, keyboard, () => invalidatePointer?.())
+		: undefined;
+	const pointer = setupPointer(
+		app,
+		zoom,
+		onInteract,
+		keyboard.releaseAll,
+		touchKeyboard
+	);
 	invalidatePointer = pointer.invalidateRect;
 	function release() {
 		pointer.reset();
@@ -222,6 +236,7 @@ function main() {
 				displays = m.displays;
 				virtual.hello(m);
 				updateDisplays(displays);
+				touchKeyboard?.update();
 				resize.setup(app.readOnly ? undefined : m.resize);
 				frameRate.setup(m.maxFrameRate);
 				settings.connected(m);
@@ -237,6 +252,7 @@ function main() {
 					reconnecting = true;
 					app.desk.w = app.desk.h = 0;
 					release();
+					touchKeyboard?.update();
 					cursor.reset();
 					clipboard.desktopChanged();
 					settings.disconnected();
