@@ -1,6 +1,15 @@
-# Voxl desktop build 14
+# Voxl desktop build 15
 
 For Meet on your Mac controlled from CachyOS, update **only the Mac host**. Keep the previous executable until you have tested remote control and a call. This build was compiled on Linux for macOS 14+ (Apple Silicon and Intel) and CachyOS x86-64. From build 10 the Mac executable is signed with one certificate that stays the same, so macOS keeps its permissions across updates (see [Mac permissions](#mac-permissions)). Its x264 and Opus are built in, so it no longer needs Homebrew, and removing or upgrading those formulas cannot stop it from starting.
+
+## What's new in build 15
+
+This build brings in version 0.4.2 of the main Voxl project.
+
+- **Easier on phones and tablets.** Swipe with one finger to scroll. The on-screen keyboard has a row with Esc, Tab, Ctrl, the arrows and Copy above it, and the spot you tapped stays in view. After you select text, the toolbar offers **Copy**. **Reset** leaves a zoomed-in view.
+- **Find Voxl on your network.** `--advertise` announces this computer over Bonjour, so apps that look for Voxl can list it. It is off by default, because everyone on the same network can see the announcement. It never contains passwords.
+
+Refresh the viewer page after the host updates.
 
 ## What's new in build 14
 
@@ -40,7 +49,7 @@ Both changes are in the Mac host. Nothing changes on Linux.
 
 Refresh the viewer page after the host updates.
 
-## Upgrading from builds 3–13
+## Upgrading from builds 3–14
 
 The Mac host serves the updated viewer. Keep the existing pairing key, password and LaunchAgent settings. No new driver or browser permission is required by the extension.
 
@@ -174,7 +183,7 @@ On a computer with an NVIDIA GPU, Voxl encodes on the GPU instead of the CPU. Se
 
 ## First upgrade from build 1 or 2
 
-1. Extract the archive in a new folder. On Mac, run `./check-mac` as your desktop user. On Linux run `./voxl --version`. Stop if this fails. The CLI version is still 0.4.1.
+1. Extract the archive in a new folder. On Mac, run `./check-mac` as your desktop user. On Linux run `./voxl --version`. Stop if this fails. The CLI version is 0.4.2.
 2. When you are off calls, have a local agent back up the old executable, replace it at its existing path, then restart the existing service. Keep the password, port, autostart and both `--camera-extension` and `--microphone-extension`. This briefly disconnects you. Leave the previous executable intact for rollback.
 3. On the host, run `./setup-camera files` from the new folder. Reload Voxl in `brave://extensions` or `chrome://extensions`, confirm **1.5.0** and refresh Meet. Keep the existing pairing key.
 4. Hard-refresh the Voxl tab on CachyOS with **Ctrl+Shift+R**. Test keyboard and video, then share your devices and select **Voxl Microphone** and **Voxl Camera** in Meet. Check **Session settings** for voice round-trip time, skipped frames and camera bitrate. Voice RTT measures the trip to Voxl and back, excluding Meet's processing and the other participants' networks. If it says “shared connection”, check that your reverse proxy forwards WebSocket upgrades for `/voice` and `/camera` as well as `/ws`.
