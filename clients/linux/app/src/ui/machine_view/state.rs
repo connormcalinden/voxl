@@ -8,8 +8,11 @@ use voxl_client_core::{connection::ConnectionState, form::CertificateChange};
 
 pub(super) fn attach(page: &gtk::Overlay, model: &Rc<AppModel>, session: &Rc<Session>) {
     // Keep the stream mapped behind the message. Its first draw ends the wait.
-    let shade = gtk::Box::new(Orientation::Vertical, 0);
-    shade.add_css_class("background");
+    let shade = gtk::DrawingArea::new();
+    shade.set_draw_func(|_, cr, _, _| {
+        cr.set_source_rgba(0., 0., 0., 0.65);
+        let _ = cr.paint();
+    });
     page.add_overlay(&shade);
     let status = gtk::Box::new(Orientation::Vertical, 0);
     page.add_overlay(&status);
@@ -57,16 +60,24 @@ pub(super) fn attach(page: &gtk::Overlay, model: &Rc<AppModel>, session: &Rc<Ses
             if let Some(old) = status.first_child() {
                 status.remove(&old);
             }
-            shade.set_visible(!live);
+            let reconnecting = !live
+                && session.was_live()
+                && matches!(
+                    state,
+                    ConnectionState::Reconnecting | ConnectionState::Connected
+                );
+            shade.set_visible(reconnecting);
             status.set_visible(!live);
             session
                 .view
                 .widget()
                 .set_focusable(state == ConnectionState::Connected);
             if !live {
-                let reconnecting = state == ConnectionState::Reconnecting
-                    || (state == ConnectionState::Connected && session.was_live());
-                shade.set_opacity(if reconnecting { 0.75 } else { 1.0 });
+                if reconnecting {
+                    status.remove_css_class("background");
+                } else {
+                    status.add_css_class("background");
+                }
                 let message = message(&model, &session, state, reconnecting);
                 message.set_hexpand(true);
                 message.set_vexpand(true);
@@ -108,7 +119,7 @@ fn message(
     let retryable = !matches!(state, WrongPassword | UnknownCertificate(_));
     let (title, icon, detail): (String, _, _) = match state {
         Connected | Connecting | Reconnecting | Disconnected => {
-            return waiting(if reconnecting {
+            return waiting(if reconnecting || state == Reconnecting {
                 format!("Reconnecting to “{name}”…")
             } else {
                 format!("Connecting to “{name}”…")
@@ -207,6 +218,8 @@ fn waiting(text: String) -> gtk::Widget {
         .valign(Align::Center)
         .visible(false)
         .build();
+    row.add_css_class("osd");
+    row.add_css_class("toolbar");
     row.append(&gtk::Spinner::builder().spinning(true).build());
     row.append(&gtk::Label::builder().label(text).wrap(true).build());
     // A new state drops the old row, cancelling its message.
@@ -286,18 +299,18 @@ fn password(model: &Rc<AppModel>, session: &Session, page: &adw::StatusPage) -> 
     row
 }
 
-fn fingerprints(change: &CertificateChange) -> gtk::Grid {
-    let grid = gtk::Grid::builder()
-        .halign(Align::Center)
-        .column_spacing(12)
-        .row_spacing(6)
-        .css_classes(["caption"])
-        .build();
-    let row = |index, title: &str, fingerprint: &str| {
+fn fingerprints(change: &CertificateChange) -> gtk::Box {
+    let rows = gtk::Box::new(Orientation::Vertical, 6);
+    rows.set_halign(Align::Center);
+    rows.add_css_class("caption");
+    let titles = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    let row = |title: &str, fingerprint: &str| {
+        let line = gtk::Box::new(Orientation::Horizontal, 12);
         let name = gtk::Label::new(Some(title));
         name.set_valign(Align::Start);
-        name.set_halign(Align::Start);
-        grid.attach(&name, 0, index, 1, 1);
+        name.set_xalign(0.);
+        titles.add_widget(&name);
+        line.append(&name);
         let mut text = fingerprint.to_owned();
         if let Some((middle, _)) = text.char_indices().nth(48) {
             text.insert(middle, '\n');
@@ -309,13 +322,14 @@ fn fingerprints(change: &CertificateChange) -> gtk::Grid {
             .wrap_mode(gtk::pango::WrapMode::Char)
             .css_classes(["monospace"])
             .build();
-        grid.attach(&value, 1, index, 1, 1);
+        line.append(&value);
+        rows.append(&line);
     };
     if let Some(trusted) = &change.trusted {
-        row(0, "Trusted", trusted);
-        row(1, "Now", &change.presented);
+        row("Trusted", trusted);
+        row("Now", &change.presented);
     } else {
-        row(0, "SHA-256", &change.presented);
+        row("SHA-256", &change.presented);
     }
-    grid
+    rows
 }
