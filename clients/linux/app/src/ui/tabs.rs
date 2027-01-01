@@ -6,13 +6,15 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use uuid::Uuid;
 
 mod status;
+mod track;
 pub(super) use status::Status;
+use track::Track;
 
 pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
-    let track = gtk::Box::builder()
-        .homogeneous(true)
-        .spacing(3)
-        .accessible_role(gtk::AccessibleRole::TabList)
+    let track: Track = glib::Object::builder()
+        .property("homogeneous", true)
+        .property("spacing", 3)
+        .property("accessible-role", gtk::AccessibleRole::TabList)
         .build();
     let viewport = gtk::Viewport::builder().child(&track).build();
     let scroll = gtk::ScrolledWindow::builder()
@@ -69,7 +71,7 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
 struct Strip {
     model: Rc<AppModel>,
     row: glib::WeakRef<gtk::Box>,
-    track: gtk::Box,
+    track: Track,
     viewport: gtk::Viewport,
     tabs: RefCell<HashMap<Uuid, Tab>>,
 }
@@ -86,6 +88,7 @@ impl Strip {
             if sessions.iter().any(|s| s.id == *id) {
                 return true;
             }
+            self.track.release();
             self.track.remove(&tab.root);
             false
         });
@@ -199,7 +202,7 @@ impl Tab {
 
         let app = model.clone();
         button.connect_clicked(move |_| select(&app, id));
-        install_drag(&button, model, id);
+        install_drag(&button, &root, model, id);
         let click = gtk::GestureClick::builder()
             .button(0)
             .propagation_phase(gtk::PropagationPhase::Capture)
@@ -295,7 +298,7 @@ fn close_tab(model: &AppModel, id: Uuid, widget: &gtk::Widget) {
     }
 }
 
-fn install_drag(button: &gtk::Button, model: &Rc<AppModel>, id: Uuid) {
+fn install_drag(button: &gtk::Button, root: &gtk::Box, model: &Rc<AppModel>, id: Uuid) {
     let drag = gtk::GestureDrag::builder()
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
@@ -308,40 +311,64 @@ fn install_drag(button: &gtk::Button, model: &Rc<AppModel>, id: Uuid) {
         select(&app, id);
         let x = drag.current_event().and_then(|e| e.position()).map(|p| p.0);
         let index = app.tabs().iter().position(|s| s.id == id);
-        origin.set(x.zip(index));
+        origin.set(x.zip(index).map(|(x, index)| (x, index, false)));
     });
     let app = model.clone();
+    let weak = root.downgrade();
     drag.connect_drag_update(move |drag, _, _| {
-        let Some((x, from)) = start.get() else { return };
+        let Some((x, from, moved)) = start.get() else {
+            return;
+        };
         let Some((now, _)) = drag.current_event().and_then(|e| e.position()) else {
             return;
         };
-        let Some(button) = drag.widget() else { return };
+        if !moved && (now - x).abs() <= 3.0 {
+            return;
+        }
+        start.set(Some((x, from, true)));
+        let Some(tab) = weak.upgrade() else { return };
+        let Some(track) = tab.parent().and_downcast::<Track>() else {
+            return;
+        };
         let tabs = app.tabs();
         let Some(current) = tabs.iter().position(|s| s.id == id) else {
             return;
         };
-        let distance = if button.direction() == gtk::TextDirection::Rtl {
-            x - now
-        } else {
-            now - x
-        };
-        let to = destination(
-            from,
-            distance,
-            button.parent().map_or(button.width(), |w| w.width()) + 3,
-            tabs.len(),
+        let mut step = f64::from(tab.width() + track.spacing());
+        if tab.direction() == gtk::TextDirection::Rtl {
+            step = -step;
+        }
+        let (to, offset) = destination(from, now - x, step, tabs.len());
+        track.follow(
+            tab.upcast_ref(),
+            to as isize - current as isize,
+            step,
+            offset,
         );
         if to != current {
             app.move_tab(id, to);
         }
     });
+    let weak = root.downgrade();
+    let finish = move || {
+        if let Some(track) = weak
+            .upgrade()
+            .and_then(|w| w.parent())
+            .and_downcast::<Track>()
+        {
+            track.release();
+        }
+    };
+    let cancel = finish.clone();
+    drag.connect_cancel(move |_, _| cancel());
+    drag.connect_drag_end(move |_, _, _| finish());
     button.add_controller(drag);
 }
 
-fn destination(from: usize, distance: f64, step: i32, count: usize) -> usize {
-    let delta = (distance / f64::from(step)).round() as isize;
-    from.saturating_add_signed(delta).min(count - 1)
+fn destination(from: usize, distance: f64, step: f64, count: usize) -> (usize, f64) {
+    let position = (from as f64 + distance / step).clamp(0., (count - 1) as f64);
+    let slot = position.round();
+    (slot as usize, (position - slot) * step)
 }
 
 fn menu(model: &Rc<AppModel>, id: Uuid, root: &gtk::Widget, x: i32, y: i32) {
@@ -404,10 +431,11 @@ mod tests {
 
     #[test]
     fn reorder_crosses_neighbour_midpoints_and_stops_at_the_ends() {
-        assert_eq!(destination(2, 49.0, 100, 5), 2);
-        assert_eq!(destination(2, -51.0, 100, 5), 1);
-        assert_eq!(destination(2, 151.0, 100, 5), 4);
-        assert_eq!(destination(1, -900.0, 100, 5), 0);
-        assert_eq!(destination(2, 900.0, 100, 5), 4);
+        assert_eq!(destination(2, 49.0, 100., 5).0, 2);
+        assert_eq!(destination(2, -51.0, 100., 5).0, 1);
+        assert_eq!(destination(2, 150.0, 100., 5), (4, -50.));
+        assert_eq!(destination(1, -900.0, 100., 5), (0, 0.));
+        assert_eq!(destination(2, 900.0, 100., 5), (4, 0.));
+        assert_eq!(destination(2, 75., -100., 5), (1, -25.));
     }
 }
