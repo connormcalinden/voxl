@@ -130,6 +130,24 @@ fn synthetic_desktop() {
     assert!(presented.borrow().is_empty());
     assert_eq!(view.desktop_point(320., 240.), Some((4, 4)));
     assert_eq!(view.desktop_point(1., 500.), Some((0, 7)));
+    assert!(view.widget().cursor().is_none());
+    let mut cursor = CursorImage {
+        width: 8,
+        height: 4,
+        hot_x: 2,
+        hot_y: 1,
+        rgba: vec![255; 8 * 4 * 4].into(),
+    };
+    view.set_cursor(&cursor);
+    let pointer = view.widget().cursor().unwrap();
+    assert_eq!(pointer.texture().unwrap().width(), 128);
+    assert_eq!((pointer.hotspot_x(), pointer.hotspot_y()), (32, 16));
+    cursor.rgba = bytes::Bytes::new();
+    view.set_cursor(&cursor);
+    assert_eq!(
+        view.widget().cursor().unwrap().name().as_deref(),
+        Some("none")
+    );
     frames.frame(
         1,
         vec![(1, stripe(18, 255, 116, Matrix::Bt709, true, false))],
@@ -196,5 +214,29 @@ fn synthetic_desktop() {
         let start = Instant::now();
         pump(|| start.elapsed() >= Duration::from_secs(3));
     }
+    // In the overview the main widget may be completely unmapped. Its tile has its
+    // own frame clock and still needs to show the first complete picture.
+    w.set_visible(false);
+    view.set_shown(false);
+    let picture = gtk::Picture::for_paintable(&tile);
+    view.set_preview_target(&picture);
+    let overview = gtk::Window::builder()
+        .default_width(240)
+        .default_height(240)
+        .child(&picture)
+        .build();
+    overview.present();
+    frames.began(stream(3));
+    frames.frame(
+        3,
+        vec![
+            (0, stripe(81, 90, 240, Matrix::Bt601, false, true)),
+            (1, stripe(18, 255, 116, Matrix::Bt709, true, false)),
+        ],
+    );
+    pump(|| presented.borrow().len() == 3);
+    assert_eq!(&*presented.borrow(), &[1, 2, 3]);
+    check_rows(&image(), [255, 0, 0], [0, 0, 254]);
+    overview.close();
     w.close();
 }

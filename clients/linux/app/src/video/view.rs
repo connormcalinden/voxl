@@ -70,6 +70,7 @@ mod imp {
     pub struct Screen {
         pub(super) inbox: OnceCell<Arc<Inbox>>,
         pub(super) tile: OnceCell<TilePaintable>,
+        pub(super) preview: glib::WeakRef<gtk::Picture>,
         pub(super) gpu: RefCell<Option<gpu::Renderer>>,
         pub(super) image: RefCell<Option<Image>>,
         pub(super) desktop: Cell<(u32, u32)>,
@@ -173,12 +174,23 @@ impl ScreenWidget {
 
     fn fit(&self, (width, height): (u32, u32)) -> Option<DesktopFit> {
         let scale = self.scale();
-        DesktopFit::new(
+        // At fractional scale the widget may itself start halfway through a backing
+        // pixel (e.g. under a title bar). Align the picture in surface coordinates.
+        let origin = self
+            .native()
+            .and_then(|n| n.dynamic_cast::<gtk::Widget>().ok())
+            .and_then(|w| self.compute_point(&w, &graphene::Point::new(0., 0.)));
+        let x = origin.as_ref().map_or(0., |p| p.x() as f64 * scale);
+        let y = origin.as_ref().map_or(0., |p| p.y() as f64 * scale);
+        let mut fit = DesktopFit::new(
             width,
             height,
             (self.width() as f64 * scale).round(),
             (self.height() as f64 * scale).round(),
-        )
+        )?;
+        fit.x += x.round() - x;
+        fit.y += y.round() - y;
+        Some(fit)
     }
 
     fn apply_cursor(&self) {
@@ -235,8 +247,20 @@ impl ScreenWidget {
             return;
         };
         // If both are visible, the tile uses exactly the desktop's texture.
-        let fit = if let Some((w, h)) = tile.filter(|_| !imp.shown.get()) {
-            DesktopFit::new(stream.width, stream.height, w.ceil(), h.ceil())
+        let preview = tile.filter(|_| !imp.shown.get());
+        let fit = if let Some((w, h)) = preview {
+            let scale = imp
+                .preview
+                .upgrade()
+                .and_then(|p| p.native())
+                .and_then(|n| n.surface())
+                .map_or(1., |s| s.scale());
+            DesktopFit::new(
+                stream.width,
+                stream.height,
+                (w * scale).ceil(),
+                (h * scale).ceil(),
+            )
         } else {
             self.fit((stream.width, stream.height))
         };
@@ -245,8 +269,9 @@ impl ScreenWidget {
         let sharpen = imp.sharpen.get() && fit.height > stream.height as f64;
         if imp.image.borrow().as_ref().is_some_and(|last| {
             last.revision == pending.revision
-                && last.sharpen == sharpen
-                && (last.texture.width(), last.texture.height()) == size
+                && (preview.is_some()
+                    || (last.sharpen == sharpen
+                        && (last.texture.width(), last.texture.height()) == size))
         }) {
             return;
         }
@@ -297,28 +322,46 @@ impl ScreenWidget {
         let Some(image) = image.as_ref() else { return };
         if let Some((width, height)) = tile {
             image.texture.snapshot(snapshot, width, height);
+            if !imp.shown.get()
+                && let Some(target) = imp.preview.upgrade()
+            {
+                self.after_paint(&image.stream, target.upcast_ref());
+            }
             return;
         }
         let Some(fit) = self.fit((image.stream.width, image.stream.height)) else {
             return;
         };
-        let logical = |x| (x / self.scale()) as f32;
+        let scale = self.scale();
+        let logical = |x| (x / scale) as f32;
         let rect = graphene::Rect::new(
             logical(fit.x),
             logical(fit.y),
             logical(fit.width),
             logical(fit.height),
         );
-        snapshot.append_texture(&image.texture, &rect);
-        let stream = image.stream.id;
-        if !imp.shown.get() || imp.reported.get() == Some(stream) {
+        if (image.texture.width(), image.texture.height()) == (fit.width as i32, fit.height as i32)
+        {
+            snapshot.append_scaled_texture(&image.texture, gtk::gsk::ScalingFilter::Nearest, &rect);
+        } else {
+            snapshot.append_texture(&image.texture, &rect);
+        }
+        if imp.shown.get() {
+            self.after_paint(&image.stream, self.upcast_ref());
+        }
+    }
+
+    fn after_paint(&self, video: &VideoStream, target: &gtk::Widget) {
+        let stream = video.id;
+        if self.imp().reported.get() == Some(stream) || !target.is_mapped() {
             return;
         }
-        let Some(clock) = self.frame_clock() else {
+        let Some(clock) = target.frame_clock() else {
             return self.finished(stream, 0, false);
         };
-        let count = image.stream.stripes.len();
+        let count = video.stripes.len();
         let weak = self.downgrade();
+        let target = target.downgrade();
         let handler = std::rc::Rc::new(Cell::new(None));
         let once = handler.clone();
         handler.set(Some(clock.connect_after_paint(move |clock| {
@@ -326,7 +369,8 @@ impl ScreenWidget {
                 clock.disconnect(id);
             }
             if let Some(view) = weak.upgrade() {
-                view.finished(stream, count, view.is_mapped() && view.imp().shown.get());
+                let visible = target.upgrade().is_some_and(|t| t.is_mapped());
+                view.finished(stream, count, visible);
             }
         })));
     }
@@ -442,6 +486,11 @@ impl StreamView {
             .fit(self.widget.imp().desktop.get())
             .map_or(1., |fit| fit.desktop_per_view() * self.widget.scale())
     }
+    /// GdkPaintable's snapshot does not carry the frame clock of the overview window.
+    pub fn set_preview_target(&self, target: &gtk::Picture) {
+        self.widget.imp().preview.set(Some(target));
+    }
+
     /// The latest picture, live, for the overview. Shares the textures; no copy.
     pub fn paintable(&self) -> Option<gdk::Paintable> {
         let tile = self.widget.imp().tile.get_or_init(|| {
