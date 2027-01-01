@@ -3,6 +3,8 @@
 
 use bytes::Bytes;
 use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
@@ -87,20 +89,37 @@ pub struct CursorImage {
 impl ServerMessage {
     /// None for a message that isn't understood.
     pub fn parse_text(text: &str) -> Option<Self> {
+        // A field for another message may have a different type in a newer protocol.
         #[derive(Deserialize)]
         struct Envelope<'a> {
-            t: &'a str,
             #[serde(borrow)]
-            s: Option<&'a serde_json::value::RawValue>,
-            d: Option<serde_json::Value>,
-            on: Option<bool>,
+            t: Cow<'a, str>,
+            #[serde(borrow)]
+            s: Option<&'a RawValue>,
+            #[serde(borrow)]
+            d: Option<&'a RawValue>,
+            #[serde(borrow)]
+            on: Option<&'a RawValue>,
+        }
+        // serde also accepts structs as positional arrays. Only objects are messages.
+        if !text.trim_start().starts_with('{') {
+            return None;
         }
         let m: Envelope = serde_json::from_str(text).ok()?;
-        match m.t {
+        match m.t.as_ref() {
             "hello" => Hello::parse(text).map(Self::Hello),
-            "ping" => Some(Self::Ping(m.s?.get().trim_matches('"').to_owned())),
-            "clip" => Some(Self::Clipboard(m.d?.as_str()?.to_owned())),
-            "mic" => Some(Self::Microphone(m.on?)),
+            "ping" => {
+                let stamp = m.s?.get();
+                // Never round a timestamp through a floating-point number.
+                let stamp = if stamp.starts_with('"') {
+                    serde_json::from_str(stamp).ok()?
+                } else {
+                    stamp.parse::<u64>().ok()?.to_string()
+                };
+                Some(Self::Ping(stamp))
+            }
+            "clip" => Some(Self::Clipboard(serde_json::from_str(m.d?.get()).ok()?)),
+            "mic" => Some(Self::Microphone(serde_json::from_str(m.on?.get()).ok()?)),
             "close" => Some(Self::Close),
             _ => None,
         }
@@ -122,45 +141,59 @@ impl Hello {
     fn parse(text: &str) -> Option<Self> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Raw {
+        struct Raw<'a> {
             w: u32,
             h: u32,
-            #[serde(default)]
-            stripes: Vec<Stripe>,
+            stripes: Option<Vec<Stripe>>,
             os: Option<String>,
-            #[serde(default)]
-            read_only: bool,
-            files: Option<serde_json::Value>,
-            #[serde(default)]
-            mic: bool,
+            read_only: Option<bool>,
+            #[serde(borrow)]
+            files: Option<&'a RawValue>,
+            mic: Option<bool>,
         }
         let r: Raw = serde_json::from_str(text).ok()?;
-        let stripes = if r.stripes.is_empty() {
-            vec![Stripe { y: 0, height: r.h }]
-        } else {
-            r.stripes
-        };
-        let files = r.files.as_ref().and_then(FileAccess::parse).map(|mut f| {
-            f.upload &= !r.read_only;
-            f.drops_into_apps &= !r.read_only;
-            f
-        });
+        let mut stripes = r.stripes.unwrap_or_default();
+        if stripes.is_empty() {
+            stripes.push(Stripe { y: 0, height: r.h });
+        }
+        let read_only = r.read_only.unwrap_or_default();
+        let mut files = r.files.and_then(FileAccess::parse);
+        if read_only && let Some(f) = &mut files {
+            f.upload = false;
+            f.drops_into_apps = false;
+        }
         Some(Self {
             width: r.w,
             height: r.h,
             stripes,
             os: r.os,
-            read_only: r.read_only,
-            files: files.filter(|f| f.upload || f.download),
-            microphone: r.mic && !r.read_only,
+            read_only,
+            files,
+            microphone: r.mic.unwrap_or_default() && !read_only,
         })
     }
 }
 
 impl FileAccess {
-    /// TODO(protocol): match FileRequest.swift and the server's hello exactly.
-    fn parse(_v: &serde_json::Value) -> Option<Self> {
-        None
+    // An unrecognized file configuration mustn't cost the whole hello.
+    fn parse(value: &RawValue) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Raw {
+            upload: Option<bool>,
+            download: Option<bool>,
+            dir: Option<String>,
+            drop: Option<bool>,
+        }
+        if !value.get().starts_with('{') {
+            return None;
+        }
+        let r: Raw = serde_json::from_str(value.get()).ok()?;
+        Some(Self {
+            upload: r.upload.unwrap_or_default(),
+            download: r.download.unwrap_or_default(),
+            folder: r.dir.unwrap_or_default(),
+            drops_into_apps: r.drop.unwrap_or_default(),
+        })
     }
 }
 
@@ -196,7 +229,10 @@ impl CursorImage {
             return None;
         }
         let (width, height) = (u16_at(&b, 2), u16_at(&b, 4));
-        let end = 14 + width as usize * height as usize * 4;
+        let end = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?
+            .checked_add(14)?;
         (b.len() >= end).then(|| Self {
             width,
             height,
@@ -214,6 +250,8 @@ pub enum Command {
     Ack(u32),
     Pong(String),
     Video(bool),
+    /// Desktop audio starts off until the client requests it.
+    Audio(bool),
     Keyframe,
     /// Desktop pixels.
     Move {
@@ -249,10 +287,11 @@ impl Command {
             Self::Ack(f) => format!("a,{f}"),
             Self::Pong(s) => format!("po,{s}"),
             Self::Video(b) => format!("v,{}", on(b)),
+            Self::Audio(b) => format!("au,{}", on(b)),
             Self::Keyframe => "kf".into(),
             Self::Move { x, y } => format!("m,{x},{y}"),
             Self::Button { number, down } => format!("b,{number},{}", on(down)),
-            Self::Scroll { dx, dy } => format!("sp,{},{}", tenths(dx), tenths(dy)),
+            Self::Scroll { dx, dy } => format!("sp,{:.1},{:.1}", tenths(dx), tenths(dy)),
             Self::Key { keysym, down } => format!("k,{keysym},{}", on(down)),
             Self::ReleaseAll => "r".into(),
             Self::Clipboard(t) => format!("c,{t}"),
@@ -269,42 +308,126 @@ pub const MICROPHONE: u8 = 0x12;
 mod tests {
     use super::*;
 
-    #[test]
-    fn hello_with_defaults() {
-        let Some(ServerMessage::Hello(h)) =
-            ServerMessage::parse_text(r#"{"t":"hello","w":800,"h":600,"new":[1]}"#)
-        else {
+    fn hello(fields: &str) -> Hello {
+        let json = format!(r#"{{"t":"hello","w":640,"h":480{fields}}}"#);
+        let Some(ServerMessage::Hello(h)) = ServerMessage::parse_text(&json) else {
             panic!("not a hello")
         };
-        assert_eq!(h.stripes, [Stripe { y: 0, height: 600 }]);
+        h
+    }
+
+    #[test]
+    fn hello_describes_the_desktop() {
+        let text = r#"{"audio":true,"files":{"dir":"Downloads","drop":true},"h":800,"mic":false,"os":"linux","stripes":[[0,400],[400,400]],"t":"hello","w":1280,"future":[1]}"#;
+        let Some(ServerMessage::Hello(h)) = ServerMessage::parse_text(text) else {
+            panic!("not a hello")
+        };
+        assert_eq!((h.width, h.height), (1280, 800));
+        assert_eq!(h.stripes, [Stripe::from((0, 400)), Stripe::from((400, 400))]);
+        assert_eq!(h.os.as_deref(), Some("linux"));
+        assert!(!h.read_only);
+    }
+
+    #[test]
+    fn hello_without_stripes_is_one_stripe() {
+        let h = hello("");
+        assert_eq!(h.stripes, [Stripe { y: 0, height: 480 }]);
         assert!(!h.read_only && !h.microphone && h.files.is_none());
+        assert_eq!(hello(r#","stripes":null,"mic":null,"readOnly":null"#), h);
+        let watched = hello(r#","readOnly":true"#);
+        assert!(watched.read_only);
+        assert_eq!(watched.stripes, h.stripes);
+    }
+
+    #[test]
+    fn file_permissions_and_folder() {
+        let linux = hello(r#","files":{"upload":true,"download":false,"dir":"Downloads","drop":true}"#);
+        assert_eq!(linux.files, Some(FileAccess {
+            upload: true,
+            download: false,
+            folder: "Downloads".into(),
+            drops_into_apps: true,
+        }));
+        assert_eq!(hello(r#","files":{}"#).files, Some(FileAccess::default()));
+        let watched = hello(r#","readOnly":true,"files":{"upload":true,"download":true,"dir":"Home","drop":true}"#);
+        assert_eq!(watched.files, Some(FileAccess {
+            download: true,
+            folder: "Home".into(),
+            ..FileAccess::default()
+        }));
+        for bad in ["7", "[]", "null", r#"{"upload":"yes"}"#, r#"{"dir":false}"#] {
+            assert_eq!(hello(&format!(r#","files":{bad}"#)).files, None);
+        }
+    }
+
+    #[test]
+    fn microphone_is_for_viewers_who_may_use_it() {
+        for (fields, takes) in [
+            (r#","mic":true"#, true),
+            (r#","mic":false"#, false),
+            (r#","os":"linux""#, false),
+            (r#","mic":true,"readOnly":true"#, false),
+        ] {
+            assert_eq!(hello(fields).microphone, takes);
+        }
+        for on in [true, false] {
+            let text = format!(r#"{{"t":"mic","on":{on}}}"#);
+            assert_eq!(ServerMessage::parse_text(&text), Some(ServerMessage::Microphone(on)));
+        }
     }
 
     #[test]
     fn ping_is_echoed_exactly() {
         for (sent, text) in [
-            (
-                r#"{"t":"ping","s":18446744073709551615}"#,
-                "18446744073709551615",
-            ),
-            (r#"{"t":"ping","s":"a1"}"#, "a1"),
+            (r#"{"t":"ping","s":18446744073709551615}"#, "18446744073709551615"),
+            (r#"{"t":"ping","s":9007199254740993,"rtt":1,"quic":null}"#, "9007199254740993"),
+            (r#"{"t":"ping","s":"00ff00ff00ff00ff"}"#, "00ff00ff00ff00ff"),
+            (r#"{"t":"ping","s":"\u0061\"b"}"#, "a\"b"),
         ] {
-            assert_eq!(
-                ServerMessage::parse_text(sent),
-                Some(ServerMessage::Ping(text.into()))
-            );
+            assert_eq!(ServerMessage::parse_text(sent), Some(ServerMessage::Ping(text.into())));
         }
+        assert_eq!(Command::Pong("9007199254740993".into()).text(), "po,9007199254740993");
     }
 
     #[test]
-    fn scroll_is_rounded_to_tenths() {
+    fn unknown_and_broken_text_is_ignored() {
+        for bad in [
+            "", "{", "[]", r#"["close"]"#, r#"{"t":"later"}"#,
+            r#"{"t":"hello"}"#, r#"{"t":"hello","w":-1,"h":1}"#,
+            r#"{"t":"hello","w":1,"h":1,"stripes":[[0]]}"#,
+            r#"{"t":"ping"}"#, r#"{"t":"ping","s":-1}"#, r#"{"t":"ping","s":[]}"#,
+            r#"{"t":"ping","s":18446744073709551616}"#, r#"{"t":"ping","s":1.5}"#,
+            r#"{"t":"clip"}"#, r#"{"t":"clip","d":false}"#, r#"{"t":"mic","on":"yes"}"#,
+        ] {
+            assert_eq!(ServerMessage::parse_text(bad), None);
+        }
         assert_eq!(
-            Command::Scroll {
-                dx: -0.01,
-                dy: 12.34
-            }
-            .text(),
-            "sp,0,12.3"
+            ServerMessage::parse_text(r#"{"t":"close","reason":"stalled","on":"future"}"#),
+            Some(ServerMessage::Close)
         );
+    }
+
+    #[test]
+    fn commands() {
+        use Command::*;
+        for (command, text) in [
+            (Ack(u32::MAX), "a,4294967295"),
+            (Video(true), "v,1"),
+            (Video(false), "v,0"),
+            (Audio(true), "au,1"),
+            (Audio(false), "au,0"),
+            (Move { x: 10, y: 20 }, "m,10,20"),
+            (Button { number: 3, down: true }, "b,3,1"),
+            (Scroll { dx: 0.0, dy: -12.34 }, "sp,0.0,-12.3"),
+            (Scroll { dx: -0.01, dy: 12.34 }, "sp,0.0,12.3"),
+            (Key { keysym: 65, down: false }, "k,65,0"),
+            (Clipboard("hello, 世界\n📝".into()), "c,hello, 世界\n📝"),
+            (Microphone(true), "mi,1"),
+            (Microphone(false), "mi,0"),
+            (Keyframe, "kf"),
+            (ReleaseAll, "r"),
+        ] {
+            assert_eq!(command.text(), text);
+        }
     }
 }
