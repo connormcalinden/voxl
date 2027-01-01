@@ -36,7 +36,10 @@ impl Input {
             CONTROL_L, CONTROL_R, SHIFT_L, SHIFT_R, ALT_L, ALT_R, ALT_GR, SUPER_L, SUPER_R,
         ]
         .into_iter()
-        .filter_map(|sym| held.keysym(slot(sym)))
+        .filter_map(|sym| {
+            held.keysym(slot(sym))
+                .or_else(|| held.keysym(inferred(sym)))
+        })
         .collect()
     }
 }
@@ -291,20 +294,28 @@ fn qwerty(code: u32, shift: bool) -> Option<u32> {
     None
 }
 
-// Use one slot per side, outside the XKB keycode range. This way a modifier
-// inferred from the flags can be released just like one we saw go down.
+// Use one slot per side, outside the XKB keycode range.
 fn slot(sym: u32) -> u32 {
     0x8000_0000 | sym
 }
 
+// A modifier inferred from the flags has no known side. Either release
+// can end it, but a stray right up must never end a real left press.
+fn inferred(left: u32) -> u32 {
+    0x4000_0000 | left
+}
+
 fn change_modifier(held: &mut HeldInput, sym: u32, down: bool) -> Option<Command> {
     if down {
-        held.press(slot(sym), sym)
+        let guessed = held.release(inferred(sym)).is_some();
+        held.press(slot(sym), sym).filter(|_| !guessed)
     } else {
-        held.release(slot(sym)).or_else(|| match sym {
-            SHIFT_R | CONTROL_R | ALT_R | SUPER_R => held.release(slot(sym - 1)),
-            _ => None,
-        })
+        let left = match sym {
+            SHIFT_R | CONTROL_R | ALT_R | SUPER_R => sym - 1,
+            _ => sym,
+        };
+        held.release(slot(sym))
+            .or_else(|| held.release(inferred(left)))
     }
 }
 
@@ -317,14 +328,15 @@ fn sync(held: &mut HeldInput, mods: Modifiers, mut send: impl FnMut(Command)) {
     ] {
         let right = left + 1;
         if !down {
-            for sym in [left, right] {
-                if let Some(command) = held.release(slot(sym)) {
+            for code in [slot(left), slot(right), inferred(left)] {
+                if let Some(command) = held.release(code) {
                     send(command);
                 }
             }
         } else if held.keysym(slot(left)).is_none()
             && held.keysym(slot(right)).is_none()
-            && let Some(command) = held.press(slot(left), left)
+            && held.keysym(inferred(left)).is_none()
+            && let Some(command) = held.press(inferred(left), left)
         {
             send(command);
         }
@@ -371,6 +383,23 @@ mod tests {
         assert_eq!(qwerty(24, true), Some(character('Q')));
         assert_eq!(qwerty(50, false), None);
         assert_eq!(qwerty(1, false), None);
+    }
+
+    #[test]
+    fn stray_right_release_does_not_cancel_a_left_press() {
+        let mut held = HeldInput::default();
+        for left in [SHIFT_L, CONTROL_L, ALT_L, SUPER_L] {
+            assert!(change_modifier(&mut held, left, true).is_some());
+            assert_eq!(change_modifier(&mut held, left + 1, false), None);
+            assert_eq!(
+                change_modifier(&mut held, left, false),
+                Some(Command::Key {
+                    keysym: left,
+                    down: false
+                })
+            );
+        }
+        assert_eq!(held.release_all(), None);
     }
 
     #[test]
