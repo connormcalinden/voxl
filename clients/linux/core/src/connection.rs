@@ -125,6 +125,7 @@ struct Queue {
     overflow: Arc<Notify>,
     /// The server takes clipboard images in parts.
     parts: AtomicBool,
+    media: Arc<crate::uplink::Media>,
 }
 
 const QUEUE_BYTES: usize = 64 << 20;
@@ -276,6 +277,10 @@ impl Connection {
     /// 20 ms of sound: one mono Opus packet.
     pub fn send_microphone(&self, packet: Bytes) {
         self.open.binary(MICROPHONE, packet);
+    }
+
+    pub(crate) fn media(&self) -> Option<Arc<crate::uplink::Media>> {
+        Some(self.open.0.lock().as_ref()?.media.clone())
     }
 
     /// A whole binary message, type byte included.
@@ -476,6 +481,7 @@ impl Worker {
             bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
             overflow: overflow.clone(),
             parts: AtomicBool::default(),
+            media: Arc::default(),
         });
         queue.send(Message::text(Command::Video(self.video).text()));
         {
@@ -720,6 +726,7 @@ fn asynchronous_senders_do_not_follow_a_reconnect() {
                 bytes,
                 overflow,
                 parts: AtomicBool::default(),
+                media: Arc::default(),
             }),
             rx,
         )
