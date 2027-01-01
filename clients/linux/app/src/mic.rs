@@ -1,10 +1,18 @@
 //! Who has this computer's microphone: one machine at most, and only after the user turned
 //! it on. Mirrors App Microphone.swift and VoxlKit/MicrophoneCapture.swift.
 
+mod capture;
+#[cfg(test)]
+mod tests;
+
 use crate::notify::Notifier;
 use crate::session::{MicrophoneLoss, Session};
-use std::rc::Rc;
+use bytes::Bytes;
+use gtk::{gio, glib};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 use uuid::Uuid;
+use voxl_client_core::{connection::Connection, protocol::Command};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicrophoneChange {
@@ -15,21 +23,191 @@ pub enum MicrophoneChange {
     Problem(String),
 }
 
+/// A tab closed and reopened has the same machine ID but a new session.
+struct Owner {
+    id: Uuid,
+    session: Weak<Session>,
+}
+
+impl From<&Rc<Session>> for Owner {
+    fn from(session: &Rc<Session>) -> Self {
+        Self {
+            id: session.id,
+            session: Rc::downgrade(session),
+        }
+    }
+}
+
+trait Output {
+    fn enable(&self, on: bool);
+    fn packet(&self, packet: Bytes);
+}
+
+impl Output for Connection {
+    fn enable(&self, on: bool) {
+        self.send(Command::Microphone(on));
+    }
+    fn packet(&self, packet: Bytes) {
+        self.send_microphone(packet);
+    }
+}
+
+struct Active {
+    owner: Owner,
+    output: Box<dyn Output>,
+    input: capture::Input,
+    /// We have told the machine. Until then, turning it off needs no notice.
+    on: bool,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.input.stop();
+        if self.on {
+            self.output.enable(false);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Microphone {
     pub changed: Notifier<MicrophoneChange>,
+    active: RefCell<Option<Active>>,
+    sleep: RefCell<Option<gio::SignalSubscription>>,
 }
 
 impl Microphone {
     pub fn new() -> Rc<Self> {
-        Rc::default()
+        let mic = Rc::new(Self::default());
+        let weak = Rc::downgrade(&mic);
+        gio::bus_get(gio::BusType::System, gio::Cancellable::NONE, move |bus| {
+            let Some(mic) = weak.upgrade() else { return };
+            let Ok(bus) = bus else {
+                log::warn!("Couldn’t watch for system sleep on the system bus");
+                return;
+            };
+            let subscription = bus.subscribe_to_signal(
+                Some("org.freedesktop.login1"),
+                Some("org.freedesktop.login1.Manager"),
+                Some("PrepareForSleep"),
+                Some("/org/freedesktop/login1"),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    if signal.parameters.get::<(bool,)>() == Some((true,))
+                        && let Some(mic) = weak.upgrade()
+                    {
+                        mic.stop();
+                    }
+                },
+            );
+            *mic.sleep.borrow_mut() = Some(subscription);
+        });
+        mic
     }
+
     /// The machine it's on for, from the moment the user asked.
     pub fn user(&self) -> Option<Uuid> {
-        None
+        self.active.borrow().as_ref().map(|a| a.owner.id)
     }
-    pub fn toggle(self: &Rc<Self>, _session: &Rc<Session>) {}
-    pub fn stop(&self) {}
+
+    fn owns(&self, owner: &Owner) -> bool {
+        self.active
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| a.owner.id == owner.id && a.owner.session.ptr_eq(&owner.session))
+    }
+
+    pub fn toggle(self: &Rc<Self>, session: &Rc<Session>) {
+        // Keep this connection even if the session gets a different one meanwhile.
+        let output = session.connection().filter(|_| session.takes_microphone());
+        self.toggle_for(session.into(), output, capture::start);
+    }
+
+    fn toggle_for(
+        self: &Rc<Self>,
+        owner: Owner,
+        output: Option<impl Output + 'static>,
+        open: impl FnOnce() -> capture::Input,
+    ) {
+        if self.owns(&owner) {
+            return self.stop();
+        }
+        let Some(output) = output else { return };
+        self.stop();
+        let input = open();
+        let packets = input.packets.clone();
+        *self.active.borrow_mut() = Some(Active {
+            owner,
+            output: Box::new(output),
+            input,
+            on: false,
+        });
+
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            loop {
+                let packet = packets.recv().await;
+                let Some(mic) = weak.upgrade() else { return };
+                // Even for the same tab, the old device may still have sound on its way.
+                let mut active = mic.active.borrow_mut();
+                let Some(a) = active
+                    .as_mut()
+                    .filter(|a| a.input.packets.same_channel(&packets))
+                else {
+                    return;
+                };
+                match packet {
+                    Ok(Ok(packet)) => {
+                        let first = !a.on;
+                        if first {
+                            a.output.enable(true);
+                            a.on = true;
+                        }
+                        a.output.packet(packet);
+                        drop(active);
+                        if first {
+                            mic.changed.emit(&MicrophoneChange::On);
+                        }
+                    }
+                    problem => {
+                        drop(active);
+                        mic.stop();
+                        let reason = match problem {
+                            Ok(Err(reason)) => reason,
+                            _ => "The microphone stopped working.".into(),
+                        };
+                        mic.changed.emit(&MicrophoneChange::Problem(reason));
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn stop(&self) {
+        self.stop_because(None);
+    }
+
+    fn stop_because(&self, reason: Option<String>) {
+        let was_on = self.active.take().is_some_and(|a| a.on);
+        if was_on {
+            self.changed.emit(&MicrophoneChange::Off(reason));
+        }
+    }
+
     /// Does nothing for a machine that doesn't have it.
-    pub fn lost(&self, _session: &Rc<Session>, _loss: MicrophoneLoss) {}
+    pub fn lost(&self, session: &Rc<Session>, loss: MicrophoneLoss) {
+        if self.owns(&session.into()) {
+            self.lost_by(&session.machine().name, loss);
+        }
+    }
+
+    fn lost_by(&self, name: &str, loss: MicrophoneLoss) {
+        self.stop_because(match loss {
+            MicrophoneLoss::Closed => None,
+            MicrophoneLoss::Disconnected => Some(format!("“{name}” disconnected")),
+            MicrophoneLoss::Taken => Some(format!("another device took over on “{name}”")),
+        });
+    }
 }
