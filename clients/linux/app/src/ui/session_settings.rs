@@ -14,9 +14,13 @@ use voxl_client_core::protocol::Command;
 pub fn present(model: &Rc<AppModel>, parent: &gtk::Widget, session: &Rc<Session>) {
     let dialog = adw::PreferencesDialog::builder()
         .title(format!("Settings for “{}”", session.machine().name))
+        .content_width(680)
+        .content_height(640)
         .build();
     dialog.add(&display::page(model, session));
-    dialog.add(&devices::page(model, session));
+    let devices = devices::page(model, session);
+    devices.set_title("Devices");
+    dialog.add(&devices);
     let connection = stats::page(model, session);
     connection.add(&options(session, &dialog));
     dialog.add(&connection);

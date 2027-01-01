@@ -1,6 +1,8 @@
 # Working on voxl for Linux
 
-A native GTK 4 / libadwaita client with everything the Mac app (`../macos`) does, plus sound.
+A native GTK 4 / libadwaita client with everything the Mac app (`../macos`) does, plus sound and
+what this fork's browser client adds: camera, direct connection, exact text, displays and sizes,
+statistics, Copy for AI and waking machines (`ui/session_settings`, `display.rs`, `camera.rs`).
 First target: CachyOS, KDE Plasma on Wayland, Nvidia. It must also run on Ubuntu 24.04's
 GTK 4.14 and libadwaita 1.5, so don't raise those feature versions.
 
@@ -37,6 +39,8 @@ Ctrl+W, Alt+Tab and Super (`zwp_keyboard_shortcuts_inhibit_manager_v1`):
 | Ctrl+Alt+O | show all machines |
 | Ctrl+Alt+L | files |
 | Ctrl+Alt+M | microphone |
+| Ctrl+Alt+C | camera |
+| Ctrl+Alt+S | session settings |
 | Ctrl+Alt+U | sharpen |
 | Ctrl+Alt+F | full screen |
 | Ctrl+Alt+Return | move to a window of its own, or back |
