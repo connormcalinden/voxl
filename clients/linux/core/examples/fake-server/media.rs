@@ -68,10 +68,13 @@ pub fn video(size: (u16, u16), count: u8, fps: usize, fixture: bool) -> Result<V
     {
         return Err("use even dimensions and 1-16 stripes at least 32x16".into());
     }
-    let edge = |i| ((h as u32 / 2 * i as u32 / count as u32) * 2) as u16;
-    let stripes: Vec<_> = (0..count)
-        .map(|i| (edge(i), edge(i + 1) - edge(i)))
+    // Match src/video.rs::stripe_layout, including its short final band.
+    let step = u32::from(h).div_ceil(u32::from(count)).next_multiple_of(16);
+    let stripes: Vec<_> = (0..h)
+        .step_by(step as usize)
+        .map(|y| (y, u32::from(h - y).min(step) as u16))
         .collect();
+    let count = stripes.len() as u8;
     let hello = json!({"t":"hello", "w":w, "h":h, "stripes":stripes, "os":"linux", "mic":true,
         "files":{"upload":true, "download":true, "dir":"Uploads", "drop":false}});
     let mut frames: Vec<Vec<Vec<u8>>> = Vec::new();
