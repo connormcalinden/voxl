@@ -447,3 +447,16 @@ fn software_planes_outlive_the_decoder_and_later_deltas() {
         assert_eq!(plane.data, original);
     }
 }
+
+#[test]
+fn overflow_requires_a_new_keyframe_even_with_an_open_codec() {
+    let stream = stream(1, 1);
+    let packets = recording(ONE);
+    let mut stripe = super::Stripe::default();
+    assert!(stripe.decode(&stream, &packets[0], None).is_some());
+    stripe.waiting = true;
+    assert!(stripe.decode(&stream, &packets[1], None).is_none());
+    assert!(stripe.codec.is_some());
+    assert!(stripe.decode(&stream, &packets[0], None).is_some());
+    assert!(stripe.decode(&stream, &packets[1], None).is_some());
+}

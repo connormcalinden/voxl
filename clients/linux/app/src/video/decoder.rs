@@ -194,7 +194,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
     let mut generation = 0;
     let mut stream: Option<VideoStream> = None;
     let device = OnceCell::new();
-    let mut stripes = Vec::new();
+    let mut stripes = Vec::<Stripe>::new();
     let mut probe = probe::Probe::default();
     let mut assembler = FrameAssembler::new();
     while calls.recv_blocking().is_ok() {
@@ -205,16 +205,21 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 let next = q.stream.clone();
                 drop(q);
                 assembler.reset();
-                stripes.clear();
                 probe = probe::Probe::default();
-                if let Some(s) = &next {
-                    stripes.resize_with(s.stripes.len().min(MAX_STRIPES), Stripe::default);
-                }
-                if stream != next {
+                if stream == next {
+                    // A cold hardware decoder can take longer to open than the
+                    // queue holds. Reopening it after every overflow can prevent
+                    // the first frame forever. Keep the pools, skip to the next IDR.
+                    for stripe in &mut stripes {
+                        stripe.waiting = true;
+                    }
+                } else {
+                    stripes.clear();
                     if let Some(old) = stream.take() {
                         frames.ended(old.id);
                     }
                     if let Some(s) = &next {
+                        stripes.resize_with(s.stripes.len().min(MAX_STRIPES), Stripe::default);
                         frames.began(s.clone());
                     }
                     stream = next;
@@ -283,6 +288,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
 struct Stripe {
     codec: Option<Codec>,
     failed: bool,
+    waiting: bool,
 }
 
 impl Stripe {
@@ -292,6 +298,10 @@ impl Stripe {
         packet: &VideoPacket,
         device: Option<&OnceCell<Option<vaapi::Device>>>,
     ) -> Option<Picture> {
+        if self.waiting && !packet.keyframe {
+            return None;
+        }
+        self.waiting = false;
         let band = stream.stripes[packet.stripe];
         if band.y != packet.y
             || band
