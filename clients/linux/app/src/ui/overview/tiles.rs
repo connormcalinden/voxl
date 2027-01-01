@@ -8,12 +8,13 @@ use voxl_client_core::grid::{Direction, MachineGrid};
 
 mod imp {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     #[derive(Default)]
     pub struct Tiles {
         pub(super) items: RefCell<Vec<Tile>>,
         pub(super) origin: glib::WeakRef<gtk::Window>,
+        pub(super) pointer: Cell<Option<(f64, f64)>>,
     }
 
     #[glib::object_subclass]
@@ -71,6 +72,31 @@ impl Tiles {
         MachineGrid::new(&aspects, width.into(), height.into(), CAPTION.into())
     }
 
+    // GTK can send motion when a tile appears or scrolls under a stationary
+    // pointer. Only a change in surface coordinates should override the keyboard.
+    pub fn track_pointer(&self) {
+        let motion = gtk::EventControllerMotion::new();
+        motion.connect_motion(|motion, x, y| {
+            let Some(tiles) = motion.widget().and_downcast::<Tiles>() else {
+                return;
+            };
+            let Some(point) = motion.current_event().and_then(|e| e.position()) else {
+                return;
+            };
+            if tiles.imp().pointer.replace(Some(point)) == Some(point) {
+                return;
+            }
+            if let Some(hit) = tiles.pick(x, y, gtk::PickFlags::DEFAULT)
+                && let Some(button) = std::iter::successors(Some(hit), WidgetExt::parent)
+                    .find(|widget| widget.is::<gtk::Button>())
+                && !button.is_focus()
+            {
+                button.grab_focus();
+            }
+        });
+        self.add_controller(motion);
+    }
+
     pub fn clear(&self) {
         self.imp().items.borrow_mut().clear();
     }
@@ -102,6 +128,14 @@ impl Tiles {
             .map(|t| (t.id, t))
             .collect();
         let selected = if opening {
+            let pointer = self
+                .display()
+                .default_seat()
+                .and_then(|seat| seat.pointer());
+            self.imp().pointer.set(pointer.and_then(|p| {
+                let (x, y, _) = self.native()?.surface()?.device_position(&p)?;
+                Some((x, y))
+            }));
             // The main window was just presented. The machine that invoked the
             // overview may still have focus in a window of its own.
             let origin = model.expanded().into_iter().find_map(|s| {

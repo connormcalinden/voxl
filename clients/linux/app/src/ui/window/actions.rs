@@ -200,8 +200,12 @@ impl Window {
                 self.bar.open_switcher();
             }
             "overview" => {
-                windows.main.present();
-                model.set_showing_all(!model.is_showing_all());
+                if model.is_showing_all() {
+                    let _ = WidgetExt::activate_action(&windows.main.win, "overview.cancel", None);
+                } else {
+                    windows.main.present();
+                    model.set_showing_all(true);
+                }
             }
             "previous-tab" | "next-tab" => {
                 model.select_offset(if name == "next-tab" { 1 } else { -1 });

@@ -1,5 +1,5 @@
 use crate::{model::AppModel, session::Session, ui::tabs::Status};
-use gtk::{glib, prelude::*};
+use gtk::prelude::*;
 use std::rc::{Rc, Weak};
 use uuid::Uuid;
 use voxl_client_core::connection::ConnectionState;
@@ -77,18 +77,6 @@ impl Tile {
             model.set_showing_all(false);
         });
 
-        // Moving the pointer changes the selection. Merely scrolling past it doesn't.
-        let motion = gtk::EventControllerMotion::new();
-        motion.connect_motion(glib::clone!(
-            #[weak]
-            button,
-            move |_, _, _| {
-                if !button.is_focus() {
-                    button.grab_focus();
-                }
-            }
-        ));
-        button.add_controller(motion);
         Self {
             id,
             button,

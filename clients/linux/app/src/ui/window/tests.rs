@@ -86,6 +86,22 @@ fn selection_visibility_and_window_moves() {
     assert!(own.win.is_action_enabled("tab-1"));
     assert!(!own.win.is_action_enabled("tab-2"));
     assert_eq!(own.tab_menu.n_items(), 1);
+    WidgetExt::activate_action(&own.win, "win.overview", None).unwrap();
+    wait_for("grid from own window", || {
+        main.is_active() && model.is_showing_all()
+    });
+    assert!(!one.input.is_enabled() && !two.input.is_enabled());
+    WidgetExt::activate_action(main, "win.overview", None).unwrap();
+    wait_for("toggle to origin", || {
+        own.win.is_active() && !model.is_showing_all()
+    });
+    WidgetExt::activate_action(&own.win, "win.overview", None).unwrap();
+    wait_for("grid again", || main.is_active() && model.is_showing_all());
+    own.present();
+    wait_for("focus ends grid", || {
+        own.win.is_active() && !model.is_showing_all()
+    });
+    assert!(one.input.is_enabled() && two.input.is_enabled());
     own.win.close();
     wait_for("preserved selection", || {
         main.is_active() && one.is_visible()

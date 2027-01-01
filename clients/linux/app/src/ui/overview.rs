@@ -6,7 +6,7 @@ mod tile;
 mod tiles;
 
 use crate::model::{AppModel, ModelChange};
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use tiles::Tiles;
 use voxl_client_core::grid::Direction;
@@ -14,6 +14,7 @@ use voxl_client_core::grid::Direction;
 /// Laid over the main window's content; shows itself when `model.is_showing_all()`.
 pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
     let tiles: Tiles = glib::Object::new();
+    tiles.track_pointer();
     tiles.update_property(&[gtk::accessible::Property::Label("All Machines")]);
     let viewport = gtk::Viewport::builder()
         .child(&tiles)
@@ -36,6 +37,22 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
     let css = gtk::CssProvider::new();
     css.load_from_string(include_str!("overview/style.css"));
     let keys = keyboard(model, &tiles);
+    // Escape and the window's Show All Machines command both return to the
+    // machine that opened the grid, even if it has a window of its own.
+    let actions = gio::SimpleActionGroup::new();
+    let cancel = gio::SimpleAction::new("cancel", None);
+    cancel.connect_activate(glib::clone!(
+        #[weak]
+        model,
+        #[weak]
+        tiles,
+        move |_, _| {
+            if model.is_showing_all() {
+                tiles.cancel(&model);
+            }
+        }
+    ));
+    actions.add_action(&cancel);
     panel.connect_realize(glib::clone!(
         #[strong]
         css,
@@ -48,6 +65,7 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
             if let Some(window) = panel.root().and_downcast::<gtk::Window>() {
+                window.insert_action_group("overview", Some(&actions));
                 window.add_controller(keys.clone());
             }
         }
@@ -56,6 +74,7 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
     panel.connect_unrealize(move |panel| {
         gtk::style_context_remove_provider_for_display(&panel.display(), &css);
         if let Some(window) = attached.widget() {
+            window.insert_action_group("overview", gio::ActionGroup::NONE);
             window.remove_controller(&attached);
         }
     });
@@ -95,6 +114,7 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
         tiles,
         move |panel| {
             if !panel.reveals_child() && !panel.is_child_revealed() {
+                panel.set_can_target(false);
                 tiles.clear();
             }
         }
@@ -137,7 +157,12 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
 
 fn show(model: &Rc<AppModel>, panel: &gtk::Revealer, tiles: &Tiles) {
     let open = model.is_showing_all();
-    panel.set_can_target(open);
+    // Keep the panel itself over the desktop until the last frame of the
+    // transition, but never let a second click activate a tile while closing.
+    if let Some(child) = panel.child() {
+        child.set_can_target(open);
+    }
+    panel.set_can_target(open || tiles.is_mapped());
     panel.set_can_focus(open);
     panel.set_reveal_child(open);
     if open {
@@ -145,6 +170,7 @@ fn show(model: &Rc<AppModel>, panel: &gtk::Revealer, tiles: &Tiles) {
     } else {
         tiles.preview(false);
         if !tiles.is_mapped() {
+            panel.set_can_target(false);
             tiles.clear();
         }
         if let Some(session) = model.selected() {
