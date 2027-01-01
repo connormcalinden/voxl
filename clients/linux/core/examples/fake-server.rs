@@ -206,7 +206,7 @@ async fn stream(mut socket: WebSocket, server: &Server) -> Result<()> {
                     let (cmd,args) = text.split_once(',').unwrap_or((&text,""));
                     let mut event = match cmd {
                         "c" => json!({"cmd":"c","bytes":args.len()}),
-                        "a"|"po"|"fr"|"v"|"au"|"mi"|"kf"|"r"|"m"|"b"|"sp"|"s"|"k" =>
+                        "a"|"po"|"fr"|"v"|"au"|"mi"|"kf"|"r"|"m"|"b"|"sp"|"s"|"k"|"sz"|"vd"|"ds"|"ca"|"px"|"rc"|"cc" =>
                             json!({"cmd":cmd,"args":args}),
                         _ => json!({"cmd":"unknown"}),
                     };
