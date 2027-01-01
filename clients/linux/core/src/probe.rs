@@ -2,12 +2,13 @@
 
 use crate::address::ServerAddress;
 use crate::connection::ConnectionState;
+use crate::http::HttpReply;
 use crate::library::Machine;
 use crate::trust;
 use futures_util::future::join_all;
 use std::io;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use url::{Position, Url};
 
@@ -95,7 +96,9 @@ async fn get(url: &Url, request: Request<'_>) -> Result<Reply, trust::Error> {
     timeout(Duration::from_secs(5), async {
         let (mut stream, certificate) = match request {
             Request::Discover => trust::discover(url).await?,
-            Request::Health(pin) | Request::Stats(pin, _) => (trust::connect(url, pin).await?, None),
+            Request::Health(pin) | Request::Stats(pin, _) => {
+                (trust::connect(url, pin).await?, None)
+            }
         };
         let host = &url[Position::BeforeHost..Position::AfterPort];
         let (path, password) = match request {
@@ -119,70 +122,31 @@ async fn get(url: &Url, request: Request<'_>) -> Result<Reply, trust::Error> {
 // One request only, never follow redirects. Bound headers, chunk framing and body
 // together, and keep only the first 1000 bytes of a refusal or health response.
 async fn read_reply(stream: trust::Stream) -> io::Result<(u16, String)> {
-    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-    let mut input = BufReader::new(stream.take(64 << 10));
-    let mut line = String::new();
-    let (status, length, chunked) = loop {
-        line.clear();
-        input.read_line(&mut line).await?;
-        let mut fields = line.split_whitespace();
-        if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
-            return Err(invalid());
-        }
-        let status: u16 = fields.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
-        let mut length = None;
-        let mut chunked = false;
-        loop {
-            line.clear();
-            input.read_line(&mut line).await?;
-            if line == "\r\n" {
-                break;
-            }
-            let (key, value) = line.split_once(':').ok_or_else(invalid)?;
-            if key.eq_ignore_ascii_case("content-length") {
-                length = Some(value.trim().parse::<u64>().map_err(|_| invalid())?);
-            } else if key.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = value.trim().eq_ignore_ascii_case("chunked");
-            }
-        }
-        if status >= 200 {
-            break (status, length, chunked);
-        }
-    };
+    let mut reply = HttpReply::default();
+    let mut input = stream.take(64 << 10);
+    let mut buffer = [0; 4096];
     let mut body = Vec::new();
-    if chunked {
-        while body.len() < 1000 {
-            line.clear();
-            input.read_line(&mut line).await?;
-            let digits = line.split(';').next().ok_or_else(invalid)?.trim();
-            let size = u64::from_str_radix(digits, 16).map_err(|_| invalid())?;
-            if size == 0 {
-                break;
+    while !reply.is_complete() && body.len() < 1000 {
+        let n = input.read(&mut buffer).await?;
+        if n == 0 {
+            if !reply.close() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            let start = body.len();
-            let take = size.min((1000 - start) as u64) as usize;
-            body.resize(start + take, 0);
-            input.read_exact(&mut body[start..]).await?;
-            if body.len() < 1000 {
-                let mut end = [0; 2];
-                input.read_exact(&mut end).await?;
-                if end != *b"\r\n" {
-                    return Err(invalid());
-                }
-            }
+            break;
         }
-    } else if let Some(size) = length {
-        body.resize(size.min(1000) as usize, 0);
-        input.read_exact(&mut body).await?;
-    } else {
-        input.take(1000).read_to_end(&mut body).await?;
+        let data = reply
+            .receive(&buffer[..n])
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        body.extend_from_slice(&data[..data.len().min(1000 - body.len())]);
     }
+    let status = reply.status.ok_or(io::ErrorKind::InvalidData)?;
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 
@@ -271,19 +235,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_prefers_the_first_good_candidate_and_reports_its_certificate() -> io::Result<()> {
+    async fn discovery_prefers_the_first_good_candidate_and_reports_its_pin() -> io::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let secure = machine(&listener, "https");
         let (tls, hash) = trust::test_server();
         let task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await?;
             let stream = tls.accept(tcp).await?;
-            let request = respond(Box::new(stream), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await?;
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            let request = respond(Box::new(stream), response).await?;
             let (tcp, _) = listener.accept().await?;
             assert!(tls.accept(tcp).await.is_err());
             io::Result::Ok(request)
         });
-        let (plain, request) = server("200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n").await?;
+        let chunked = "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        let (plain, request) = server(chunked).await?;
         let address = ServerAddress {
             host: "127.0.0.1".into(),
             candidates: vec![secure.url.clone(), plain.url],
