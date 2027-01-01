@@ -20,6 +20,7 @@ pub mod names;
 pub mod pacer;
 pub mod probe;
 pub mod protocol;
+pub mod redact;
 pub mod secrets;
 pub mod stream;
 pub mod timing;
