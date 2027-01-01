@@ -79,6 +79,7 @@ struct Connection {
 pub struct Transfers {
     pub changed: Notifier<TransfersChange>,
     connection: RefCell<Option<Connection>>,
+    suspended: RefCell<Option<Connection>>,
     jobs: RefCell<Vec<Job>>,
     hint: RefCell<Option<String>>,
 }
@@ -117,6 +118,10 @@ impl Transfers {
     }
 
     pub fn connected(&self, hello: &Hello) {
+        // Try Again can succeed on the same session after the server refused it.
+        if let Some(c) = self.suspended.take() {
+            self.connection.replace(Some(c));
+        }
         if let Some(c) = self.connection.borrow_mut().as_mut() {
             c.os.clone_from(&hello.os);
             c.place = RemotePath::title(hello.files.as_ref().map_or("", |a| &a.folder));
@@ -125,7 +130,15 @@ impl Transfers {
 
     /// Ends everything, deleting what's half done. Never wake the next waiting job.
     pub fn stop(&self, why: Option<&str>) {
-        self.connection.borrow_mut().take();
+        let connection = self.connection.take();
+        if why.is_none() {
+            self.suspended.take();
+        } else if let Some(mut c) = connection {
+            // Invalidate every outstanding request before a possible retry. Only a
+            // fresh hello from this session can enable new requests.
+            c.closed = tokio::sync::watch::channel(()).0;
+            self.suspended.replace(Some(c));
+        }
         let mut changed = self.hint.take().is_some();
         self.jobs.borrow_mut().retain_mut(|job| {
             if !job.notice.phase.active() {

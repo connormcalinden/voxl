@@ -427,3 +427,32 @@ fn a_late_drop_cannot_reach_a_replacement_connection() {
         assert!(t.current(None).is_none());
     });
 }
+
+#[test]
+fn retry_restores_new_requests_only_after_hello() {
+    use voxl_client_core::protocol::ServerMessage;
+    main_thread(async {
+        let rt = runtime();
+        let (machine, _) = server(&rt);
+        let t = Transfers::new();
+        let Some(ServerMessage::Hello(hello)) = ServerMessage::parse_text(
+            r#"{"t":"hello","w":100,"h":50,"files":{"upload":true,"download":true,"dir":"Inbox"}}"#,
+        ) else {
+            panic!("hello")
+        };
+        t.connect(rt.handle(), machine, String::new());
+        let old = t.still_connected().expect("before refusal");
+        let drop = t.prepare_drop(None).expect("pending drop");
+        t.stop(Some("Refused"));
+        assert!(!old());
+        assert!(t.prepare_drop(None).is_none());
+        t.connected(&hello);
+        assert!(!drop(vec!["stale".into()]));
+        assert!(t.prepare_drop(None).is_some());
+        assert!(!old());
+        t.stop(Some("Refused"));
+        t.stop(None);
+        t.connected(&hello);
+        assert!(t.still_connected().is_none());
+    });
+}
