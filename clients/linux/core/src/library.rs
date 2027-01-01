@@ -2,7 +2,10 @@
 
 use crate::secrets::{SecretError, SecretStore};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use url::Url;
 use uuid::Uuid;
 
@@ -20,21 +23,32 @@ pub struct Machine {
     pub os: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Library {
     pub version: u32,
     pub machines: Vec<Machine>,
     /// Open machines in tab order, including those with a window of their own.
     pub tabs: Vec<Uuid>,
     /// The main window's tab.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub selected: Option<Uuid>,
     /// Machines with a window of their own. Not saved.
     #[serde(skip)]
     expanded: Vec<Uuid>,
 }
 
-// TODO(library): the full behaviour of MachineStore.swift, with its tests.
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            machines: Vec::new(),
+            tabs: Vec::new(),
+            selected: None,
+            expanded: Vec::new(),
+        }
+    }
+}
+
 impl Library {
     pub fn machine(&self, id: Uuid) -> Option<&Machine> {
         self.machines.iter().find(|m| m.id == id)
@@ -50,12 +64,57 @@ impl Library {
             .filter(|id| !self.expanded.contains(id))
             .collect()
     }
-    pub fn expand(&mut self, _id: Uuid) {}
-    pub fn put_back(&mut self, _id: Uuid) {}
-    pub fn close(&mut self, id: Uuid) {
-        self.tabs.retain(|t| *t != id);
+    /// Give a tab its own window, keeping its place among all the tabs.
+    pub fn expand(&mut self, id: Uuid) {
+        let Some(index) = self.shown().iter().position(|&t| t == id) else {
+            return;
+        };
+        self.expanded.push(id);
+        if self.selected == Some(id) {
+            self.select_neighbour(index);
+        }
     }
-    pub fn move_tab(&mut self, _id: Uuid, _to: usize) {}
+
+    pub fn put_back(&mut self, id: Uuid) {
+        if let Some(index) = self.expanded.iter().position(|&t| t == id) {
+            self.expanded.remove(index);
+            self.selected.get_or_insert(id);
+        }
+    }
+
+    pub fn close(&mut self, id: Uuid) {
+        let index = self.shown().iter().position(|&t| t == id);
+        self.tabs.retain(|t| *t != id);
+        self.expanded.retain(|t| *t != id);
+        if let Some(index) = index
+            && self.selected == Some(id)
+        {
+            self.select_neighbour(index);
+        }
+    }
+
+    fn select_neighbour(&mut self, index: usize) {
+        let shown = self.shown();
+        self.selected = shown.get(index).or_else(|| shown.last()).copied();
+    }
+
+    /// Reorder only the tabs in the main window.
+    pub fn move_tab(&mut self, id: Uuid, to: usize) {
+        let mut order = self.shown();
+        let Some(from) = order.iter().position(|&t| t == id) else {
+            return;
+        };
+        if to >= order.len() || from == to {
+            return;
+        }
+        order.remove(from);
+        order.insert(to, id);
+        let shown = self.tabs.iter_mut().filter(|t| !self.expanded.contains(t));
+        for (tab, new) in shown.zip(order) {
+            *tab = new;
+        }
+    }
+
     /// `None` leaves the saved password alone. Changes nothing if it can't be saved.
     pub fn save(
         &mut self,
@@ -95,12 +154,246 @@ impl MachineStore {
     pub fn new(directory: PathBuf) -> Self {
         Self { directory }
     }
+    fn file(&self) -> PathBuf {
+        self.directory.join("machines.json")
+    }
+
+    fn backup(&self) -> PathBuf {
+        self.directory.join("machines.json.backup")
+    }
+
     /// The saved library, the backup if that can't be read, or an empty one.
     pub fn load(&self) -> Library {
-        let _ = &self.directory;
-        Library::default()
+        [self.file(), self.backup()]
+            .into_iter()
+            .find_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+            .unwrap_or_default()
     }
-    pub fn save(&self, _library: &Library) -> std::io::Result<()> {
+
+    pub fn save(&self, library: &Library) -> io::Result<()> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory)?;
+        fs::set_permissions(&self.directory, Permissions::from_mode(0o700))?;
+        let data = serde_json::to_vec_pretty(library)?;
+        let file = self.file();
+        // Keep the last good backup if we're recovering from a damaged file.
+        if let Ok(old) = fs::read(&file)
+            && serde_json::from_slice::<Library>(&old).is_ok()
+        {
+            self.replace(&self.backup(), &old)?;
+        }
+        self.replace(&file, &data)?;
+        File::open(&self.directory)?.sync_all()
+    }
+
+    fn replace(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let tmp = self.directory.join(format!(".machines-{}", Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = (|| {
+            file.write_all(data)?;
+            file.sync_all()?;
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::MemorySecrets;
+    use tempfile::tempdir;
+
+    fn library(selected: usize) -> (Library, [Uuid; 4]) {
+        let ids = std::array::from_fn(|_| Uuid::new_v4());
+        let machines = ids
+            .iter()
+            .map(|&id| Machine {
+                id,
+                name: "Pi".into(),
+                url: Url::parse("https://10.0.0.2:6901").unwrap(),
+                certificate: Some("AB".into()),
+                os: None,
+            })
+            .collect();
+        (
+            Library {
+                machines,
+                tabs: ids.to_vec(),
+                selected: Some(ids[selected]),
+                ..Library::default()
+            },
+            ids,
+        )
+    }
+
+    #[test]
+    fn expanding_selects_the_tab_beside_it() {
+        let (mut l, [a, b, c, d]) = library(1);
+        l.expand(b);
+        assert_eq!(l.shown(), [a, c, d]);
+        assert_eq!(l.selected, Some(c));
+        l.expand(d);
+        assert_eq!(l.selected, Some(c));
+        l.expand(c);
+        assert_eq!(l.shown(), [a]);
+        assert_eq!(l.selected, Some(a));
+        l.expand(c);
+        assert_eq!(l.expanded(), [b, d, c]);
+    }
+
+    #[test]
+    fn putting_back_restores_position_and_leaves_selection() {
+        let (mut l, [a, b, c, d]) = library(0);
+        l.expand(b);
+        l.expand(c);
+        l.put_back(c);
+        assert_eq!(l.shown(), [a, c, d]);
+        assert_eq!(l.selected, Some(a));
+        l.put_back(b);
+        assert_eq!(l.shown(), [a, b, c, d]);
+        assert!(l.expanded().is_empty());
+        assert_eq!(l.selected, Some(a));
+    }
+
+    #[test]
+    fn no_selection_until_a_tab_returns() {
+        let (mut l, ids) = library(0);
+        for id in ids {
+            l.expand(id);
+        }
+        assert!(l.shown().is_empty());
+        assert_eq!(l.selected, None);
+        assert_eq!(l.tabs, ids);
+        l.put_back(ids[2]);
+        assert_eq!(l.shown(), [ids[2]]);
+        assert_eq!(l.selected, Some(ids[2]));
+    }
+
+    #[test]
+    fn moving_tabs_keeps_expanded_positions() {
+        let (mut l, [a, b, c, d]) = library(0);
+        l.expand(b);
+        l.move_tab(a, 2);
+        assert_eq!(l.shown(), [c, d, a]);
+        l.put_back(b);
+        assert_eq!(l.shown(), [c, b, d, a]);
+        l.move_tab(a, 9);
+        assert_eq!(l.shown(), [c, b, d, a]);
+    }
+
+    #[test]
+    fn closing_an_expanded_machine_leaves_tabs_alone() {
+        let (mut l, [a, b, c, d]) = library(0);
+        l.expand(b);
+        l.close(b);
+        assert_eq!(l.tabs, [a, c, d]);
+        assert!(l.expanded().is_empty());
+        assert_eq!(l.selected, Some(a));
+        l.put_back(b);
+        assert!(!l.tabs.contains(&b));
+        l.close(a);
+        assert_eq!(l.selected, Some(c));
+    }
+
+    #[test]
+    fn expanded_machines_are_tabs_on_relaunch() -> io::Result<()> {
+        let dir = tempdir()?;
+        let store = MachineStore::new(dir.path().join("client"));
+        let (mut l, ids) = library(0);
+        l.expand(ids[0]);
+        store.save(&l)?;
+        let restored = store.load();
+        assert_eq!(restored.shown(), ids);
+        assert!(restored.expanded().is_empty());
+        assert_eq!(restored.selected, Some(ids[1]));
         Ok(())
+    }
+
+    #[test]
+    fn save_preserves_the_last_readable_backup() -> io::Result<()> {
+        let dir = tempdir()?;
+        let store = MachineStore::new(dir.path().join("client"));
+        assert_eq!(store.load(), Library::default());
+        let (library, _) = library(0);
+        store.save(&library)?;
+        assert_eq!(store.load(), library);
+        let mut newer = library.clone();
+        newer.machines[0].name = "Raspberry Pi".into();
+        store.save(&newer)?;
+        assert_eq!(store.load(), newer);
+        fs::write(store.file(), "{ cut short")?;
+        assert_eq!(store.load(), library);
+        store.save(&newer)?;
+        fs::write(store.file(), "")?;
+        assert_eq!(store.load(), library);
+        Ok(())
+    }
+
+    #[test]
+    fn private_atomic_replacements() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir()?;
+        let store = MachineStore::new(dir.path().join("client"));
+        let (mut library, _) = library(0);
+        store.save(&library)?;
+        let old = File::open(store.file())?;
+        fs::set_permissions(&store.directory, Permissions::from_mode(0o755))?;
+        library.selected = None;
+        store.save(&library)?;
+        assert_ne!(old.metadata()?.ino(), fs::metadata(store.file())?.ino());
+        assert_eq!(fs::metadata(&store.directory)?.mode() & 0o777, 0o700);
+        for file in [store.file(), store.backup()] {
+            assert_eq!(fs::metadata(file)?.mode() & 0o777, 0o600);
+        }
+        Ok(())
+    }
+
+    struct Locked;
+    impl SecretStore for Locked {
+        fn password(&self, _: Uuid) -> Result<Option<String>, SecretError> {
+            panic!("unexpected password read")
+        }
+        fn set_password(&self, _: &str, _: Uuid) -> Result<(), SecretError> {
+            Err(SecretError("Locked.".into()))
+        }
+    }
+
+    #[test]
+    fn trust_and_rename_leave_the_password_alone() -> Result<(), SecretError> {
+        let secrets = MemorySecrets::default();
+        let mut l = Library::default();
+        let machine = library(0).0.machines.remove(0);
+        let id = machine.id;
+        l.save(machine, Some("secret"), &secrets)?;
+        let mut renamed = l.trust("NEW", id).unwrap();
+        assert_eq!(renamed.certificate.as_deref(), Some("NEW"));
+        renamed.name = "raspberry".into();
+        l.save(renamed.clone(), None, &Locked)?;
+        assert_eq!(l.machines, [renamed]);
+        assert!(secrets.password(id)?.as_deref() == Some("secret"));
+        l.remove(id, &secrets)?;
+        assert!(secrets.password(id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refused_password_write_or_delete_changes_nothing() {
+        let (mut l, ids) = library(0);
+        let before = l.clone();
+        let mut moved = l.machines[0].clone();
+        moved.url = Url::parse("https://10.0.0.3:6901").unwrap();
+        assert!(l.save(moved, Some("other"), &Locked).is_err());
+        assert!(l.remove(ids[0], &Locked).is_err());
+        assert_eq!(l, before);
     }
 }
