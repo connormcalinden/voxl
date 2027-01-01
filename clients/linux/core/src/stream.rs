@@ -390,4 +390,216 @@ mod tests {
         let repeated = [long, sps, short, &[0x27, 1], &[0, 0, 0]].concat();
         assert_eq!(parameter_sets(&repeated), (Some(&[0x27, 1][..]), None));
     }
+
+    #[test]
+    fn input_waits_for_a_picture_of_every_stream() {
+        let mut r = StreamReadiness::default();
+        r.began(1);
+        assert!(!r.takes_input() && !r.has_picture());
+        r.presented(1);
+        assert!(r.takes_input() && r.has_picture());
+
+        r.disconnected();
+        r.began(2);
+        assert!(!r.takes_input() && !r.has_picture());
+        r.presented(1);
+        assert!(!r.takes_input() && !r.has_picture());
+        r.presented(2);
+        assert!(r.takes_input());
+
+        // On resize the picture stays, but clicks would miss.
+        r.began(3);
+        assert!(!r.takes_input() && r.has_picture());
+        // The draw can be reported before the stream is.
+        r.presented(4);
+        assert!(!r.takes_input());
+        r.began(4);
+        assert!(r.takes_input());
+        r.paused();
+        assert!(!r.takes_input() && r.has_picture());
+    }
+
+    /// A two-stripe screen with a controllable number of working textures and a fake clock.
+    #[derive(Default)]
+    struct Screen {
+        canvas: StreamCanvas<usize>,
+        readiness: StreamReadiness,
+        now: Duration,
+        draws: usize,
+        retries: VecDeque<(Duration, u64)>,
+        textures: usize,
+        gpu_failed: bool,
+    }
+
+    impl Screen {
+        fn begin(&mut self) -> u64 {
+            let video = stream("[[0,240],[240,240]]");
+            let id = video.id;
+            self.canvas.begin(video);
+            self.readiness.began(id);
+            id
+        }
+
+        fn frame(&mut self, id: u64, textures: usize) {
+            self.textures = textures;
+            for i in 0..2 {
+                assert!(self.canvas.add(i, i, id));
+            }
+            self.draw(id);
+        }
+
+        fn draw(&mut self, id: u64) {
+            let Some(picture) = self.canvas.picture() else {
+                return;
+            };
+            self.draws += 1;
+            let stripes = picture.iter().filter(|&&i| i < self.textures).count();
+            self.finish(id, stripes);
+        }
+
+        fn finish(&mut self, id: u64, stripes: usize) {
+            match self.canvas.drew(id, stripes, !self.gpu_failed) {
+                AfterDrawing::Nothing => {}
+                AfterDrawing::Presented => self.readiness.presented(id),
+                AfterDrawing::Retry(delay) => {
+                    assert!(!delay.is_zero());
+                    self.retries.push_back((self.now + delay, id));
+                }
+            }
+        }
+
+        fn wait(&mut self, millis: u64) {
+            let end = self.now + Duration::from_millis(millis);
+            while let Some(&(at, id)) = self.retries.front() {
+                if at > end {
+                    break;
+                }
+                self.retries.pop_front();
+                self.now = at;
+                if self.canvas.retry(id) {
+                    self.draw(id);
+                }
+            }
+            self.now = end;
+        }
+    }
+
+    #[test]
+    fn incomplete_first_draw_recovers_on_a_still_desktop() {
+        for stripes in [0, 1] {
+            let mut screen = Screen::default();
+            let id = screen.begin();
+            screen.finish(id, 0);
+            assert!(screen.retries.is_empty());
+            screen.frame(id, stripes);
+            assert!(!screen.readiness.takes_input() && !screen.readiness.has_picture());
+            assert_eq!(screen.retries.len(), 1);
+            screen.textures = 2;
+            screen.wait(50);
+            assert!(!screen.readiness.takes_input());
+            assert_eq!(screen.draws, 1);
+            screen.wait(100);
+            assert!(screen.readiness.takes_input());
+            assert_eq!(screen.draws, 2);
+            assert!(screen.retries.is_empty());
+        }
+    }
+
+    #[test]
+    fn whole_first_draw_needs_no_retry() {
+        let mut screen = Screen::default();
+        let id = screen.begin();
+        screen.frame(id, 2);
+        assert!(screen.readiness.takes_input() && screen.retries.is_empty());
+    }
+
+    #[test]
+    fn gpu_failure_is_retried() {
+        let mut screen = Screen::default();
+        let id = screen.begin();
+        screen.gpu_failed = true;
+        screen.frame(id, 2);
+        assert!(!screen.readiness.takes_input());
+        assert_eq!(screen.retries.len(), 1);
+        screen.gpu_failed = false;
+        screen.wait(100);
+        assert!(screen.readiness.takes_input());
+    }
+
+    #[test]
+    fn repeated_failures_retry_at_a_steady_pace() {
+        let mut screen = Screen::default();
+        let id = screen.begin();
+        for _ in 0..20 {
+            screen.frame(id, 0);
+        }
+        assert_eq!(screen.retries.len(), 1);
+        screen.draws = 0;
+        screen.wait(2050);
+        assert_eq!(screen.draws, 20);
+        assert_eq!(screen.retries.len(), 1);
+    }
+
+    #[test]
+    fn retries_stop_when_the_picture_is_there() {
+        let mut screen = Screen::default();
+        let id = screen.begin();
+        screen.frame(id, 1);
+        screen.frame(id, 2);
+        assert!(screen.readiness.takes_input());
+        screen.wait(1000);
+        assert_eq!(screen.draws, 2);
+        assert!(screen.retries.is_empty());
+    }
+
+    #[test]
+    fn new_stream_has_its_own_retries() {
+        let mut screen = Screen::default();
+        let old = screen.begin();
+        screen.frame(old, 0);
+        let new = screen.begin();
+        screen.finish(old, 2);
+        screen.finish(old, 1);
+        assert!(!screen.readiness.takes_input());
+        assert_eq!(screen.retries, [(Duration::from_millis(100), old)]);
+        screen.wait(1000);
+        assert_eq!(screen.draws, 1);
+        assert!(screen.retries.is_empty());
+
+        screen.frame(new, 0);
+        assert!(!screen.readiness.takes_input());
+        assert_eq!(screen.retries, [(Duration::from_millis(1100), new)]);
+        screen.textures = 2;
+        screen.wait(100);
+        assert!(screen.readiness.takes_input());
+    }
+
+    #[test]
+    fn retries_stop_when_stream_ends() {
+        let mut screen = Screen::default();
+        let id = screen.begin();
+        screen.frame(id, 0);
+        screen.canvas.end(id);
+        screen.wait(1000);
+        assert_eq!(screen.draws, 1);
+        assert!(screen.retries.is_empty());
+        let next = screen.begin();
+        screen.canvas.end(id);
+        screen.frame(next, 0);
+        assert_eq!(screen.retries.len(), 1);
+    }
+
+    #[test]
+    fn draws_after_the_first_picture_change_nothing() {
+        let mut screen = Screen::default();
+        let id = screen.begin();
+        screen.frame(id, 2);
+        let ready = screen.readiness.clone();
+        screen.frame(id, 0);
+        screen.gpu_failed = true;
+        screen.frame(id, 0);
+        assert_eq!(screen.readiness, ready);
+        assert!(screen.retries.is_empty());
+        assert_eq!(screen.canvas.picture(), Some(vec![0, 1]));
+    }
 }
