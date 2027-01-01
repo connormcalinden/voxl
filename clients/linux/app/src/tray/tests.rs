@@ -42,6 +42,7 @@ fn every_machine_then_the_commands() {
                 (second.clone(), None),
             ],
             microphone: true,
+            overview: true,
         },
         actions,
         answers: mpsc::unbounded_channel().0,
@@ -79,7 +80,9 @@ fn every_machine_then_the_commands() {
     icon.update(Menu {
         machines: Vec::new(),
         microphone: false,
+        overview: false,
     });
+    assert!(matches!(&icon.menu()[1], MenuItem::Standard(item) if !item.enabled));
     assert_eq!(
         labels(&icon),
         [
@@ -108,6 +111,7 @@ async fn only_opening_the_menu_checks_saved_machines_without_tabs() {
                 (machine("saved", &url), None),
             ],
             microphone: false,
+            overview: true,
         },
         actions: async_channel::unbounded().0,
         answers,
@@ -238,6 +242,8 @@ fn panel_restart() {
     let store = MachineStore::new(settings::directory());
     store.save(&library).expect("test library");
     let model = AppModel::new(store, Arc::new(MemorySecrets::default()));
+    let overview = gio::SimpleAction::new("overview", None);
+    app.add_action(&overview);
     let tray = Tray::new(&app, &model);
     assert!(!tray.is_shown());
 
@@ -311,6 +317,19 @@ fn panel_restart() {
                     .child_get::<glib::Variant>(0)
             };
             assert_eq!(label().await.str(), Some("Saved — Not Connected"));
+            // One saved machine, separator, Add, then Show All Machines.
+            overview.set_enabled(false);
+            loop {
+                let value = call("GetProperty", (4i32, "enabled").to_variant())
+                    .await
+                    .expect("overview state")
+                    .child_get::<glib::Variant>(0);
+                if value.get::<bool>() == Some(false) {
+                    break;
+                }
+                glib::timeout_future(Duration::from_millis(5)).await;
+            }
+            overview.set_enabled(true);
             drop(server); // A closed loopback port gives an immediate refusal.
             call("AboutToShow", (0i32,).to_variant())
                 .await

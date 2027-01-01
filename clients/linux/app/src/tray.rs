@@ -22,6 +22,9 @@ use voxl_client_core::{connection::ConnectionState, library::Machine, probe};
 pub struct Tray {
     state: Rc<State>,
     watcher: RefCell<Option<gio::WatcherId>>,
+    library: u64,
+    microphone: u64,
+    overview: Option<glib::SignalHandlerId>,
 }
 
 struct State {
@@ -38,7 +41,7 @@ impl Tray {
             panel: RefCell::default(),
         });
         let weak = Rc::downgrade(&state);
-        model.changed.connect(move |change| {
+        let library = model.changed.connect(move |change| {
             if let Some(state) = weak.upgrade() {
                 match change {
                     ModelChange::Library => state.refresh(None),
@@ -48,12 +51,22 @@ impl Tray {
             }
         });
         let weak = Rc::downgrade(&state);
-        model.microphone.changed.connect(move |_| {
+        let microphone = model.microphone.changed.connect(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.refresh(None);
+            }
+        });
+        // Opening a sheet can disable Show All Machines without a model change.
+        let weak = Rc::downgrade(&state);
+        let overview = app.connect_action_enabled_changed(Some("overview"), move |_, _, _| {
             if let Some(state) = weak.upgrade() {
                 state.refresh(None);
             }
         });
         let tray = Self {
+            library,
+            microphone,
+            overview: Some(overview),
             state,
             watcher: RefCell::default(),
         };
@@ -127,6 +140,13 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         self.stop();
+        if let Some(model) = self.state.model.upgrade() {
+            model.changed.disconnect(self.library);
+            model.microphone.changed.disconnect(self.microphone);
+        }
+        if let (Some(app), Some(listener)) = (self.state.app.upgrade(), self.overview.take()) {
+            app.disconnect(listener);
+        }
     }
 }
 
@@ -166,7 +186,7 @@ impl State {
         let Some(model) = self.model.upgrade() else {
             return;
         };
-        let (menu, updates) = watch::channel(Menu::read(&model));
+        let (menu, updates) = watch::channel(Menu::read(&model, &self.app));
         let (actions, events) = async_channel::unbounded();
         let shown = Arc::new(AtomicBool::new(false));
         model
@@ -204,7 +224,7 @@ impl State {
                 return;
             }
         }
-        panel.menu.send_replace(Menu::read(&model));
+        panel.menu.send_replace(Menu::read(&model, &self.app));
     }
 
     fn click(&self, action: Action, token: Option<String>) {
@@ -246,6 +266,7 @@ struct Menu {
     /// Only open machines have a connection status.
     machines: Vec<(Machine, Option<Status>)>,
     microphone: bool,
+    overview: bool,
 }
 
 impl Menu {
@@ -256,7 +277,7 @@ impl Menu {
             .map(|(m, _)| m)
     }
 
-    fn read(model: &AppModel) -> Self {
+    fn read(model: &AppModel, app: &glib::WeakRef<adw::Application>) -> Self {
         let machines = model
             .machines()
             .into_iter()
@@ -268,6 +289,9 @@ impl Menu {
         Self {
             machines,
             microphone: model.microphone.user().is_some(),
+            overview: app
+                .upgrade()
+                .is_some_and(|app| app.is_action_enabled("overview")),
         }
     }
 }
@@ -458,7 +482,9 @@ impl ksni::Tray for Icon {
             items.push(Self::item("Turn Off Microphone", Action::StopMicrophone).into());
         }
         items.push(Self::item("Add Machine…", Action::Add).into());
-        items.push(Self::item("Show All Machines", Action::Overview).into());
+        let mut overview = Self::item("Show All Machines", Action::Overview);
+        overview.enabled = self.menu.overview;
+        items.push(overview.into());
         items.push(Self::item("Open voxl", Action::Show).into());
         items.push(Self::item("Quit voxl", Action::Quit).into());
         items
