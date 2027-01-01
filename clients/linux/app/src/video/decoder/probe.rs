@@ -66,8 +66,10 @@ impl Probe {
                 ratios.sort_by(f64::total_cmp);
                 let ratio = ratios[ratios.len() / 2];
                 log::debug!("VAAPI/software decode time ratio {ratio:.2} at {w}x{h}");
-                // Require a clear win over measurement noise and the cost of uploading planes.
-                if ratio > 1.15
+                // This times only decoding. On NVDEC a ratio of 1.2–1.4 still
+                // gave comparable presentation times and much lower process CPU
+                // at 1440p, since the GPU pictures need no upload.
+                if ratio > 1.5
                     && let Some(inbox) = weak.upgrade()
                 {
                     let mut q = inbox.lock();

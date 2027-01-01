@@ -191,6 +191,7 @@ impl Decoder {
 fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: SharedFrames) {
     // Allow reproducible comparisons on the same machine, retaining failure fallback.
     let decoder = std::env::var("VOXL_VIDEO_DECODER").unwrap_or_default();
+    let mut use_hardware = false;
     let mut generation = 0;
     let mut stream: Option<VideoStream> = None;
     let device = OnceCell::new();
@@ -219,6 +220,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                         frames.ended(old.id);
                     }
                     if let Some(s) = &next {
+                        use_hardware = prefer_hardware(s, &decoder);
                         stripes.resize_with(s.stripes.len().min(MAX_STRIPES), Stripe::default);
                         frames.began(s.clone());
                     }
@@ -231,7 +233,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 break;
             };
             q.bytes -= packet.payload.len();
-            let hardware = decoder != "software" && !q.no_dmabuf && !q.slow;
+            let hardware = use_hardware && !q.no_dmabuf && !q.slow;
             drop(q);
 
             assembler.expect(packet.frame, packet.parts);
@@ -281,6 +283,19 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
     }
     if let Some(s) = stream {
         frames.ended(s.id);
+    }
+}
+
+// At 1440p the cost of opening four NVDEC surface pools outweighs the
+// benefit for short stripes. Keep hardware available for larger desktops.
+fn prefer_hardware(stream: &VideoStream, decoder: &str) -> bool {
+    match decoder {
+        "software" => false,
+        "vaapi" => true,
+        _ => {
+            let bands = stream.stripes.len() as u64;
+            bands < 4 || u64::from(stream.width) * u64::from(stream.height) >= bands * 1024 * 1024
+        }
     }
 }
 

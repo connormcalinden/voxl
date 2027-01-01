@@ -460,3 +460,20 @@ fn overflow_requires_a_new_keyframe_even_with_an_open_codec() {
     assert!(stripe.decode(&stream, &packets[0], None).is_some());
     assert!(stripe.decode(&stream, &packets[1], None).is_some());
 }
+
+#[test]
+fn large_bands_prefer_hardware_unless_overridden() {
+    for (width, height, count, automatic) in [
+        (2560, 1440, 1, true),
+        (2560, 1440, 2, true),
+        (2560, 1440, 4, false),
+        (3840, 2160, 4, true),
+    ] {
+        let mut s = stream(1, count);
+        s.width = width;
+        s.height = height;
+        assert_eq!(prefer_hardware(&s, ""), automatic);
+        assert!(prefer_hardware(&s, "vaapi"));
+        assert!(!prefer_hardware(&s, "software"));
+    }
+}
