@@ -1,4 +1,4 @@
-//! The default PipeWire source, without echo cancellation. Nothing here runs on GTK.
+//! A PipeWire source, without echo cancellation. Nothing here runs on GTK.
 use async_channel::{Receiver, Sender};
 use bytes::Bytes;
 use opus::{Application, Bitrate, Channels};
@@ -9,6 +9,10 @@ use pw::stream::{StreamBox, StreamFlags, StreamState};
 use std::cell::Cell;
 use std::io::Cursor;
 use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const RATE: u32 = 48_000;
@@ -18,10 +22,11 @@ const NO_INPUT: &str = "No Microphone Found\n\nConnect a microphone, or choose o
 const DENIED: &str = "voxl Can’t Use the Microphone\n\nAllow microphone access in System Settings, then turn it on again.";
 const FAILED: &str = "The Microphone Didn’t Start";
 
-type Packet = Result<Bytes, String>;
+type Packet = Result<(Bytes, Instant), String>;
 
 pub(super) struct Input {
     pub packets: Receiver<Packet>,
+    pub level: Arc<AtomicU32>,
     quit: pw::channel::Sender<()>,
 }
 
@@ -36,11 +41,21 @@ pub(super) fn channel() -> (Input, Sender<Packet>, pw::channel::Receiver<()>) {
     // If the UI falls behind, replace the oldest sound instead of adding latency.
     let (tx, packets) = async_channel::bounded(3);
     let (quit, stop) = pw::channel::channel();
-    (Input { packets, quit }, tx, stop)
+    (
+        Input {
+            packets,
+            quit,
+            level: Arc::default(),
+        },
+        tx,
+        stop,
+    )
 }
 
 pub(super) fn start() -> Input {
     let (input, tx, stop) = channel();
+    let level = input.level.clone();
+    let selected = crate::settings::session().microphone;
     let worker = std::thread::Builder::new()
         .name("voxl-microphone".into())
         .spawn(move || {
@@ -48,7 +63,7 @@ pub(super) fn start() -> Input {
             static DEVICE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
             let _guard = DEVICE.lock();
             if !tx.is_closed()
-                && let Err(problem) = run(tx.clone(), stop)
+                && let Err(problem) = run(tx.clone(), stop, level, selected)
             {
                 let _ = tx.force_send(Err(problem));
             }
@@ -63,19 +78,38 @@ fn failed(error: impl std::fmt::Display) -> String {
     format!("{FAILED}\n\n{error}")
 }
 
-fn run(tx: Sender<Packet>, stop: pw::channel::Receiver<()>) -> Result<(), String> {
+fn run(
+    tx: Sender<Packet>,
+    stop: pw::channel::Receiver<()>,
+    level: Arc<AtomicU32>,
+    selected: Option<String>,
+) -> Result<(), String> {
     let main = pw::main_loop::MainLoopRc::new(None).map_err(failed)?;
     // Wake iterate immediately, including while waiting for the first device.
     let _wake = stop.attach(main.loop_(), |_| {});
     let mut retries = None;
+    let mut target = selected.filter(|name| {
+        crate::camera::sources()
+            .is_some_and(|nodes| nodes.microphones.iter().any(|(n, _)| n == name))
+    });
     while !tx.is_closed() {
         let last = Rc::new(Cell::new(None));
-        let Err(reason) = capture(&main, &tx, last.clone(), retries.is_some()) else {
+        let Err(reason) = capture(
+            &main,
+            &tx,
+            last.clone(),
+            retries.is_some(),
+            level.clone(),
+            target.as_deref(),
+        ) else {
             break;
         };
         // The session manager usually moves the existing stream. If it died,
         // let the device settle, then try opening again, with five retries.
         // Never retry a denied request or a device that never started.
+        if target.take().is_some() && reason != DENIED {
+            continue;
+        }
         retries = reopen(retries, last.get().is_some(), &reason);
         if retries.is_none() {
             return Err(reason);
@@ -111,6 +145,8 @@ fn capture(
     tx: &Sender<Packet>,
     last: Rc<Cell<Option<Instant>>>,
     reopening: bool,
+    level: Arc<AtomicU32>,
+    target: Option<&str>,
 ) -> Result<(), String> {
     let context = pw::context::ContextRc::new(main, None).map_err(failed)?;
     let core = context
@@ -131,21 +167,20 @@ fn capture(
         })
         .register();
 
-    // No target or DONT_RECONNECT: the session manager moves this stream as
+    // Without a target, the session manager moves this stream as
     // the default source changes. PipeWire mixes down and resamples for us.
     // The Communication role can lower other apps' volume during capture.
-    let stream = StreamBox::new(
-        &core,
-        "voxl microphone",
-        properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Music",
-            *pw::keys::NODE_NAME => "voxl.microphone",
-            *pw::keys::NODE_LATENCY => "480/48000",
-        },
-    )
-    .map_err(failed)?;
+    let mut props = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Music",
+        *pw::keys::NODE_NAME => "voxl.microphone",
+        *pw::keys::NODE_LATENCY => "480/48000",
+    };
+    if let Some(target) = target {
+        props.insert("target.object", target);
+    }
+    let stream = StreamBox::new(&core, "voxl microphone", props).map_err(failed)?;
     let opened = Instant::now();
     let received = last.clone();
     let packets = tx.clone();
@@ -165,11 +200,14 @@ fn capture(
             let size = chunk.size() as usize;
             let silent = chunk.as_raw().flags != 0;
             let Some(bytes) = data.data() else { return };
-            let samples = samples(bytes, offset, size, silent);
+            let mut peak = 0f32;
+            let samples = samples(bytes, offset, size, silent)
+                .inspect(|sample| peak = peak.max(sample.abs()));
             let result = encoder.encode(samples, |packet| {
                 received.set(Some(Instant::now()));
-                let _ = packets.force_send(Ok(packet));
+                let _ = packets.force_send(Ok((packet, Instant::now())));
             });
+            level.store((peak.min(1.) * 1000.) as u32, Ordering::Relaxed);
             if let Err(e) = result {
                 error.set(Some(failed(e)));
             }

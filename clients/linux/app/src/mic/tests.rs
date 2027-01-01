@@ -8,9 +8,11 @@ struct Machine(Rc<RefCell<Vec<Bytes>>>);
 
 impl Output for Machine {
     fn enable(&self, on: bool) {
-        self.packet(Bytes::from_static(if on { b"mi,1" } else { b"mi,0" }));
+        self.0
+            .borrow_mut()
+            .push(Bytes::from_static(if on { b"mi,1" } else { b"mi,0" }));
     }
-    fn packet(&self, packet: Bytes) {
+    fn packet(&mut self, packet: Bytes, _: Instant) {
         self.0.borrow_mut().push(packet);
     }
 }
@@ -22,7 +24,11 @@ fn owner(id: Uuid) -> Owner {
     }
 }
 
-fn turn_on(mic: &Rc<Microphone>, id: Uuid, machine: &Machine) -> Sender<Result<Bytes, String>> {
+fn turn_on(
+    mic: &Rc<Microphone>,
+    id: Uuid,
+    machine: &Machine,
+) -> Sender<Result<(Bytes, Instant), String>> {
     let (input, tx, _) = capture::channel();
     mic.toggle_for(owner(id), Some(machine.clone()), || input);
     tx
@@ -80,8 +86,10 @@ fn only_a_user_action_for_a_supported_machine_starts_capture() {
         let tx = turn_on(mic, id, &machine);
         assert_eq!(mic.user(), Some(id));
         assert!(changes.borrow().is_empty());
-        tx.try_send(Ok(Bytes::from_static(b"one"))).unwrap();
-        tx.try_send(Ok(Bytes::from_static(b"two"))).unwrap();
+        tx.try_send(Ok((Bytes::from_static(b"one"), Instant::now())))
+            .unwrap();
+        tx.try_send(Ok((Bytes::from_static(b"two"), Instant::now())))
+            .unwrap();
         drain();
         mic.toggle_for(owner(id), Some(machine.clone()), || panic!("already on"));
         assert_eq!(mic.user(), None);
@@ -97,14 +105,17 @@ fn switching_stops_the_first_and_only_the_owner_can_lose_it() {
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let (first, second) = (Machine::default(), Machine::default());
         let old = turn_on(mic, a, &first);
-        old.try_send(Ok(Bytes::from_static(b"first"))).unwrap();
+        old.try_send(Ok((Bytes::from_static(b"first"), Instant::now())))
+            .unwrap();
         drain();
         mic.toggle_for(owner(b), None::<Machine>, || panic!("unsupported"));
         assert_eq!(mic.user(), Some(a));
-        old.try_send(Ok(Bytes::from_static(b"late"))).unwrap();
+        old.try_send(Ok((Bytes::from_static(b"late"), Instant::now())))
+            .unwrap();
         let new = turn_on(mic, b, &second);
         assert!(old.is_closed());
-        new.try_send(Ok(Bytes::from_static(b"second"))).unwrap();
+        new.try_send(Ok((Bytes::from_static(b"second"), Instant::now())))
+            .unwrap();
         drain();
         assert!(!mic.owns(&owner(a)));
         assert!(mic.owns(&owner(b)));
@@ -120,14 +131,17 @@ fn a_cancelled_start_cannot_send_to_a_replacement_connection() {
         let id = Uuid::new_v4();
         let (old, new) = (Machine::default(), Machine::default());
         let tx = turn_on(mic, id, &old);
-        tx.try_send(Ok(Bytes::from_static(b"late"))).unwrap();
+        tx.try_send(Ok((Bytes::from_static(b"late"), Instant::now())))
+            .unwrap();
         tx.try_send(Err("stale error".into())).unwrap();
         mic.stop();
         let current = turn_on(mic, id, &new);
         drain();
         assert!(old.0.borrow().is_empty() && new.0.borrow().is_empty());
         assert!(changes.borrow().is_empty());
-        current.try_send(Ok(Bytes::from_static(b"now"))).unwrap();
+        current
+            .try_send(Ok((Bytes::from_static(b"now"), Instant::now())))
+            .unwrap();
         drain();
         assert_eq!(&*new.0.borrow(), &["mi,1", "now"]);
         assert_eq!(&*changes.borrow(), &[On]);
@@ -148,7 +162,7 @@ fn loss_stays_off_until_asked_again() {
             let id = Uuid::new_v4();
             let machine = Machine::default();
             let tx = turn_on(mic, id, &machine);
-            tx.try_send(Ok(Bytes::new())).unwrap();
+            tx.try_send(Ok((Bytes::new(), Instant::now()))).unwrap();
             drain();
             mic.lost_by("test", loss);
             drain();
@@ -156,7 +170,7 @@ fn loss_stays_off_until_asked_again() {
             assert_eq!(mic.user(), None);
             assert_eq!(&*changes.borrow(), &[On, Off(reason.map(String::from))]);
             let next = turn_on(mic, id, &machine);
-            next.try_send(Ok(Bytes::new())).unwrap();
+            next.try_send(Ok((Bytes::new(), Instant::now()))).unwrap();
             drain();
             assert_eq!(&*machine.0.borrow(), &["mi,1", "", "mi,0", "mi,1", ""]);
         });
@@ -175,7 +189,7 @@ fn failed_start_and_unplugging_the_last_device() {
         assert!(machine.0.borrow().is_empty());
         assert_eq!(&*changes.borrow(), &[Problem("denied".into())]);
         let tx = turn_on(mic, id, &machine);
-        tx.try_send(Ok(Bytes::new())).unwrap();
+        tx.try_send(Ok((Bytes::new(), Instant::now()))).unwrap();
         tx.try_send(Err("no input".into())).unwrap();
         drain();
         assert_eq!(mic.user(), None);
@@ -200,7 +214,9 @@ fn sleep_cancels_pending_and_running_capture_and_wake_never_restarts_it() {
         assert!(changes.borrow().is_empty());
 
         let running = turn_on(mic, id, &machine);
-        running.try_send(Ok(Bytes::from_static(b"sound"))).unwrap();
+        running
+            .try_send(Ok((Bytes::from_static(b"sound"), Instant::now())))
+            .unwrap();
         drain();
         mic.prepare_for_sleep(&(false,).to_variant());
         assert_eq!(mic.user(), Some(id));

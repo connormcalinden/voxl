@@ -1,5 +1,8 @@
-//! Who has this computer's camera: one machine at most, and only after the user turned it on.
-//! Mirrors web/src/client/camera.ts.
+mod codec;
+mod sources;
+pub use sources::sources;
+// Who has this computer's camera: one machine at most, and only after the user turned it on.
+// Mirrors web/src/client/camera.ts.
 
 use crate::notify::Notifier;
 use crate::session::{MicrophoneLoss, Session};

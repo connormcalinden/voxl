@@ -9,11 +9,11 @@ use crate::notify::Notifier;
 use crate::session::{MicrophoneLoss, Session};
 use bytes::Bytes;
 use gtk::{gio, glib};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 use uuid::Uuid;
-use voxl_client_core::connection::{Connection, Event};
-use voxl_client_core::protocol::Command;
+use voxl_client_core::{connection::Event, protocol::MICROPHONE, uplink::Uplink};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicrophoneChange {
@@ -43,15 +43,36 @@ impl From<&Rc<Session>> for Owner {
 
 trait Output {
     fn enable(&self, on: bool);
-    fn packet(&self, packet: Bytes);
+    fn packet(&mut self, packet: Bytes, at: Instant);
+    fn attach(&mut self, _: &Session, _: &str) {}
+    fn local(&self) -> bool {
+        false
+    }
 }
 
-impl Output for Connection {
-    fn enable(&self, on: bool) {
-        self.send(Command::Microphone(on));
+struct Test;
+impl Output for Test {
+    fn enable(&self, _: bool) {}
+    fn packet(&mut self, _: Bytes, _: Instant) {}
+    fn local(&self) -> bool {
+        true
     }
-    fn packet(&self, packet: Bytes) {
-        self.send_microphone(packet);
+}
+
+impl Output for Uplink {
+    fn enable(&self, on: bool) {
+        Uplink::enable(self, on);
+    }
+    fn packet(&mut self, packet: Bytes, at: Instant) {
+        let mut data = Vec::with_capacity(packet.len() + 1);
+        data.push(MICROPHONE);
+        data.extend_from_slice(&packet);
+        self.send(data.into(), at);
+    }
+    fn attach(&mut self, session: &Session, key: &str) {
+        if let Some(password) = session.password() {
+            Uplink::attach(self, session.machine(), password, key.into());
+        }
     }
 }
 
@@ -76,6 +97,8 @@ impl Drop for Active {
 pub struct Microphone {
     pub changed: Notifier<MicrophoneChange>,
     active: RefCell<Option<Active>>,
+    previous: Cell<Option<Uuid>>,
+    used: Cell<Option<bool>>,
     sleep: RefCell<Option<gio::SignalSubscription>>,
 }
 
@@ -115,7 +138,11 @@ impl Microphone {
 
     /// The machine it's on for, from the moment the user asked.
     pub fn user(&self) -> Option<Uuid> {
-        self.active.borrow().as_ref().map(|a| a.owner.id)
+        self.active
+            .borrow()
+            .as_ref()
+            .filter(|a| !a.output.local())
+            .map(|a| a.owner.id)
     }
 
     /// The tab's on indicator only appears once the first packet is sent.
@@ -123,7 +150,7 @@ impl Microphone {
         self.active
             .borrow()
             .as_ref()
-            .filter(|a| a.on)
+            .filter(|a| a.on && !a.output.local())
             .map(|a| a.owner.id)
     }
 
@@ -136,7 +163,13 @@ impl Microphone {
 
     pub fn toggle(self: &Rc<Self>, session: &Rc<Session>) {
         // Keep this connection even if the session gets a different one meanwhile.
-        let output = session.connection().filter(|_| session.takes_microphone());
+        if self.testing(session.id) {
+            self.stop()
+        }
+        let output = session
+            .connection()
+            .filter(|_| session.takes_microphone())
+            .and_then(|c| Uplink::new(c, false, session.hello()?.media_sockets));
         self.toggle_for(session.into(), output, capture::start);
     }
 
@@ -151,6 +184,10 @@ impl Microphone {
         }
         let Some(output) = output else { return };
         self.stop();
+        if !output.local() {
+            self.previous.set(None)
+        }
+        self.used.set(None);
         let input = open();
         let packets = input.packets.clone();
         *self.active.borrow_mut() = Some(Active {
@@ -177,7 +214,7 @@ impl Microphone {
                 else {
                     return;
                 };
-                let packet = match packet {
+                let (packet, at) = match packet {
                     Ok(packet) => packet,
                     Err(reason) => {
                         drop(active);
@@ -191,9 +228,10 @@ impl Microphone {
                     a.output.enable(true);
                     a.on = true;
                 }
-                a.output.packet(packet);
+                a.output.packet(packet, at);
+                let local = a.output.local();
                 drop(active);
-                if first {
+                if first && !local {
                     mic.changed.emit(&MicrophoneChange::On);
                 }
             }
@@ -205,7 +243,7 @@ impl Microphone {
     }
 
     fn stop_because(&self, reason: Option<String>) {
-        let Some(was_on) = self.active.take().map(|a| a.on) else {
+        let Some(was_on) = self.active.take().map(|a| a.on && !a.output.local()) else {
             return;
         };
         if was_on {
@@ -216,11 +254,59 @@ impl Microphone {
     }
 
     /// Keys for a socket of its own, and pings that say whether an app there listens.
-    pub fn server(&self, _session: &Rc<Session>, _event: &Event) {}
+    pub fn server(&self, session: &Rc<Session>, event: &Event) {
+        if !self.owns(&session.into()) {
+            return;
+        }
+        let mut active = self.active.borrow_mut();
+        let Some(a) = active.as_mut().filter(|a| a.on && !a.output.local()) else {
+            return;
+        };
+        match event {
+            Event::MediaKey { camera: false, key } => a.output.attach(session, key),
+            Event::Ping(ping) => self.used.set(ping.microphone_used),
+            _ => {}
+        }
+    }
+
+    pub fn used(&self) -> Option<bool> {
+        self.used.get()
+    }
+    pub fn level(&self) -> f64 {
+        self.active.borrow().as_ref().map_or(0., |a| {
+            a.input.level.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.
+        })
+    }
+    pub fn testing(&self, id: Uuid) -> bool {
+        self.active
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| a.owner.id == id && a.output.local())
+    }
+    pub fn test(self: &Rc<Self>, session: &Rc<Session>) {
+        if self.user().is_none() && session.takes_microphone() {
+            self.toggle_for(session.into(), Some(Test), capture::start)
+        }
+    }
+
+    pub fn was_sharing(&self, id: Uuid) -> bool {
+        self.previous.get() == Some(id)
+    }
+    pub fn resume(self: &Rc<Self>, session: &Rc<Session>) {
+        if self.was_sharing(session.id) && self.user().is_none() {
+            self.toggle(session)
+        }
+    }
 
     /// Does nothing for a machine that doesn't have it.
     pub fn lost(&self, session: &Rc<Session>, loss: MicrophoneLoss) {
+        if loss == MicrophoneLoss::Closed && self.was_sharing(session.id) {
+            self.previous.set(None)
+        }
         if self.owns(&session.into()) {
+            if loss == MicrophoneLoss::Disconnected && self.sending_to() == Some(session.id) {
+                self.previous.set(Some(session.id))
+            }
             self.lost_by(&session.machine().name, loss);
         }
     }
