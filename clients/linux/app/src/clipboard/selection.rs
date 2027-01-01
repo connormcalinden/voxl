@@ -5,6 +5,7 @@ use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::Cell;
 use std::rc::Rc;
 use voxl_client_core::clipboard::{ClipboardItem as Item, RemoteClipboardGate};
+use voxl_client_core::protocol::RichText;
 
 const PNG: &str = "image/png";
 const TEXT: &[&str] = &["text/plain;charset=utf-8", "text/plain"];
@@ -31,12 +32,13 @@ impl Selection {
         self.changes.get()
     }
 
-    pub fn write(&self, item: &Item, gate: &mut RemoteClipboardGate) {
+    /// False if it isn’t on the clipboard now.
+    pub fn write(&self, item: &Item, gate: &mut RemoteClipboardGate) -> bool {
         let provider = match item {
             Item::Text(text) => {
                 // GLib strings stop at the first NUL.
                 if text.contains('\0') {
-                    return;
+                    return false;
                 }
                 gdk::ContentProvider::for_value(&text.to_value())
             }
@@ -44,13 +46,48 @@ impl Selection {
                 gdk::ContentProvider::for_bytes(PNG, &glib::Bytes::from_owned(png.clone()))
             }
         };
+        self.publish(&provider, item, gate)
+    }
+
+    /// Every format of one copy, for each app to take the best it knows.
+    pub fn write_rich(&self, rich: RichText, gate: &mut RemoteClipboardGate) {
+        let mut formats = Vec::new();
+        // GLib strings stop at the first NUL.
+        let text = !rich.text.is_empty() && !rich.text.contains('\0');
+        if !rich.html.is_empty() {
+            let html = glib::Bytes::from_owned(rich.html.into_bytes());
+            formats.push(gdk::ContentProvider::for_bytes("text/html", &html));
+        }
+        if text {
+            formats.push(gdk::ContentProvider::for_value(&rich.text.to_value()));
+        }
+        let png = Item::Png(rich.png.clone());
+        if png.is_valid() {
+            let bytes = glib::Bytes::from_owned(rich.png);
+            formats.push(gdk::ContentProvider::for_bytes(PNG, &bytes));
+        }
+        if formats.is_empty() {
+            return;
+        }
+        let item = if text { Item::Text(rich.text) } else { png };
+        self.publish(&gdk::ContentProvider::new_union(&formats), &item, gate);
+    }
+
+    fn publish(
+        &self,
+        provider: &gdk::ContentProvider,
+        item: &Item,
+        gate: &mut RemoteClipboardGate,
+    ) -> bool {
         // set_content emits changed synchronously. Record our write at the *new*
         // count, and only if we're still the owner after the signal handlers ran.
-        if self.clipboard.set_content(Some(&provider)).is_ok()
-            && self.clipboard.content().as_ref() == Some(&provider)
+        if self.clipboard.set_content(Some(provider)).is_ok()
+            && self.clipboard.content().as_ref() == Some(provider)
         {
             gate.note_written(item, self.count());
+            return true;
         }
+        false
     }
 
     pub fn read(&self) -> impl Future<Output = Option<Item>> + use<> {

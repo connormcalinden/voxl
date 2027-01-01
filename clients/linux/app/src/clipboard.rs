@@ -6,7 +6,7 @@ mod selection;
 use crate::session::Session;
 use gtk::{glib, prelude::*};
 use selection::Selection;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 use voxl_client_core::clipboard::{ClipboardItem as Item, RemoteClipboardGate};
@@ -18,6 +18,8 @@ pub struct ClipboardBridge {
     session: OnceCell<Weak<Session>>,
     selection: OnceCell<Selection>,
     gate: RefCell<RemoteClipboardGate>,
+    /// The copy that came last was written, at this count: its formatting may still come.
+    applied: Cell<Option<u64>>,
     pastes: Pastes,
 }
 
@@ -70,7 +72,13 @@ impl ClipboardBridge {
     }
 
     /// The plain text of it came just before.
-    pub fn receive_rich(&self, _rich: RichText) {}
+    pub fn receive_rich(&self, rich: RichText) {
+        if let Some(selection) = self.selection.get()
+            && self.applied.take() == Some(selection.count())
+        {
+            selection.write_rich(rich, &mut self.gate.borrow_mut());
+        }
+    }
 
     fn receive(&self, item: Item) {
         let Some(session) = self.session.get().and_then(Weak::upgrade) else {
@@ -79,10 +87,13 @@ impl ClipboardBridge {
         let Some(selection) = self.selection.get() else {
             return;
         };
+        self.applied.set(None);
         let focused = self.update_focus(&session);
         let mut gate = self.gate.borrow_mut();
         if gate.should_apply(&item, focused, false, selection.count(), Instant::now()) {
-            selection.write(&item, &mut gate);
+            if selection.write(&item, &mut gate) {
+                self.applied.set(Some(selection.count()));
+            }
         }
     }
 
@@ -131,6 +142,7 @@ impl ClipboardBridge {
 
     pub fn reset(&self) {
         self.pastes.cancel();
+        self.applied.set(None);
         self.gate.borrow_mut().reset();
     }
 }

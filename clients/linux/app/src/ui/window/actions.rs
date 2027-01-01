@@ -52,7 +52,12 @@ pub(super) fn files_label(model: &AppModel) -> &'static str {
     }
 }
 
-pub(super) fn menu(own: bool, tabs: &gio::Menu, view: &gio::Menu) -> gio::Menu {
+pub(super) fn menu(
+    own: bool,
+    tabs: &gio::Menu,
+    view: &gio::Menu,
+    displays: &gio::Menu,
+) -> gio::Menu {
     let menu = gio::Menu::new();
     let machines = gio::Menu::new();
     machines.append(Some("Add Machine…"), Some("win.add"));
@@ -68,9 +73,13 @@ pub(super) fn menu(own: bool, tabs: &gio::Menu, view: &gio::Menu) -> gio::Menu {
     menu.append_section(None, &machines);
 
     view.append(Some("Use Microphone"), Some("win.microphone"));
+    view.append(Some("Use Camera"), Some("win.camera"));
+    view.append_submenu(Some("Display"), displays);
     view.append(Some("Capture Keyboard"), Some("win.keyboard"));
     view.append(Some("Sharpen Upscaled Video"), Some("win.sharpen"));
     view.append(Some("Full Screen"), Some("win.fullscreen"));
+    view.append(Some("Show Statistics"), Some("win.stats"));
+    view.append(Some("Session Settings…"), Some("win.settings"));
     menu.append_section(None, view);
 
     let window = gio::Menu::new();
@@ -109,11 +118,18 @@ impl Window {
         let shortcuts = SHORTCUTS
             .iter()
             .filter_map(|(name, _)| name.strip_prefix("win."));
-        for name in shortcuts.chain(["edit", "reconnect", "remove", "tray", "hide", "about"]) {
+        for name in shortcuts.chain([
+            "edit",
+            "reconnect",
+            "remove",
+            "tray",
+            "hide",
+            "about",
+            "stats",
+        ]) {
             let action = match name {
-                "microphone" | "keyboard" | "sharpen" | "fullscreen" | "tray" => {
-                    gio::SimpleAction::new_stateful(name, None, &false.to_variant())
-                }
+                "microphone" | "camera" | "keyboard" | "sharpen" | "fullscreen" | "tray"
+                | "stats" => gio::SimpleAction::new_stateful(name, None, &false.to_variant()),
                 _ => gio::SimpleAction::new(name, None),
             };
             let (this, weak) = (Rc::downgrade(self), Rc::downgrade(windows));
@@ -124,6 +140,26 @@ impl Window {
             });
             self.win.add_action(&action);
         }
+        // "window" for a display that matches this window, or a display's ID.
+        let display = gio::SimpleAction::new_stateful(
+            "display",
+            Some(glib::VariantTy::STRING),
+            &"".to_variant(),
+        );
+        let (this, weak) = (Rc::downgrade(self), Rc::downgrade(windows));
+        display.connect_activate(move |_, target| {
+            if let (Some(window), Some(windows)) = (this.upgrade(), weak.upgrade())
+                && let Some(session) = window.session(&windows.model)
+                && let Some(target) = target.and_then(|v| v.str())
+            {
+                match target.parse() {
+                    Ok(id) => session.display.show(id),
+                    Err(_) => session.display.match_window(),
+                }
+                windows.refresh_commands();
+            }
+        });
+        self.win.add_action(&display);
     }
 
     pub(super) fn refresh_commands(&self, windows: &Windows) {
@@ -166,6 +202,32 @@ impl Window {
             session.map_or(mic.is_some(), Session::takes_microphone),
             Some(mic.is_some() && session.is_none_or(|s| Some(s.id) == mic)),
         );
+        let camera = model.camera.user();
+        set(
+            "camera",
+            session.map_or(camera.is_some(), Session::takes_camera),
+            Some(camera.is_some() && session.is_none_or(|s| Some(s.id) == camera)),
+        );
+        set("settings", session.is_some(), None);
+        set(
+            "stats",
+            session.is_some(),
+            Some(settings::session().show_stats),
+        );
+        set("display", session.is_some(), None);
+        if let Some(action) = self
+            .win
+            .lookup_action("display")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            let selected = session.map(|s| match s.display.selected() {
+                Some(id) => id.to_string(),
+                None if s.display.can_match() => "window".into(),
+                None => String::new(),
+            });
+            action.set_state(&selected.unwrap_or_default().to_variant());
+        }
+        self.refresh_displays(session);
         let keyboard = session.filter(|s| !model.is_showing_all() && s.takes_input());
         set(
             "keyboard",
@@ -225,6 +287,14 @@ impl Window {
                 Some(s) => model.microphone.toggle(&s),
                 None => model.microphone.stop(),
             },
+            "camera" => match session {
+                Some(s) => model.camera.toggle(&s),
+                None => model.camera.stop(),
+            },
+            "stats" => {
+                settings::change_session(|s| s.show_stats = !s.show_stats);
+                windows.refresh_commands();
+            }
             "fullscreen" => {
                 if self.win.is_fullscreen() {
                     self.win.unfullscreen();
@@ -262,6 +332,7 @@ impl Window {
             _ => {
                 let Some(s) = session else { return };
                 match name {
+                    "settings" => session_settings::present(model, parent, &s),
                     "edit" => editor::present(model, parent, Some(s.machine())),
                     "remove" => confirm_removal(model, &self.win, s.machine()),
                     "reconnect" => s.retry(),

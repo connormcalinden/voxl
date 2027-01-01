@@ -7,8 +7,9 @@ mod reveal;
 #[cfg(test)]
 mod tests;
 
-use super::{editor, files_panel, machine_view, overview, switcher, tabs};
+use super::{editor, files_panel, machine_view, overview, session_settings, switcher, tabs};
 use crate::{
+    camera::CameraChange,
     mic::MicrophoneChange,
     model::{AppModel, ModelChange},
     secrets,
@@ -47,6 +48,8 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("win.overview", "o"),
     ("win.files", "l"),
     ("win.microphone", "m"),
+    ("win.camera", "c"),
+    ("win.settings", "s"),
     ("win.sharpen", "u"),
     ("win.fullscreen", "f"),
     ("win.expand", "Return"),
@@ -124,19 +127,29 @@ impl Windows {
             };
             windows.refresh_commands();
             if let MicrophoneChange::Problem(reason) = change {
-                let front = windows
-                    .own
-                    .borrow()
-                    .values()
-                    .find(|w| w.win.is_active())
-                    .cloned();
-                alert(
-                    &front.as_ref().unwrap_or(&windows.main).win,
-                    "Microphone Unavailable",
-                    reason,
-                );
+                windows.problem("Microphone Unavailable", reason);
             }
         });
+        let weak = Rc::downgrade(self);
+        self.model.camera.changed.connect(move |change| {
+            let Some(windows) = weak.upgrade() else {
+                return;
+            };
+            windows.refresh_commands();
+            if let CameraChange::Problem(reason) = change {
+                windows.problem("Camera Unavailable", reason);
+            }
+        });
+    }
+
+    fn problem(&self, title: &str, reason: &str) {
+        let front = self
+            .own
+            .borrow()
+            .values()
+            .find(|w| w.win.is_active())
+            .cloned();
+        alert(&front.as_ref().unwrap_or(&self.main).win, title, reason);
     }
 
     fn changed(self: &Rc<Self>, change: &ModelChange) {
@@ -277,6 +290,7 @@ impl Windows {
             geometry::save(&self.main);
         }
         self.model.microphone.stop();
+        self.model.camera.stop();
         for s in self.model.tabs().into_iter().chain(self.model.expanded()) {
             s.set_visible(false);
             s.set_previewed(false);
@@ -296,6 +310,7 @@ struct Window {
     bar: Rc<reveal::Bar>,
     tab_menu: gio::Menu,
     view_menu: gio::Menu,
+    display_menu: gio::Menu,
     row: gtk::Box,
     header: adw::HeaderBar,
     fitted: Cell<Option<geometry::Fit>>,
@@ -311,11 +326,17 @@ impl Window {
         let header = adw::HeaderBar::new();
         let tab_menu = gio::Menu::new();
         let view_menu = gio::Menu::new();
+        let display_menu = gio::Menu::new();
         view_menu.append(Some(actions::files_label(model)), Some("win.files"));
         let menu = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .tooltip_text("Main Menu")
-            .menu_model(&actions::menu(own.is_some(), &tab_menu, &view_menu))
+            .menu_model(&actions::menu(
+                own.is_some(),
+                &tab_menu,
+                &view_menu,
+                &display_menu,
+            ))
             .build();
         toolbar.add_top_bar(&header);
         // A zero-height GTK revealer still wins hit testing at y = 0.
@@ -385,6 +406,7 @@ impl Window {
             bar,
             tab_menu,
             view_menu,
+            display_menu,
             row,
             header,
             fitted,
@@ -496,6 +518,39 @@ impl Window {
         self.view_menu.remove(0);
         self.view_menu
             .prepend(Some(actions::files_label(model)), Some("win.files"));
+    }
+
+    /// What the machine in front can show, if there's a choice.
+    fn refresh_displays(&self, session: Option<&Session>) {
+        let mut items = Vec::new();
+        if let Some(s) = session {
+            for display in s.display.available() {
+                items.push((display.name, display.id.to_string()));
+            }
+            if s.display.can_match() {
+                items.push(("Match This Window".into(), "window".into()));
+            }
+        }
+        if items.len() < 2 {
+            items.clear();
+        }
+        // Replacing an open menu would close it.
+        let same = self.display_menu.n_items() as usize == items.len()
+            && (0..).zip(&items).all(|(i, (name, _))| {
+                self.display_menu
+                    .item_attribute_value(i, gio::MENU_ATTRIBUTE_LABEL, None)
+                    .and_then(|v| v.get::<String>())
+                    .is_some_and(|label| label == name.replace('_', "__"))
+            });
+        if !same {
+            self.display_menu.remove_all();
+            for (name, target) in items {
+                self.display_menu.append(
+                    Some(&name.replace('_', "__")),
+                    Some(&format!("win.display::{target}")),
+                );
+            }
+        }
     }
 
     fn refresh_tabs(&self, model: &AppModel) {

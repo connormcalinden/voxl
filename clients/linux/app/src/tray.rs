@@ -24,6 +24,7 @@ pub struct Tray {
     watcher: RefCell<Option<gio::WatcherId>>,
     library: u64,
     microphone: u64,
+    camera: u64,
     overview: Option<glib::SignalHandlerId>,
 }
 
@@ -56,6 +57,12 @@ impl Tray {
                 state.refresh(None);
             }
         });
+        let weak = Rc::downgrade(&state);
+        let camera = model.camera.changed.connect(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.refresh(None);
+            }
+        });
         // Opening a sheet can disable Show All Machines without a model change.
         let weak = Rc::downgrade(&state);
         let overview = app.connect_action_enabled_changed(Some("overview"), move |_, _, _| {
@@ -66,6 +73,7 @@ impl Tray {
         let tray = Self {
             library,
             microphone,
+            camera,
             overview: Some(overview),
             state,
             watcher: RefCell::default(),
@@ -143,6 +151,7 @@ impl Drop for Tray {
         if let Some(model) = self.state.model.upgrade() {
             model.changed.disconnect(self.library);
             model.microphone.changed.disconnect(self.microphone);
+            model.camera.changed.disconnect(self.camera);
         }
         if let (Some(app), Some(listener)) = (self.state.app.upgrade(), self.overview.take()) {
             app.disconnect(listener);
@@ -232,7 +241,10 @@ impl State {
             return;
         };
         if let Some(token) = token
-            && !matches!(action, Action::StopMicrophone | Action::Quit)
+            && !matches!(
+                action,
+                Action::StopMicrophone | Action::StopCamera | Action::Quit
+            )
             && let Some(display) =
                 gtk::gdk::Display::default().and_downcast::<gdk_wayland::WaylandDisplay>()
         {
@@ -247,6 +259,7 @@ impl State {
             Action::Add => app.activate_action("add", None),
             Action::Quit => app.activate_action("quit", None),
             Action::StopMicrophone => model.microphone.stop(),
+            Action::StopCamera => model.camera.stop(),
         }
     }
 }
@@ -258,6 +271,7 @@ enum Action {
     Overview,
     Show,
     StopMicrophone,
+    StopCamera,
     Quit,
 }
 
@@ -266,6 +280,7 @@ struct Menu {
     /// Only open machines have a connection status.
     machines: Vec<(Machine, Option<Status>)>,
     microphone: bool,
+    camera: bool,
     overview: bool,
 }
 
@@ -289,6 +304,7 @@ impl Menu {
         Self {
             machines,
             microphone: model.microphone.user().is_some(),
+            camera: model.camera.user().is_some(),
             overview: app
                 .upgrade()
                 .is_some_and(|app| app.is_action_enabled("overview")),
@@ -480,6 +496,9 @@ impl ksni::Tray for Icon {
         }
         if self.menu.microphone {
             items.push(Self::item("Turn Off Microphone", Action::StopMicrophone).into());
+        }
+        if self.menu.camera {
+            items.push(Self::item("Turn Off Camera", Action::StopCamera).into());
         }
         items.push(Self::item("Add Machine…", Action::Add).into());
         let mut overview = Self::item("Show All Machines", Action::Overview);

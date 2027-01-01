@@ -42,6 +42,7 @@ fn every_machine_then_the_commands() {
                 (second.clone(), None),
             ],
             microphone: true,
+            camera: false,
             overview: true,
         },
         actions,
@@ -80,6 +81,7 @@ fn every_machine_then_the_commands() {
     icon.update(Menu {
         machines: Vec::new(),
         microphone: false,
+        camera: false,
         overview: false,
     });
     assert!(matches!(&icon.menu()[1], MenuItem::Standard(item) if !item.enabled));
@@ -111,6 +113,7 @@ async fn only_opening_the_menu_checks_saved_machines_without_tabs() {
                 (machine("saved", &url), None),
             ],
             microphone: false,
+            camera: false,
             overview: true,
         },
         actions: async_channel::unbounded().0,

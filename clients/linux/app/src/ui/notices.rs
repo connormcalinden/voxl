@@ -1,5 +1,7 @@
 //! Short notices over a machine's picture. Mirrors Files/TransferNotice.swift and MachineView.swift.
 
+use crate::camera::CameraChange;
+use crate::display::DisplayChange;
 use crate::mic::MicrophoneChange;
 use crate::model::{AppModel, ModelChange};
 use crate::session::Session;
@@ -44,7 +46,7 @@ pub fn overlay(model: &Rc<AppModel>, session: &Rc<Session>) -> gtk::Widget {
     layer.set_orientation(gtk::Orientation::Vertical);
     let mic = capsule(Align::Start);
     mic.set_can_target(false);
-    microphone(&mic, model);
+    devices(&mic, model);
     layer.append(&mic);
     let sharpen = capsule(Align::Start);
     sharpen.set_can_target(false);
@@ -78,6 +80,10 @@ pub fn overlay(model: &Rc<AppModel>, session: &Rc<Session>) -> gtk::Widget {
             }
         });
     });
+    let problem = capsule(Align::Start);
+    problem.set_can_target(false);
+    display(&problem, session);
+    layer.append(&problem);
     let bottom = capsule(Align::End);
     layer.append(&bottom);
     watch(&bottom, &session.transfers, Some(model));
@@ -314,52 +320,99 @@ fn progress(row: &gtk::Box, meter: TransferMeter, compact: bool) {
     glib::timeout_add_local(Duration::from_millis(250), tick);
 }
 
-fn microphone(row: &gtk::Box, model: &Rc<AppModel>) {
+/// The microphone and the camera share one spot; the later news stays.
+fn devices(row: &gtk::Box, model: &Rc<AppModel>) {
     let generation = Rc::new(Cell::new(0_u64));
-    let listener = model.microphone.changed.connect(glib::clone!(
+    let show = glib::clone!(
         #[weak]
         row,
-        move |change| {
-            let (on, reason) = match change {
-                MicrophoneChange::On => (true, None),
-                MicrophoneChange::Off(reason) => (false, reason.as_deref()),
-                MicrophoneChange::Problem(_) | MicrophoneChange::PendingChanged => return,
-            };
+        move |name: &str, icons: [&str; 2], on: bool, reason: Option<&str>| {
             let message = match (on, reason) {
-                (true, _) => "Microphone on".to_owned(),
-                (_, Some(reason)) => format!("Microphone off: {reason}"),
-                _ => "Microphone off".to_owned(),
+                (true, _) => format!("{name} on"),
+                (_, Some(reason)) => format!("{name} off: {reason}"),
+                _ => format!("{name} off"),
             };
-            clear(&row);
-            row.append(&gtk::Image::from_icon_name(if on {
-                "audio-input-microphone-symbolic"
-            } else {
-                "microphone-sensitivity-muted-symbolic"
-            }));
-            row.append(&label(&message, 3));
-            row.set_visible(true);
-            let id = generation.get() + 1;
-            generation.set(id);
-            let delay = Duration::from_secs(if reason.is_some() { 5 } else { 2 });
-            glib::timeout_add_local_once(
-                delay,
-                glib::clone!(
-                    #[weak]
-                    row,
-                    #[strong]
-                    generation,
-                    move || {
-                        if generation.get() == id {
-                            row.set_visible(false);
-                        }
-                    }
-                ),
+            let seconds = if reason.is_some() { 5 } else { 2 };
+            say(
+                &row,
+                &generation,
+                icons[usize::from(!on)],
+                &message,
+                seconds,
             );
         }
-    ));
+    );
+    let camera = show.clone();
+    let mic = model.microphone.changed.connect(move |change| {
+        let (on, reason) = match change {
+            MicrophoneChange::On => (true, None),
+            MicrophoneChange::Off(reason) => (false, reason.as_deref()),
+            MicrophoneChange::Problem(_) | MicrophoneChange::PendingChanged => return,
+        };
+        let icons = [
+            "audio-input-microphone-symbolic",
+            "microphone-sensitivity-muted-symbolic",
+        ];
+        show("Microphone", icons, on, reason);
+    });
+    let camera = model.camera.changed.connect(move |change| {
+        let (on, reason) = match change {
+            CameraChange::On => (true, None),
+            CameraChange::Off(reason) => (false, reason.as_deref()),
+            CameraChange::Problem(_) | CameraChange::Updated => return,
+        };
+        let icons = ["camera-web-symbolic", "camera-disabled-symbolic"];
+        camera("Camera", icons, on, reason);
+    });
     row.connect_destroy(glib::clone!(
         #[weak]
         model,
-        move |_| model.microphone.changed.disconnect(listener)
+        move |_| {
+            model.microphone.changed.disconnect(mic);
+            model.camera.changed.disconnect(camera);
+        }
     ));
+}
+
+/// What went wrong with this machine's displays.
+fn display(row: &gtk::Box, session: &Rc<Session>) {
+    let generation = Rc::new(Cell::new(0_u64));
+    let listener = session.display.changed.connect(glib::clone!(
+        #[weak]
+        row,
+        move |change| {
+            if let DisplayChange::Problem(why) = change {
+                say(&row, &generation, "video-display-symbolic", why, 6);
+            }
+        }
+    ));
+    let session = Rc::downgrade(session);
+    row.connect_destroy(move |_| {
+        if let Some(session) = session.upgrade() {
+            session.display.changed.disconnect(listener);
+        }
+    });
+}
+
+fn say(row: &gtk::Box, generation: &Rc<Cell<u64>>, icon: &str, message: &str, seconds: u64) {
+    clear(row);
+    row.append(&gtk::Image::from_icon_name(icon));
+    row.append(&label(message, 3));
+    row.set_visible(true);
+    let id = generation.get() + 1;
+    generation.set(id);
+    glib::timeout_add_local_once(
+        Duration::from_secs(seconds),
+        glib::clone!(
+            #[weak]
+            row,
+            #[strong]
+            generation,
+            move || {
+                if generation.get() == id {
+                    row.set_visible(false);
+                }
+            }
+        ),
+    );
 }

@@ -60,6 +60,8 @@ pub enum AppShortcut {
     Overview,
     Files,
     Microphone,
+    Camera,
+    Settings,
     Sharpen,
     FullScreen,
     ToggleWindow,
@@ -94,6 +96,8 @@ impl AppShortcut {
         (b'o' as u32, Self::Overview),
         (b'l' as u32, Self::Files),
         (b'm' as u32, Self::Microphone),
+        (b'c' as u32, Self::Camera),
+        (b's' as u32, Self::Settings),
         (b'u' as u32, Self::Sharpen),
         (b'f' as u32, Self::FullScreen),
         (0xff0d, Self::ToggleWindow),
@@ -251,8 +255,9 @@ mod tests {
         for n in 1..=9 {
             assert_eq!(app_shortcut(0x30 + n, None, APP), Some(Tab(n as u8)));
         }
-        for (k, action) in "tkolmufwq".chars().zip([
-            AddMachine, Switcher, Overview, Files, Microphone, Sharpen, FullScreen, CloseTab, Quit,
+        for (k, action) in "tkolmcsufwq".chars().zip([
+            AddMachine, Switcher, Overview, Files, Microphone, Camera, Settings, Sharpen,
+            FullScreen, CloseTab, Quit,
         ]) {
             assert_eq!(app_shortcut(character(k), None, APP), Some(action));
         }

@@ -31,6 +31,7 @@ use voxl_client_core::trust::fingerprint;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const HELP: &str = "fake-server [--tls] [--size 960x540] [--stripes 3] [--fps 30]
+    [--offers] displays, a camera, frame rates, resizing and machines to wake
     [--fixture] play the Mac recordings (640x480, --stripes 1 or 2)
     [--drop-after MS] [--stall-after MS] [--resize-after MS WIDTHxHEIGHT]
     Times are relative to each connection. Set VOXL_TEST_PASSWORD for bearer auth.
@@ -53,7 +54,7 @@ fn size(value: &str) -> Result<(u16, u16)> {
 
 fn options() -> Result<(Server, bool)> {
     let mut args = std::env::args().skip(1);
-    let (mut tls, mut fixture) = (false, false);
+    let (mut tls, mut fixture, mut offers) = (false, false, false);
     let (mut dimensions, mut stripes, mut fps) = (None, None, 30);
     let (mut resize, mut drop_after, mut stall_after) = (None, None, None);
     while let Some(arg) = args.next() {
@@ -61,6 +62,7 @@ fn options() -> Result<(Server, bool)> {
         match arg.as_str() {
             "--tls" => tls = true,
             "--fixture" => fixture = true,
+            "--offers" => offers = true,
             "--size" => dimensions = Some(size(&value()?)?),
             "--stripes" => stripes = Some(value()?.parse()?),
             "--fps" => fps = value()?.parse()?,
@@ -81,9 +83,29 @@ fn options() -> Result<(Server, bool)> {
     }
     let dimensions = dimensions.unwrap_or(if fixture { (640, 480) } else { (960, 540) });
     let stripes = stripes.unwrap_or(if fixture { 2 } else { 3 });
+    let mut video = media::video(dimensions, stripes, fps, fixture)?;
+    if offers && let Some(hello) = video.hello.as_object_mut() {
+        hello.extend([
+            ("os".into(), json!("macos")),
+            ("maxFrameRate".into(), json!(144)),
+            ("resize".into(), json!({"scale": 1})),
+            (
+                "camera".into(),
+                json!({"w": 1280, "h": 720, "fps": 30, "flexible": true}),
+            ),
+            (
+                "displays".into(),
+                json!({
+                    "selected": 1,
+                    "available": [{"id": 1, "name": "Studio Display"}, {"id": 2, "name": "HDMI"}],
+                    "virtual": {"on": false},
+                }),
+            ),
+        ]);
+    }
     Ok((
         Server {
-            video: media::video(dimensions, stripes, fps, fixture)?,
+            video,
             resize: match resize {
                 Some((at, size)) => Some((at, media::video(size, stripes, fps, false)?)),
                 None => None,
@@ -249,6 +271,18 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/ws", get(connect))
         .merge(files::routes(files.path())?)
+        .route(
+            "/peers",
+            get(|| async {
+                axum::Json(json!({
+                    "peers": [
+                        {"name": "Desk PC", "mac": "3c:22:fb:01:9a:7e", "url": "http://127.0.0.1:9/", "awake": false},
+                        {"name": "Mac mini", "mac": "3c:22:fb:01:9a:7f", "url": null},
+                    ],
+                    "self": {"name": "Test", "macs": [{"name": "eth0", "mac": "3c:22:fb:01:9a:70", "wired": true}], "warnings": []},
+                }))
+            }),
+        )
         .layer(from_fn_with_state(server.clone(), access))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(server);

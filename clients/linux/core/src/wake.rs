@@ -47,9 +47,7 @@ pub fn parse_mac(text: &str) -> Result<String, &'static str> {
         .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '.' | '-'))
         .collect();
     if hex.len() != 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(
-            "A MAC address has six pairs of digits and letters, like 3c:22:fb:01:9a:7e.",
-        );
+        return Err("A MAC address has six pairs of digits and letters, like 3c:22:fb:01:9a:7e.");
     }
     let hex = hex.to_ascii_lowercase();
     // The first byte's lowest bit marks an address for a group of machines.
@@ -167,7 +165,13 @@ mod tests {
         for text in ["3C:22:FB:01:9A:7E", "3c-22-fb-01-9a-7e", " 3c22.fb01.9a7e "] {
             assert_eq!(parse_mac(text).as_deref(), Ok("3c:22:fb:01:9a:7e"));
         }
-        for text in ["", "3c:22:fb:01:9a", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00", "ßßßßßß"] {
+        for text in [
+            "",
+            "3c:22:fb:01:9a",
+            "ff:ff:ff:ff:ff:ff",
+            "00:00:00:00:00:00",
+            "ßßßßßß",
+        ] {
             assert!(parse_mac(text).is_err(), "{text}");
         }
     }
@@ -193,6 +197,11 @@ mod tests {
         let names: Vec<_> = list.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["B", "c"]);
         // Removed elsewhere while it was being edited: saving adds it again.
-        assert_eq!(changed(list, Some("gone"), Some(peer("gone"))).unwrap().len(), 3);
+        assert_eq!(
+            changed(list, Some("gone"), Some(peer("gone")))
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }

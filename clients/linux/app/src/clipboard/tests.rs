@@ -132,6 +132,22 @@ fn private_desktop_clipboard() {
             assert!(!gate.should_apply(item, true, false, selection.count(), Instant::now()));
         }
 
+        // A copy's formatting replaces its plain text, and every app takes what it knows.
+        let rich = |text: &str, png: &[u8]| voxl_client_core::protocol::RichText {
+            text: text.into(),
+            html: "<b>a</b>".into(),
+            png: bytes::Bytes::copy_from_slice(png),
+        };
+        selection.write_rich(rich("a\n🦀", &png), &mut gate);
+        for mime in ["text/html", "image/png"] {
+            assert!(clip.formats().contain_mime_type(mime));
+        }
+        assert!(selection.read().await.as_ref() == Some(&text));
+        assert!(!gate.should_apply(&text, true, false, selection.count(), Instant::now()));
+        selection.write_rich(rich("", b"not a picture"), &mut gate);
+        assert!(!clip.formats().contain_mime_type("image/png"));
+        assert!(selection.read().await.is_none());
+
         clip.set_content(Some(&provider(
             "image/jpeg",
             pixel.save_to_bufferv("jpeg", &[]).unwrap(),

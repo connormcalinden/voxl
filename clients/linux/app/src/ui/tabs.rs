@@ -62,9 +62,19 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
             }
         }
     });
+    let weak = Rc::downgrade(&strip);
+    let camera = model.camera.changed.connect(move |_| {
+        if let Some(strip) = weak.upgrade() {
+            let user = strip.model.camera.sending_to();
+            for (id, tab) in strip.tabs.borrow().iter() {
+                tab.camera.set_visible(Some(*id) == user);
+            }
+        }
+    });
     row.connect_destroy(move |_| {
         strip.model.changed.disconnect(changes);
         strip.model.microphone.changed.disconnect(mic);
+        strip.model.camera.changed.disconnect(camera);
     });
     row.upcast()
 }
@@ -111,6 +121,8 @@ impl Strip {
             }
             tab.mic
                 .set_visible(self.model.microphone.sending_to() == Some(id));
+            tab.camera
+                .set_visible(self.model.camera.sending_to() == Some(id));
             tab.status(&self.model);
             // A lone tab has nowhere to move. Let the header handle drags and double clicks.
             tab.button.set_can_target(sessions.len() > 1);
@@ -135,6 +147,7 @@ struct Tab {
     button: gtk::Button,
     name: gtk::Label,
     mic: gtk::Image,
+    camera: gtk::Image,
     dot: gtk::Label,
     shown: std::cell::Cell<Option<Status>>,
 }
@@ -150,10 +163,14 @@ impl Tab {
         let mic = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
         mic.add_css_class("accent");
         mic.set_tooltip_text(Some("Microphone On"));
+        let camera = gtk::Image::from_icon_name("camera-web-symbolic");
+        camera.add_css_class("accent");
+        camera.set_tooltip_text(Some("Camera On"));
         let title = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         title.set_halign(gtk::Align::Center);
         title.set_margin_start(28);
         title.set_margin_end(28);
+        title.append(&camera);
         title.append(&mic);
         title.append(&name);
         let button = gtk::Button::builder()
@@ -249,6 +266,7 @@ impl Tab {
             button,
             name,
             mic,
+            camera,
             dot,
             shown: Default::default(),
         }
