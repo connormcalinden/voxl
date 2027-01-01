@@ -42,6 +42,7 @@ def run(root):
     env = {k: v for k, v in os.environ.items() if k.startswith("VOXL_") or k in (
         "GSK_RENDERER", "LIBVA_DRIVER_NAME", "GTK_DEBUG", "GDK_DEBUG",
         "WAYLAND_DEBUG", "RUST_LOG", "LANG", "SHOT", "SHOT_AFTER")}
+    env.setdefault("VOXL_TEST_SECRETS", "memory")
     env.update(
         PATH=f"{Path(__file__).resolve().parent}:{os.environ['PATH']}",
         HOME=root, TMPDIR=root, VOXL_TEST_ROOT=root,
