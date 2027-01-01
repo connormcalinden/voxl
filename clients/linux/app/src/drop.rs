@@ -6,7 +6,6 @@ use crate::session::Session;
 use gtk::{gdk, glib, prelude::*};
 use std::rc::Rc;
 use voxl_client_core::files::RemotePath;
-use voxl_client_core::fit::DesktopFit;
 use voxl_client_core::protocol::FileAccess;
 
 fn accepts(access: Option<&FileAccess>, takes_input: bool, copy: bool, local_drag: bool) -> bool {
@@ -28,19 +27,12 @@ fn access(session: &Session, drop: &gdk::Drop) -> Option<FileAccess> {
     }
 }
 
-/// Unlike a mouse drag, never clamp a drop in the black border onto the desktop.
-fn point(desktop: (u32, u32), size: (i32, i32), x: f64, y: f64) -> Option<(i32, i32)> {
-    let fit = DesktopFit::new(desktop.0, desktop.1, size.0.into(), size.1.into())?;
-    ((fit.x..fit.x + fit.width).contains(&x) && (fit.y..fit.y + fit.height).contains(&y))
-        .then(|| fit.desktop_point(x, y))
-}
-
+/// Use the picture's own physical-pixel fit, including fractional scaling.
 fn destination(session: &Session, access: &FileAccess, x: f64, y: f64) -> Option<(i32, i32)> {
-    if !access.drops_into_apps {
+    if !access.drops_into_apps || !session.view.widget().contains(x, y) {
         return None;
     }
-    let widget = session.view.widget();
-    point(session.desktop(), (widget.width(), widget.height()), x, y)
+    session.view.desktop_point(x, y)
 }
 
 /// Wrap the picture so moving it between windows also moves the drop target.
@@ -114,13 +106,15 @@ pub fn host(session: &Rc<Session>) -> gtk::Widget {
                 return false;
             };
             let drop = drop.clone();
+            let session = Rc::downgrade(&session);
             glib::spawn_future_local(async move {
                 let paths =
                     glib::future_with_timeout(std::time::Duration::from_secs(15), paths(&drop))
                         .await
                         .ok()
                         .flatten();
-                drop.finish(if paths.is_some_and(upload) {
+                let allowed = session.upgrade().and_then(|s| s.file_access()) == Some(access);
+                drop.finish(if allowed && paths.is_some_and(upload) {
                     gdk::DragAction::COPY
                 } else {
                     gdk::DragAction::empty()
@@ -194,13 +188,47 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "run only under ./test-desktop.sh"]
     fn black_margins_are_not_part_of_the_desktop() {
-        let pixel = |x, y| point((1000, 500), (500, 500), x, y);
-        assert_eq!(pixel(250., 60.), None);
-        assert_eq!(pixel(250., 250.), Some((500, 250)));
-        assert_eq!(pixel(499.9, 374.9), Some((999, 499)));
-        assert_eq!(pixel(250., 375.), None);
-        assert_eq!(point((0, 0), (500, 500), 0., 0.), None);
+        use voxl_client_core::library::Machine;
+        assert!(std::env::var_os("VOXL_TEST_ROOT").is_some());
+        gtk::test_synced(|| {
+            let session = Session::new(Machine {
+                id: uuid::Uuid::new_v4(),
+                name: "Test".into(),
+                url: "http://127.0.0.1:1".parse().expect("address"),
+                certificate: None,
+                os: None,
+            });
+            let access = FileAccess {
+                drops_into_apps: true,
+                ..Default::default()
+            };
+            session.view.set_desktop(1000, 500);
+            let window = gtk::Window::builder()
+                .decorated(false)
+                .child(session.view.widget())
+                .default_width(500)
+                .default_height(500)
+                .build();
+            window.present();
+            glib::MainContext::default()
+                .block_on(glib::future_with_timeout(
+                    std::time::Duration::from_secs(5),
+                    async {
+                        while session.view.widget().width() == 0 {
+                            glib::timeout_future(std::time::Duration::from_millis(5)).await;
+                        }
+                    },
+                ))
+                .expect("picture allocated");
+            let pixel = |x, y| destination(&session, &access, x, y);
+            assert_eq!(pixel(250., 60.), None);
+            assert_eq!(pixel(250., 250.), Some((500, 250)));
+            assert_eq!(pixel(499.9, 374.9), Some((999, 499)));
+            assert_eq!(pixel(250., 375.), None);
+            window.destroy();
+        });
     }
 
     #[test]

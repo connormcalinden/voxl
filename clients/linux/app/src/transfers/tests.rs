@@ -140,6 +140,7 @@ fn notices_leave_the_picture_clickable() {
         let layer = notices::overlay(&model, &session);
         let notice = layer.last_child().expect("transfer notice");
         let mic = layer.first_child().expect("microphone notice");
+        session.view.set_desktop(1200, 800);
         let picture = session.view.widget();
         let page = gtk::Overlay::builder()
             .child(&crate::drop::host(&session))
@@ -328,19 +329,24 @@ fn drops_handoff_files_only_then_download_to_a_free_name() {
                 let _ = send.try_send(());
             }
         });
+        let other = hold(&t, &rt, Direction::Upload, "earlier");
         t.upload(vec![path.clone()], Some((3, 4)));
-        until(|| !completed.is_empty()).await;
+        // Reservation happens on release even with a transfer ahead of it.
+        until(|| !requests.is_empty()).await;
+        assert_eq!(requests.try_recv().expect("start"), "/files/drop/start");
+        assert!(requests.is_empty());
+        other.send(()).expect("release earlier upload");
+        until(|| completed.len() == 2).await;
         assert!(
             matches!(t.current(None).map(|n| n.phase), Some(Phase::Done(s, None)) if s == "Dropped “a.txt” into the app. Also saved in “Inbox”.")
         );
-        assert_eq!(requests.try_recv().expect("start"), "/files/drop/start");
         assert_eq!(
             requests.try_recv().expect("upload"),
             "/files/upload?name=a.txt"
         );
         assert_eq!(requests.try_recv().expect("finish"), "/files/drop");
         t.upload(vec![sub.clone()], Some((3, 4)));
-        until(|| completed.len() == 2).await;
+        until(|| completed.len() == 3).await;
         assert!(
             matches!(t.current(None).map(|n| n.phase), Some(Phase::Done(s, None)) if s == "Saved “a.txt” in “Inbox”.")
         );

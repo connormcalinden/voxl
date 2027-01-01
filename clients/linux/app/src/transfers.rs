@@ -305,6 +305,8 @@ impl Transfers {
                 async move {
                     tokio::select! {
                         id = client.start_drop(x, y) => id,
+                        // Bound the whole reservation, including DNS and TLS.
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => None,
                         _ = stop.changed() => None,
                     }
                 },
