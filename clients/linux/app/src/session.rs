@@ -282,10 +282,19 @@ impl Session {
         }
     }
 
-    pub fn wait_for_password(&self, machine: Machine) {
+    /// An edit can start another read for the same tab before this one completes.
+    pub fn wait_for_password(&self, machine: Machine) -> u64 {
+        let generation = self.generation.get() + 1;
+        self.generation.set(generation);
         *self.machine.borrow_mut() = machine;
         self.enter(ConnectionState::Connecting);
+        generation
     }
+
+    pub fn waiting_for_password(&self, generation: u64) -> bool {
+        self.generation.get() == generation && !self.is_started()
+    }
+
     pub fn password_failed(&self, why: String) {
         self.enter(ConnectionState::PasswordUnavailable(why));
     }

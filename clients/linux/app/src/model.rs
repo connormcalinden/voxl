@@ -36,11 +36,20 @@ pub struct AppModel {
     showing_files: Cell<bool>,
 }
 
+async fn wallet<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, SecretError> + Send + 'static,
+) -> Result<T, SecretError> {
+    gio::spawn_blocking(operation)
+        .await
+        .unwrap_or_else(|_| Err(SecretError("The desktop wallet stopped responding.".into())))
+}
+
 impl AppModel {
     pub fn new(store: MachineStore, secrets: Arc<dyn SecretStore>) -> Rc<Self> {
         let mut library = store.load();
-        let known: Vec<_> = library.machines.iter().map(|m| m.id).collect();
-        library.tabs.retain(|t| known.contains(t));
+        let mut known: std::collections::HashSet<_> =
+            library.machines.iter().map(|m| m.id).collect();
+        library.tabs.retain(|t| known.remove(t));
         if library.selected.is_some_and(|s| !library.tabs.contains(&s)) {
             library.selected = library.tabs.first().copied();
         }
@@ -206,10 +215,7 @@ impl AppModel {
         glib::spawn_future_local(async move {
             if let Some(p) = password.clone() {
                 let (secrets, id) = (model.secrets.clone(), machine.id);
-                if let Err(e) = gio::spawn_blocking(move || secrets.set_password(&p, id))
-                    .await
-                    .expect("secret store")
-                {
+                if let Err(e) = wallet(move || secrets.set_password(&p, id)).await {
                     return done(Err(e));
                 }
             }
@@ -228,10 +234,7 @@ impl AppModel {
         let model = self.clone();
         glib::spawn_future_local(async move {
             let secrets = model.secrets.clone();
-            if let Err(e) = gio::spawn_blocking(move || secrets.set_password("", id))
-                .await
-                .expect("secret store")
-            {
+            if let Err(e) = wallet(move || secrets.set_password("", id)).await {
                 return done(Err(e));
             }
             model.close(id);
@@ -297,18 +300,24 @@ impl AppModel {
     /// Reads the password off the main thread, then connects. Not without one if it can't be read.
     fn load_password(self: &Rc<Self>, session: &Rc<Session>) {
         let id = session.id;
-        if let Some(m) = self.machine(id) {
-            session.wait_for_password(m);
-        }
-        let (model, session, secrets) = (self.clone(), session.clone(), self.secrets.clone());
+        let Some(machine) = self.machine(id) else {
+            return;
+        };
+        let generation = session.wait_for_password(machine);
+        // A locked wallet may stay that way long after the tab or app closes.
+        let (model, session) = (Rc::downgrade(self), Rc::downgrade(session));
+        let secrets = self.secrets.clone();
         glib::spawn_future_local(async move {
-            let password = gio::spawn_blocking(move || secrets.password(id))
-                .await
-                .expect("secret store");
-            // Unless the tab was closed, or a new password was saved, in the meantime.
-            let same = model.session(id).is_some_and(|s| Rc::ptr_eq(&s, &session));
-            let (true, false, Some(machine)) = (same, session.is_started(), model.machine(id))
-            else {
+            let password = wallet(move || secrets.password(id)).await;
+            let (Some(model), Some(session)) = (model.upgrade(), session.upgrade()) else {
+                return;
+            };
+            if !session.waiting_for_password(generation)
+                || !model.session(id).is_some_and(|s| Rc::ptr_eq(&s, &session))
+            {
+                return;
+            }
+            let Some(machine) = model.machine(id) else {
                 return;
             };
             match password {
@@ -323,5 +332,84 @@ impl AppModel {
             log::error!("couldn't save the machine list: {e}");
         }
         self.changed.emit(&ModelChange::Library);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use voxl_client_core::connection::ConnectionState;
+
+    struct Locked(async_channel::Sender<async_channel::Sender<SecretError>>);
+
+    impl SecretStore for Locked {
+        fn password(&self, _: Uuid) -> Result<Option<String>, SecretError> {
+            let (answer, wait) = async_channel::bounded(1);
+            self.0.send_blocking(answer).unwrap();
+            Err(wait.recv_blocking().unwrap())
+        }
+        fn set_password(&self, _: &str, _: Uuid) -> Result<(), SecretError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ./test-desktop.sh"]
+    fn a_locked_wallet_cannot_keep_a_closed_tab_alive_or_answer_a_newer_read() {
+        let root = std::env::var("VOXL_TEST_ROOT").expect("private desktop");
+        assert_eq!(std::env::var("HOME").as_deref(), Ok(root.as_str()));
+        adw::init().unwrap();
+        let (send, reads) = async_channel::unbounded();
+        let store = MachineStore::new(crate::settings::directory());
+        let mut library = Library::default();
+        let id = Uuid::new_v4();
+        library.machines.push(Machine {
+            id,
+            name: "Test".into(),
+            url: "http://127.0.0.1:1".parse().unwrap(),
+            certificate: None,
+            os: None,
+        });
+        library.tabs = vec![id, Uuid::new_v4(), id];
+        store.save(&library).unwrap();
+        let model = AppModel::new(store, Arc::new(Locked(send)));
+        let context = glib::MainContext::default();
+        context
+            .block_on(glib::future_with_timeout(Duration::from_secs(5), async {
+                model.restore();
+                assert_eq!(model.tab_order(), [id]);
+                let closed = Rc::downgrade(&model.selected().unwrap());
+                let first = reads.recv().await.unwrap();
+                model.close(id);
+                assert!(closed.upgrade().is_none());
+                model.select(id);
+                let second = reads.recv().await.unwrap();
+                let current = model.selected().unwrap();
+                model.load_password(&current);
+                let third = reads.recv().await.unwrap();
+                third.try_send(SecretError("latest".into())).unwrap();
+                while current.state() == ConnectionState::Connecting {
+                    glib::timeout_future(Duration::from_millis(5)).await;
+                }
+                first.try_send(SecretError("closed".into())).unwrap();
+                second.try_send(SecretError("superseded".into())).unwrap();
+                while !first.is_closed() || !second.is_closed() {
+                    glib::timeout_future(Duration::from_millis(5)).await;
+                }
+                glib::timeout_future(Duration::from_millis(20)).await;
+                assert_eq!(
+                    current.state(),
+                    ConnectionState::PasswordUnavailable("latest".into())
+                );
+                assert!(!current.is_started());
+                current.retry();
+                let retry = reads.recv().await.unwrap();
+                current.stop();
+                retry.try_send(SecretError("after stop".into())).unwrap();
+                glib::timeout_future(Duration::from_millis(20)).await;
+                assert!(!current.state().needs_user());
+            }))
+            .unwrap();
     }
 }
