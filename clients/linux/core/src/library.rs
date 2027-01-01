@@ -3,7 +3,8 @@
 use crate::secrets::{SecretError, SecretStore};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use rustix::fs::{Mode, OFlags};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -162,30 +163,76 @@ impl MachineStore {
         self.directory.join("machines.json.backup")
     }
 
+    fn read(path: &Path) -> Option<Library> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(Self::LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > Self::LIMIT {
+            return None;
+        }
+        let library: Library = serde_json::from_slice(&bytes).ok()?;
+        Self::valid(&library).then_some(library)
+    }
+
+    const LIMIT: u64 = 16 << 20;
+
+    fn valid(library: &Library) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        library.machines.iter().all(|m| {
+            ids.insert(m.id)
+                && matches!(m.url.scheme(), "http" | "https")
+                && m.url.has_host()
+                && m.url.username().is_empty()
+                && m.url.password().is_none()
+                && m.url.query().is_none()
+                && m.url.fragment().is_none()
+                && m.url.path() == "/"
+                && (m.certificate.is_none() || m.url.scheme() == "https")
+        })
+    }
+
     /// The saved library, the backup if that can't be read, or an empty one.
     pub fn load(&self) -> Library {
         [self.file(), self.backup()]
             .into_iter()
-            .find_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+            .find_map(|path| Self::read(&path))
             .unwrap_or_default()
     }
 
     pub fn save(&self, library: &Library) -> io::Result<()> {
+        if !Self::valid(library) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.directory)?;
-        fs::set_permissions(&self.directory, Permissions::from_mode(0o700))?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir = File::from(rustix::fs::open(&self.directory, flags, Mode::empty())?);
+        dir.set_permissions(Permissions::from_mode(0o700))?;
         let data = serde_json::to_vec_pretty(library)?;
+        if data.len() as u64 > Self::LIMIT {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         let file = self.file();
         // Keep the last good backup if we're recovering from a damaged file.
-        if let Ok(old) = fs::read(&file)
-            && serde_json::from_slice::<Library>(&old).is_ok()
-        {
-            self.replace(&self.backup(), &old)?;
+        if let Some(mut old) = Self::read(&file).or_else(|| Self::read(&self.backup())) {
+            // The secret store has only today's password for each id. Never restore
+            // an earlier destination or certificate alongside it.
+            for saved in &mut old.machines {
+                if let Some(current) = library.machine(saved.id) {
+                    saved.url = current.url.clone();
+                    saved.certificate = current.certificate.clone();
+                }
+            }
+            self.replace(&self.backup(), &serde_json::to_vec_pretty(&old)?)?;
         }
         self.replace(&file, &data)?;
-        File::open(&self.directory)?.sync_all()
+        dir.sync_all()
     }
 
     fn replace(&self, path: &Path, data: &[u8]) -> io::Result<()> {
@@ -407,5 +454,33 @@ mod tests {
         assert!(l.save(moved, Some("other"), &Locked).is_err());
         assert!(l.remove(ids[0], &Locked).is_err());
         assert_eq!(l, before);
+    }
+
+    #[test]
+    fn backup_never_pairs_a_current_password_with_an_old_address_or_pin() -> io::Result<()> {
+        let dir = tempdir()?;
+        let store = MachineStore::new(dir.path().join("client"));
+        let (mut current, _) = library(0);
+        store.save(&current)?;
+        current.machines[0].url = Url::parse("https://replacement").unwrap();
+        current.machines[1].certificate = Some("NEW".into());
+        store.save(&current)?;
+        fs::write(store.file(), "{")?;
+        assert_eq!(store.load(), current);
+        Ok(())
+    }
+
+    #[test]
+    fn machine_store_does_not_follow_links_or_save_sign_in_links() -> io::Result<()> {
+        let home = tempdir()?;
+        let store = MachineStore::new(home.path().to_owned());
+        let (mut current, _) = library(0);
+        let other = home.path().join("other");
+        fs::write(&other, serde_json::to_vec(&current)?)?;
+        std::os::unix::fs::symlink(&other, store.file())?;
+        assert_eq!(store.load(), Library::default());
+        current.machines[0].url.set_query(Some("token=synthetic"));
+        assert!(store.save(&current).is_err());
+        Ok(())
     }
 }

@@ -150,6 +150,7 @@ async fn open(
 ) -> Result<(Stream, Option<String>), Error> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid machine address");
     if !matches!(url.scheme(), "http" | "https")
+        || (url.scheme() == "http" && pinned.is_some())
         || !url.username().is_empty()
         || url.password().is_some()
     {
@@ -160,6 +161,10 @@ async fn open(
     let tcp = timeout(Duration::from_secs(8), TcpStream::connect((host, port)))
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    // The form skips the plain HTTP warning for localhost. Check the actual peer too.
+    if host == "localhost" && !tcp.peer_addr()?.ip().is_loopback() {
+        return Err(invalid().into());
+    }
     tcp.set_nodelay(true)?;
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(5))
@@ -273,6 +278,14 @@ mod tests {
         assert_eq!(found.as_ref(), Some(&hash));
         let _accepted = connect(&url, Some(&hash)).await.expect("matching certificate");
         server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pin_cannot_be_ignored_on_plain_http() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}", listener.local_addr()?)).expect("URL");
+        assert!(connect(&url, Some("OLD")).await.is_err());
         Ok(())
     }
 }

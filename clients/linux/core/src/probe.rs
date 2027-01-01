@@ -59,6 +59,9 @@ pub(crate) async fn diagnose(machine: &Machine, password: &str) -> Option<Connec
     match get(&machine.url, request).await {
         Ok(reply) if reply.status == 200 => None,
         Ok(reply) if reply.status == 401 => Some(ConnectionState::WrongPassword),
+        Ok(reply) if reply.status == 403 && !password.is_empty() && reply.body.contains(password) => {
+            Some(ConnectionState::Refused("The machine refused the connection.".into()))
+        }
         result => Some(failure(result)),
     }
 }
@@ -69,7 +72,8 @@ fn failure(result: Result<Reply, trust::Error>) -> ConnectionState {
         Err(trust::Error::UnknownCertificate(hash)) => UnknownCertificate(hash),
         Err(trust::Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionRefused => NotRunning,
         Err(_) => Unreachable,
-        Ok(reply) if reply.status == 403 => Refused(reply.body),
+        Ok(reply) if reply.status == 403 => Refused(reply.body
+            .replace(|c: char| c.is_control() || crate::names::is_format(c), " ")),
         Ok(_) => NotRunning,
     }
 }
@@ -261,6 +265,14 @@ mod tests {
         assert_eq!(problem(&secure).await, Some(ConnectionState::UnknownCertificate(hash)));
         assert_public(&task.await??);
         assert_public(&request.await??);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refusal_does_not_repeat_a_password() -> io::Result<()> {
+        let (machine, _) = server("403 Forbidden\r\n\r\nBearer synthetic").await?;
+        let problem = diagnose(&machine, "synthetic").await;
+        assert!(!format!("{problem:?}").contains("synthetic"));
         Ok(())
     }
 }
