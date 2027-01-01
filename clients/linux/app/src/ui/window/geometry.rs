@@ -23,10 +23,14 @@ fn initial((w, h): (u32, u32)) -> (i32, i32) {
     )
 }
 
-pub(super) fn restore(win: &adw::ApplicationWindow, session: Option<Rc<Session>>, main: bool) {
-    let saved = main
-        .then(|| fs::read(settings::directory().join("window.json")).ok())
-        .flatten()
+pub(super) fn restore(win: &adw::ApplicationWindow, own: Option<&Rc<Session>>) -> bool {
+    if let Some(session) = own {
+        let (w, h) = initial(session.desktop());
+        win.set_default_size(w, h);
+        return false;
+    }
+    let saved = fs::read(settings::directory().join("window.json"))
+        .ok()
         .and_then(|data| serde_json::from_slice::<Size>(&data).ok())
         .filter(|s| (640..=32768).contains(&s.width) && (400..=32768).contains(&s.height));
     if let Some(size) = saved {
@@ -34,10 +38,26 @@ pub(super) fn restore(win: &adw::ApplicationWindow, session: Option<Rc<Session>>
         if size.maximized {
             win.maximize();
         }
+        false
     } else {
-        let (w, h) = initial(session.map_or((16, 10), |s| s.desktop()));
+        let (w, h) = initial((16, 10));
         win.set_default_size(w, h);
+        true
     }
+}
+
+/// Only the first hello can refine the initial guess, and only if neither
+/// the user nor the compositor chose a different size in the meantime.
+pub(super) fn fit(win: &adw::ApplicationWindow, desktop: (u32, u32)) {
+    if win.default_size() != initial((16, 10))
+        || win.is_fullscreen()
+        || win.is_maximized()
+        || toplevel(win).is_some_and(|s| s.state().contains(gdk::ToplevelState::TILED))
+    {
+        return;
+    }
+    let (w, h) = initial(desktop);
+    win.set_default_size(w, h);
 }
 
 pub(super) fn save(win: &adw::ApplicationWindow) {
@@ -48,9 +68,17 @@ pub(super) fn save(win: &adw::ApplicationWindow) {
         maximized: win.is_maximized(),
     };
     let dir = settings::directory();
-    if let Err(error) = fs::create_dir_all(&dir)
-        .and_then(|_| fs::write(dir.join("window.json"), serde_json::to_vec(&size)?))
-    {
+    let write = || -> Result<(), Box<dyn std::error::Error>> {
+        fs::create_dir_all(&dir)?;
+        glib::file_set_contents_full(
+            dir.join("window.json"),
+            &serde_json::to_vec(&size)?,
+            glib::FileSetContentsFlags::CONSISTENT,
+            0o600,
+        )?;
+        Ok(())
+    };
+    if let Err(error) = write() {
         log::warn!("Couldn’t save the window size: {error}");
     }
 }

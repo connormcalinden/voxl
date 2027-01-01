@@ -4,6 +4,8 @@
 mod actions;
 mod geometry;
 mod reveal;
+#[cfg(test)]
+mod tests;
 
 use super::{editor, files_panel, machine_view, overview, switcher, tabs};
 use crate::{
@@ -16,7 +18,11 @@ use crate::{
 };
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 use uuid::Uuid;
 use voxl_client_core::library::MachineStore;
 
@@ -57,21 +63,7 @@ pub fn activate(app: &adw::Application) {
         return;
     }
     let model = AppModel::new(MachineStore::new(settings::directory()), secrets::open());
-    model.restore();
-    let main = Window::new(app, &model, None);
-    let windows = Rc::new(Windows {
-        main,
-        own: RefCell::default(),
-        files: files_panel::panel(&model),
-        tray: Tray::new(app, &model),
-        model,
-    });
-    windows.place_files(&windows.main);
-    windows.install(app);
-    windows.main.attach(&windows);
-    windows.observe();
-    windows.changed(&ModelChange::Library);
-    windows.main.present();
+    let windows = Windows::open(app, model);
     app.connect_shutdown(move |_| windows.shutdown());
 }
 
@@ -84,6 +76,25 @@ struct Windows {
 }
 
 impl Windows {
+    fn open(app: &adw::Application, model: Rc<AppModel>) -> Rc<Self> {
+        model.restore();
+        let main = Window::new(app, &model, None);
+        let windows = Rc::new(Windows {
+            main,
+            own: RefCell::default(),
+            files: files_panel::panel(&model),
+            tray: Tray::new(app, &model),
+            model,
+        });
+        windows.place_files(&windows.main);
+        windows.install(app);
+        windows.main.attach(&windows);
+        windows.observe();
+        windows.changed(&ModelChange::Library);
+        windows.main.present();
+        windows
+    }
+
     // One panel and its folder history follow the front window. The panel uses
     // its root to find the right machine when it maps.
     fn place_files(&self, window: &Window) {
@@ -142,7 +153,11 @@ impl Windows {
             ModelChange::Session(id) => {
                 if let Some(window) = self.own.borrow().get(id) {
                     window.refresh_commands(&self.model);
-                } else if self.model.selected().is_some_and(|s| s.id == *id) {
+                } else if let Some(session) = self.model.selected().filter(|s| s.id == *id) {
+                    if self.main.fit_first.get() && session.hello().is_some() {
+                        self.main.fit_first.set(false);
+                        geometry::fit(&self.main.win, session.desktop());
+                    }
                     self.main.refresh_commands(&self.model);
                 }
                 return;
@@ -227,7 +242,9 @@ impl Windows {
     }
 
     fn shutdown(&self) {
-        geometry::save(&self.main.win);
+        if self.main.win.is_visible() {
+            geometry::save(&self.main.win);
+        }
         self.model.microphone.stop();
         for s in self.model.tabs().into_iter().chain(self.model.expanded()) {
             s.set_visible(false);
@@ -247,6 +264,7 @@ struct Window {
     bar: Rc<reveal::Bar>,
     tab_menu: gio::Menu,
     row: gtk::Box,
+    fit_first: Cell<bool>,
 }
 
 impl Window {
@@ -296,11 +314,7 @@ impl Window {
             toolbar.set_content(Some(&content));
             Some(switcher)
         };
-        geometry::restore(
-            &win,
-            own.cloned().or_else(|| model.selected()),
-            own.is_none(),
-        );
+        let fit_first = Cell::new(geometry::restore(&win, own));
         let bar = reveal::Bar::attach(&win, &toolbar, &menu, switcher.as_ref());
         Rc::new(Self {
             win,
@@ -309,6 +323,7 @@ impl Window {
             bar,
             tab_menu,
             row,
+            fit_first,
         })
     }
 

@@ -1,0 +1,98 @@
+//! Run the test binary under test-desktop.sh with --ignored ui::window.
+use super::*;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use voxl_client_core::{
+    library::{Library, Machine},
+    secrets::{SecretError, SecretStore},
+};
+
+struct Locked;
+
+impl SecretStore for Locked {
+    fn password(&self, _: Uuid) -> Result<Option<String>, SecretError> {
+        // No connections in this test.
+        Err(SecretError("Locked".into()))
+    }
+    fn set_password(&self, _: &str, _: Uuid) -> Result<(), SecretError> {
+        unreachable!()
+    }
+}
+
+fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+#[ignore = "requires a private desktop and D-Bus session"]
+fn selection_visibility_and_window_moves() {
+    let root = std::env::var("VOXL_TEST_ROOT").expect("run under test-desktop.sh");
+    assert_eq!(std::env::var("HOME").as_deref(), Ok(root.as_str()));
+    adw::init().expect("private display");
+    let app = adw::Application::builder()
+        .application_id(crate::APP_ID)
+        .build();
+    app.register(gio::Cancellable::NONE).expect("private bus");
+    let store = MachineStore::new(settings::directory());
+    let mut library = Library::default();
+    for name in ["One", "Two"] {
+        let id = Uuid::new_v4();
+        library.tabs.push(id);
+        library.machines.push(Machine {
+            id,
+            name: name.into(),
+            url: "http://127.0.0.1:1".parse().unwrap(),
+            certificate: None,
+            os: None,
+        });
+    }
+    library.selected = Some(library.tabs[0]);
+    store.save(&library).expect("test machines");
+    let model = AppModel::new(store, Arc::new(Locked));
+    let windows = Windows::open(&app, model.clone());
+    let main = &windows.main.win;
+    let tabs = model.tabs();
+    let (one, two) = (&tabs[0], &tabs[1]);
+    wait_for("main window", || main.is_active() && one.is_visible());
+    assert!(!two.is_visible());
+    assert!(!main.is_action_enabled("tab-3"));
+    assert!(!main.is_action_enabled("microphone"));
+    for (action, _) in SHORTCUTS {
+        assert!(!app.accels_for_action(action).is_empty(), "{action}");
+    }
+    WidgetExt::activate_action(main, "win.tab-2", None).unwrap();
+    assert_eq!(main.title().as_deref(), Some("Two"));
+    assert!(!one.is_visible() && two.is_visible());
+    app.activate_action("overview", None);
+    assert!(model.is_showing_all());
+    assert!(!main.is_action_enabled("expand"));
+    assert!(!two.is_visible());
+    app.activate_action("show-machine", Some(&two.id.to_string().to_variant()));
+    assert!(two.is_visible());
+    WidgetExt::activate_action(main, "win.expand", None).unwrap();
+    let own = windows.own.borrow()[&two.id].clone();
+    wait_for("full screen", || {
+        own.win.is_fullscreen() && two.is_visible()
+    });
+    assert!(two.view.widget().is_ancestor(&own.win));
+    assert!(!own.win.is_action_enabled("switcher"));
+    own.win.close();
+    wait_for("return to tab", || main.is_active() && two.is_visible());
+    assert!(windows.own.borrow().is_empty());
+    assert!(Rc::ptr_eq(&model.selected().unwrap(), two));
+    assert!(two.view.widget().is_ancestor(main));
+    main.set_visible(false);
+    assert!(!one.is_visible() && !two.is_visible());
+    activate(&app);
+    wait_for("second launch", || two.is_visible());
+    assert!(Rc::ptr_eq(&model.selected().unwrap(), two));
+    windows.shutdown();
+    assert!(!two.is_visible());
+}
