@@ -165,3 +165,30 @@ fn failed_start_and_unplugging_the_last_device() {
         );
     });
 }
+
+#[test]
+fn sleep_cancels_pending_and_running_capture_and_wake_never_restarts_it() {
+    use glib::variant::ToVariant;
+
+    check(|mic, changes| {
+        let id = Uuid::new_v4();
+        let machine = Machine::default();
+        let pending = turn_on(mic, id, &machine);
+        mic.prepare_for_sleep(&(true,).to_variant());
+        assert!(pending.is_closed());
+        assert!(changes.borrow().is_empty());
+
+        let running = turn_on(mic, id, &machine);
+        running.try_send(Ok(Bytes::from_static(b"sound"))).unwrap();
+        drain();
+        mic.prepare_for_sleep(&(false,).to_variant());
+        assert_eq!(mic.user(), Some(id));
+        mic.prepare_for_sleep(&(true,).to_variant());
+        assert!(running.is_closed());
+        mic.prepare_for_sleep(&(false,).to_variant());
+        drain();
+        assert_eq!(mic.user(), None);
+        assert_eq!(&*changes.borrow(), &[On, Off(None)]);
+        assert_eq!(&*machine.0.borrow(), &["mi,1", "sound", "mi,0"]);
+    });
+}

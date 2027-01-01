@@ -94,16 +94,20 @@ impl Microphone {
                 None,
                 gio::DBusSignalFlags::NONE,
                 move |signal| {
-                    if signal.parameters.get::<(bool,)>() == Some((true,))
-                        && let Some(mic) = weak.upgrade()
-                    {
-                        mic.stop();
+                    if let Some(mic) = weak.upgrade() {
+                        mic.prepare_for_sleep(signal.parameters);
                     }
                 },
             );
             *mic.sleep.borrow_mut() = Some(subscription);
         });
         mic
+    }
+
+    fn prepare_for_sleep(&self, parameters: &glib::Variant) {
+        if parameters.get::<(bool,)>() == Some((true,)) {
+            self.stop();
+        }
     }
 
     /// The machine it's on for, from the moment the user asked.
@@ -147,7 +151,10 @@ impl Microphone {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             loop {
-                let packet = packets.recv().await;
+                let packet = packets
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err("The microphone stopped working.".into()));
                 let Some(mic) = weak.upgrade() else { return };
                 // Even for the same tab, the old device may still have sound on its way.
                 let mut active = mic.active.borrow_mut();
@@ -157,29 +164,24 @@ impl Microphone {
                 else {
                     return;
                 };
-                match packet {
-                    Ok(Ok(packet)) => {
-                        let first = !a.on;
-                        if first {
-                            a.output.enable(true);
-                            a.on = true;
-                        }
-                        a.output.packet(packet);
-                        drop(active);
-                        if first {
-                            mic.changed.emit(&MicrophoneChange::On);
-                        }
-                    }
-                    problem => {
+                let packet = match packet {
+                    Ok(packet) => packet,
+                    Err(reason) => {
                         drop(active);
                         mic.stop();
-                        let reason = match problem {
-                            Ok(Err(reason)) => reason,
-                            _ => "The microphone stopped working.".into(),
-                        };
                         mic.changed.emit(&MicrophoneChange::Problem(reason));
                         return;
                     }
+                };
+                let first = !a.on;
+                if first {
+                    a.output.enable(true);
+                    a.on = true;
+                }
+                a.output.packet(packet);
+                drop(active);
+                if first {
+                    mic.changed.emit(&MicrophoneChange::On);
                 }
             }
         });

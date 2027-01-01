@@ -87,13 +87,14 @@ fn run(tx: Sender<Packet>, stop: pw::channel::Receiver<()>) -> Result<(), String
 
     // No target or DONT_RECONNECT: the session manager moves this stream as
     // the default source changes. PipeWire mixes down and resamples for us.
+    // The Communication role can lower other apps' volume during capture.
     let stream = StreamBox::new(
         &core,
         "voxl microphone",
         properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Communication",
+            *pw::keys::MEDIA_ROLE => "Music",
             *pw::keys::NODE_NAME => "voxl.microphone",
             *pw::keys::NODE_LATENCY => "480/48000",
         },
@@ -118,22 +119,7 @@ fn run(tx: Sender<Packet>, stop: pw::channel::Receiver<()>) -> Result<(), String
             let size = chunk.size() as usize;
             let silent = chunk.as_raw().flags != 0;
             let Some(bytes) = data.data() else { return };
-            let (pcm, _) = bytes.as_chunks::<4>();
-            if pcm.is_empty() {
-                return;
-            }
-            let start = (offset / 4) % pcm.len();
-            let samples = pcm[start..]
-                .iter()
-                .chain(&pcm[..start])
-                .take(size / 4)
-                .map(|&sample| {
-                    if silent {
-                        0.
-                    } else {
-                        f32::from_le_bytes(sample)
-                    }
-                });
+            let samples = samples(bytes, offset, size, silent);
             let result = encoder.encode(samples, |packet| {
                 received.set(Instant::now());
                 let _ = packets.force_send(Ok(packet));
@@ -174,9 +160,29 @@ fn run(tx: Sender<Packet>, stop: pw::channel::Receiver<()>) -> Result<(), String
         let Some(wait) = Duration::from_millis(1800).checked_sub(last.get().elapsed()) else {
             return Err(NO_INPUT.into());
         };
-        main.loop_().iterate(pw::loop_::Timeout::Finite(wait));
+        let result = main.loop_().iterate(pw::loop_::Timeout::Finite(wait));
+        if result < 0 && result != -libc::EINTR {
+            return Err(failed("Lost the connection to PipeWire."));
+        }
     }
     Ok(())
+}
+
+/// The valid region can wrap. An empty or corrupt chunk may still hold old sound.
+fn samples(bytes: &[u8], offset: usize, size: usize, silent: bool) -> impl Iterator<Item = f32> {
+    let (pcm, _) = bytes.as_chunks::<4>();
+    let start = (offset / 4) % pcm.len().max(1);
+    pcm[start..]
+        .iter()
+        .chain(&pcm[..start])
+        .take(size / 4)
+        .map(move |&sample| {
+            if silent {
+                0.
+            } else {
+                f32::from_le_bytes(sample)
+            }
+        })
 }
 
 fn format() -> Result<Vec<u8>, String> {
@@ -237,6 +243,15 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_reads_only_the_current_chunk_and_respects_silence() {
+        let bytes = [1f32, 2., 3., 4.].map(f32::to_le_bytes).concat();
+        assert!(samples(&bytes, 12, 8, false).eq([4., 1.]));
+        assert!(samples(&bytes, 20, 8, true).eq([0., 0.]));
+        assert!(samples(&bytes, 0, usize::MAX, false).eq([1., 2., 3., 4.]));
+        assert!(samples(&[], 0, 4, false).next().is_none());
+    }
 
     #[test]
     fn a_second_of_tone_in_uneven_buffers_round_trips_in_fifty_packets() -> Result<(), opus::Error>
