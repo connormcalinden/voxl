@@ -1,5 +1,6 @@
 //! Mouse, scrolling and keyboard for one machine. Mirrors the input side of StreamView.swift.
 
+mod keyboard;
 mod pointer;
 
 use crate::session::{Session, SessionChange};
@@ -16,6 +17,7 @@ pub struct Input {
     keyboard_released: Cell<bool>,
     held: RefCell<HeldInput>,
     pointer: pointer::Pointer,
+    keyboard: keyboard::Keyboard,
     inhibited: glib::WeakRef<gdk::Toplevel>,
 }
 
@@ -25,6 +27,7 @@ impl Input {
         let _ = self.session.set(weak.clone());
         let widget = session.view.widget();
         pointer::Pointer::attach(session);
+        self.keyboard.attach(session);
         let focus = weak.clone();
         widget.connect_has_focus_notify(move |_| {
             if let Some(s) = focus.upgrade() {
@@ -83,9 +86,13 @@ impl Input {
         self.is_enabled() && s.is_visible() && s.takes_input() && s.view.widget().is_mapped()
     }
 
+    fn has_keyboard(&self, s: &Session) -> bool {
+        self.accepts(s) && s.view.widget().has_focus() && self.keyboard_enabled()
+    }
+
     fn update(&self, s: &Session) {
         let widget = s.view.widget();
-        if !self.accepts(s) || !widget.has_focus() || !self.keyboard_enabled() {
+        if !self.has_keyboard(s) {
             self.release_all();
             return;
         }
@@ -104,6 +111,7 @@ impl Input {
 
     pub fn release_all(&self) {
         self.pointer.clear();
+        self.keyboard.reset();
         if let Some(command) = self.held.borrow_mut().release_all()
             && let Some(s) = self.session.get().and_then(Weak::upgrade)
         {
