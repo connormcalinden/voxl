@@ -30,10 +30,10 @@ impl Windows {
                     }
                     _ => {
                         main.present();
-                        if name == "add" {
+                        if name == "add" && main.win.visible_dialog().is_none() {
                             windows.model.set_showing_all(false);
                             editor::present(&windows.model, main.win.upcast_ref(), None);
-                        } else if name == "overview" && !windows.model.machines().is_empty() {
+                        } else if name == "overview" && windows.can_show_all() {
                             windows.model.set_showing_all(true);
                         }
                     }
@@ -68,13 +68,13 @@ pub(super) fn menu(own: bool, tabs: &gio::Menu) -> gio::Menu {
     menu.append_section(None, &view);
 
     let window = gio::Menu::new();
+    let go = gio::Menu::new();
     if !own {
-        let go = gio::Menu::new();
         go.append(Some("Show Previous Tab"), Some("win.previous-tab"));
         go.append(Some("Show Next Tab"), Some("win.next-tab"));
-        go.append_section(None, tabs);
-        window.append_submenu(Some("Tabs"), &go);
     }
+    go.append_section(None, tabs);
+    window.append_submenu(Some("Tabs"), &go);
     window.append(
         Some(if own {
             "Put Back as Tab"
@@ -117,15 +117,11 @@ impl Window {
             });
             self.win.add_action(&action);
         }
-        let (this, weak) = (Rc::downgrade(self), Rc::downgrade(windows));
-        self.win.connect_visible_dialog_notify(move |_| {
-            if let (Some(window), Some(windows)) = (this.upgrade(), weak.upgrade()) {
-                window.refresh_commands(&windows.model);
-            }
-        });
     }
 
-    pub(super) fn refresh_commands(&self, model: &AppModel) {
+    pub(super) fn refresh_commands(&self, windows: &Windows) {
+        let model = &windows.model;
+        let visible = self.win.is_visible();
         let free = self.win.visible_dialog().is_none();
         let set = |name: &str, enabled, checked: Option<bool>| {
             let Some(action) = self
@@ -142,18 +138,19 @@ impl Window {
         };
         let main = self.machine.is_none();
         let overview = main && model.is_showing_all();
-        let current = self.session(model).filter(|_| !overview);
+        let current = self.session(model).filter(|_| visible && !overview);
         let session = current.as_deref();
         let count = model.tabs().len();
         for (i, (action, _)) in SHORTCUTS[..9].iter().enumerate() {
             set(&action[4..], i < count, None);
         }
         for name in ["next-tab", "previous-tab"] {
-            set(name, main && count > 1, None);
+            set(name, visible && main && count > 1, None);
         }
         set("switcher", main, None);
-        set("overview", !model.machines().is_empty(), None);
-        for name in ["edit", "reconnect", "remove", "expand", "close-tab"] {
+        set("overview", windows.can_show_all(), None);
+        set("close-tab", visible && !overview, None);
+        for name in ["edit", "reconnect", "remove", "expand"] {
             set(name, session.is_some(), None);
         }
         let mic = model.microphone.user();
@@ -175,29 +172,33 @@ impl Window {
         );
         set(
             "files",
-            !overview
+            visible
+                && !overview
                 && (model.is_showing_files() || session.and_then(Session::file_access).is_some()),
             Some(model.is_showing_files()),
         );
-        set("fullscreen", true, Some(self.win.is_fullscreen()));
+        set("fullscreen", visible, Some(self.win.is_fullscreen()));
         set("tray", true, Some(settings::tray()));
         set("add", true, None);
-        set("about", true, None);
+        set("about", visible, None);
     }
 
     fn perform(&self, windows: &Windows, name: &str) {
         let model = &windows.model;
         let parent = self.win.upcast_ref();
-        let session = self
-            .session(model)
-            .filter(|_| self.machine.is_some() || !model.is_showing_all());
+        let session = self.session(model).filter(|_| {
+            self.win.is_visible() && (self.machine.is_some() || !model.is_showing_all())
+        });
         match name {
             "add" => {
                 model.set_showing_all(false);
-                windows.main.present();
-                editor::present(model, windows.main.win.upcast_ref(), None);
+                self.present();
+                editor::present(model, parent, None);
             }
-            "switcher" => self.bar.open_switcher(),
+            "switcher" => {
+                self.present();
+                self.bar.open_switcher();
+            }
             "overview" => {
                 windows.main.present();
                 model.set_showing_all(!model.is_showing_all());
@@ -206,6 +207,7 @@ impl Window {
                 model.select_offset(if name == "next-tab" { 1 } else { -1 });
                 model.set_showing_all(false);
             }
+            "close-tab" if self.machine.is_some() || model.tabs().len() <= 1 => self.win.close(),
             "files" => model.set_showing_files(!model.is_showing_files()),
             "microphone" => match session {
                 Some(s) => model.microphone.toggle(&s),
@@ -246,19 +248,20 @@ impl Window {
                     "reconnect" => s.retry(),
                     "keyboard" => {
                         s.input.toggle_keyboard();
-                        self.refresh_commands(model);
+                        self.refresh_commands(windows);
                     }
                     "sharpen" => {
                         let on = !settings::sharpening(s.id);
                         settings::set_sharpening(s.id, on);
                         s.view.set_sharpening(on);
-                        self.refresh_commands(model);
+                        self.refresh_commands(windows);
                     }
                     "expand" if self.machine.is_none() => model.expand(s.id),
-                    "close-tab" if self.machine.is_none() && model.tabs().len() > 1 => {
-                        model.close(s.id)
+                    "expand" => {
+                        model.put_back(s.id);
+                        windows.show(s.id);
                     }
-                    "close-tab" | "expand" => self.win.close(),
+                    "close-tab" => model.close(s.id),
                     _ => {}
                 }
             }

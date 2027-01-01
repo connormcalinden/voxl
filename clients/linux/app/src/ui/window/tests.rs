@@ -83,13 +83,31 @@ fn selection_visibility_and_window_moves() {
     });
     assert!(two.view.widget().is_ancestor(&own.win));
     assert!(!own.win.is_action_enabled("switcher"));
+    assert!(own.win.is_action_enabled("tab-1"));
+    assert!(!own.win.is_action_enabled("tab-2"));
+    assert_eq!(own.tab_menu.n_items(), 1);
     own.win.close();
+    wait_for("preserved selection", || {
+        main.is_active() && one.is_visible()
+    });
+    assert!(Rc::ptr_eq(&model.selected().unwrap(), one));
+    assert!(!two.is_visible());
+    assert!(two.view.widget().is_ancestor(main));
+
+    model.expand(two.id);
+    let own = windows.own.borrow()[&two.id].clone();
+    wait_for("expanded again", || own.win.is_active());
+    WidgetExt::activate_action(&own.win, "win.expand", None).unwrap();
     wait_for("return to tab", || main.is_active() && two.is_visible());
     assert!(windows.own.borrow().is_empty());
     assert!(Rc::ptr_eq(&model.selected().unwrap(), two));
     assert!(two.view.widget().is_ancestor(main));
     main.set_visible(false);
     assert!(!one.is_visible() && !two.is_visible());
+    for name in ["next-tab", "previous-tab", "expand", "edit", "close-tab"] {
+        assert!(!main.is_action_enabled(name), "{name}");
+    }
+    assert!(main.is_action_enabled("tab-1") && main.is_action_enabled("overview"));
     activate(&app);
     wait_for("second launch", || two.is_visible());
     assert!(Rc::ptr_eq(&model.selected().unwrap(), two));
@@ -98,6 +116,18 @@ fn selection_visibility_and_window_moves() {
     wait_for("own window", || {
         windows.own.borrow()[&two.id].win.is_active()
     });
+    app.activate_action("add", None);
+    wait_for("editor", || main.visible_dialog().is_some());
+    assert!(!app.is_action_enabled("overview"));
+    assert!(
+        !windows.own.borrow()[&two.id]
+            .win
+            .is_action_enabled("overview")
+    );
+    app.activate_action("add", None);
+    main.visible_dialog().unwrap().force_close();
+    wait_for("editor dismissed", || main.visible_dialog().is_none());
+    assert!(app.is_action_enabled("overview"));
     main.close();
     assert!(!main.is_visible() && !one.is_visible());
     model.close(two.id);

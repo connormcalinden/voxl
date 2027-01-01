@@ -62,6 +62,8 @@ pub fn activate(app: &adw::Application) {
         app.activate_action("show", None);
         return;
     }
+    app.style_manager()
+        .set_color_scheme(adw::ColorScheme::PreferDark);
     let model = AppModel::new(MachineStore::new(settings::directory()), secrets::open());
     let windows = Windows::open(app, model);
     app.connect_shutdown(move |_| windows.shutdown());
@@ -143,8 +145,8 @@ impl Windows {
                 for s in self.model.tabs().into_iter().chain(self.model.expanded()) {
                     s.view.set_sharpening(settings::sharpening(s.id));
                 }
-                self.main.refresh_tabs(&self.model);
                 for window in self.all() {
+                    window.refresh_tabs(&self.model);
                     window.refresh_title(&self.model);
                     window.video(&self.model);
                 }
@@ -152,13 +154,13 @@ impl Windows {
             ModelChange::Overview => self.main.video(&self.model),
             ModelChange::Session(id) => {
                 if let Some(window) = self.own.borrow().get(id) {
-                    window.refresh_commands(&self.model);
+                    window.refresh_commands(self);
                 } else if let Some(session) = self.model.selected().filter(|s| s.id == *id) {
                     if self.main.fit_first.get() && session.hello().is_some() {
                         self.main.fit_first.set(false);
                         geometry::fit(&self.main.win, session.desktop());
                     }
-                    self.main.refresh_commands(&self.model);
+                    self.main.refresh_commands(self);
                 }
                 return;
             }
@@ -173,9 +175,22 @@ impl Windows {
             .collect()
     }
 
+    fn can_show_all(&self) -> bool {
+        self.main.win.visible_dialog().is_none() && !self.model.machines().is_empty()
+    }
+
     fn refresh_commands(&self) {
+        if let Some(action) = self
+            .main
+            .win
+            .application()
+            .and_then(|app| app.lookup_action("overview"))
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(self.can_show_all());
+        }
         for window in self.all() {
-            window.refresh_commands(&self.model);
+            window.refresh_commands(self);
         }
     }
 
@@ -190,7 +205,7 @@ impl Windows {
             .collect();
         // Removing the last expanded machine from its editor can leave a
         // hidden main window with no tray icon to bring it back.
-        let reopen = !old.is_empty()
+        let reopen = old.iter().any(|id| self.model.session(*id).is_none())
             && expanded.is_empty()
             && !self.main.win.is_visible()
             && !self.tray.is_shown();
@@ -233,19 +248,21 @@ impl Windows {
 
     fn close(&self, window: &Window) {
         if let Some(id) = window.machine {
+            // The window manager's Close preserves the main window's selection.
+            // Only the explicit Put Back command selects the returning tab.
             self.model.put_back(id);
-            self.show(id);
         } else {
             geometry::save(&window.win);
             window.win.set_visible(false);
             self.model.set_showing_all(false);
             self.model.set_showing_files(false);
-            if self.own.borrow().is_empty()
-                && !self.tray.is_shown()
-                && let Some(app) = window.win.application()
-            {
-                app.quit();
-            }
+        }
+        if !self.main.win.is_visible()
+            && self.own.borrow().is_empty()
+            && !self.tray.is_shown()
+            && let Some(app) = self.main.win.application()
+        {
+            app.quit();
         }
     }
 
@@ -340,6 +357,9 @@ impl Window {
             if win.is_active()
                 && let (Some(window), Some(windows)) = (this.upgrade(), weak.upgrade())
             {
+                if window.machine.is_some() {
+                    windows.model.set_showing_all(false);
+                }
                 windows.place_files(&window);
             }
         });
@@ -372,12 +392,15 @@ impl Window {
                 surface.connect_state_notify(move |_| update());
             }
         });
-        let (this, model) = (Rc::downgrade(self), Rc::downgrade(&windows.model));
-        self.win.connect_fullscreened_notify(move |_| {
-            if let (Some(window), Some(model)) = (this.upgrade(), model.upgrade()) {
-                window.refresh_commands(&model);
+        let weak = Rc::downgrade(windows);
+        let refresh = move |_: &adw::ApplicationWindow| {
+            if let Some(windows) = weak.upgrade() {
+                windows.refresh_commands();
             }
-        });
+        };
+        self.win.connect_fullscreened_notify(refresh.clone());
+        self.win.connect_visible_notify(refresh.clone());
+        self.win.connect_visible_dialog_notify(refresh);
     }
 
     fn present(&self) {
