@@ -62,6 +62,25 @@ fn selection_visibility_and_window_moves() {
     let (one, two) = (&tabs[0], &tabs[1]);
     wait_for("main window", || main.is_active() && one.is_visible());
     assert!(!two.is_visible());
+    assert_eq!(main.default_size(), (1200, 748));
+    wait_for("initial layout", || windows.main.row.width() > 1000);
+    let start = Instant::now();
+    wait_for("size allocated", || start.elapsed().as_millis() > 250);
+    main.set_default_size(960, 610);
+    wait_for("resized", || main.width() == 960);
+    main.fullscreen();
+    wait_for("main full screen", || main.is_fullscreen());
+    assert!(!windows.main.row.has_css_class("voxl-frame"));
+    main.unfullscreen();
+    wait_for("restored size", || {
+        !main.is_fullscreen() && main.width() == 960
+    });
+    assert!(windows.main.row.has_css_class("voxl-frame"));
+    geometry::save(&windows.main);
+    let restored = adw::ApplicationWindow::new(&app);
+    geometry::restore(&restored, false);
+    assert_eq!(restored.default_size(), (960, 610));
+    restored.destroy();
     assert!(!main.is_action_enabled("tab-3"));
     assert!(!main.is_action_enabled("microphone"));
     for (action, _) in SHORTCUTS {

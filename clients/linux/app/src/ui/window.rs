@@ -81,6 +81,7 @@ impl Windows {
     fn open(app: &adw::Application, model: Rc<AppModel>) -> Rc<Self> {
         model.restore();
         let main = Window::new(app, &model, None);
+        geometry::style(&main.win);
         let windows = Rc::new(Windows {
             main,
             own: RefCell::default(),
@@ -154,17 +155,19 @@ impl Windows {
             ModelChange::Overview => self.main.video(&self.model),
             ModelChange::Session(id) => {
                 if let Some(window) = self.own.borrow().get(id) {
+                    window.fit(&self.model);
                     window.refresh_commands(self);
-                } else if let Some(session) = self.model.selected().filter(|s| s.id == *id) {
-                    if self.main.fit_first.get() && session.hello().is_some() {
-                        self.main.fit_first.set(false);
-                        geometry::fit(&self.main.win, session.desktop());
-                    }
+                } else if self.model.selected().is_some_and(|s| s.id == *id) {
+                    self.main.fit(&self.model);
                     self.main.refresh_commands(self);
                 }
                 return;
             }
-            ModelChange::Files => {}
+            ModelChange::Files => {
+                for window in self.all() {
+                    window.fit(&self.model);
+                }
+            }
         }
         self.refresh_commands();
     }
@@ -231,6 +234,8 @@ impl Windows {
             let window = Window::new(&app, &self.model, Some(&session));
             window.attach(self);
             self.own.borrow_mut().insert(session.id, window.clone());
+            let (width, height) = self.main.win.default_size();
+            window.win.set_default_size(width, height);
             window.win.fullscreen();
             window.present();
         }
@@ -252,7 +257,7 @@ impl Windows {
             // Only the explicit Put Back command selects the returning tab.
             self.model.put_back(id);
         } else {
-            geometry::save(&window.win);
+            geometry::save(window);
             window.win.set_visible(false);
             self.model.set_showing_all(false);
             self.model.set_showing_files(false);
@@ -268,7 +273,7 @@ impl Windows {
 
     fn shutdown(&self) {
         if self.main.win.is_visible() {
-            geometry::save(&self.main.win);
+            geometry::save(&self.main);
         }
         self.model.microphone.stop();
         for s in self.model.tabs().into_iter().chain(self.model.expanded()) {
@@ -288,7 +293,8 @@ struct Window {
     bar: Rc<reveal::Bar>,
     tab_menu: gio::Menu,
     row: gtk::Box,
-    fit_first: Cell<bool>,
+    header: adw::HeaderBar,
+    fitted: Cell<Option<geometry::Fit>>,
 }
 
 impl Window {
@@ -305,7 +311,6 @@ impl Window {
             .tooltip_text("Main Menu")
             .menu_model(&actions::menu(own.is_some(), &tab_menu))
             .build();
-        header.pack_end(&menu);
         toolbar.add_top_bar(&header);
         let win = adw::ApplicationWindow::builder()
             .application(app)
@@ -321,16 +326,27 @@ impl Window {
                 .tooltip_text("Put Back as Tab")
                 .action_name("win.expand")
                 .build();
+            header.set_centering_policy(adw::CenteringPolicy::Strict);
             header.pack_start(&back);
+            header.pack_end(&menu);
             row.append(&machine_view::machine(model, session));
             toolbar.set_content(Some(&row));
             None
         } else {
             let switcher = switcher::button(model);
-            header.pack_start(&switcher);
+            // Reserve the space the switcher actually uses, even when its name
+            // is wider than the window controls on the opposite side.
+            header.set_show_start_title_buttons(false);
+            header.set_show_end_title_buttons(false);
+            let title = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            title.append(&gtk::WindowControls::new(gtk::PackType::Start));
+            title.append(&switcher);
             let tabs = tabs::bar(model);
             tabs.set_hexpand(true);
-            header.set_title_widget(Some(&tabs));
+            title.append(&tabs);
+            title.append(&menu);
+            title.append(&gtk::WindowControls::new(gtk::PackType::End));
+            header.set_title_widget(Some(&title));
             row.append(&machine_view::stack(model));
             let content = gtk::Overlay::new();
             content.set_child(Some(&row));
@@ -338,7 +354,12 @@ impl Window {
             toolbar.set_content(Some(&content));
             Some(switcher)
         };
-        let fit_first = Cell::new(geometry::restore(&win, own));
+        row.add_css_class("voxl-frame");
+        if let Some(content) = row.first_child() {
+            content.add_css_class("voxl-content");
+            content.set_overflow(gtk::Overflow::Hidden);
+        }
+        let fitted = Cell::new(geometry::restore(&win, own.is_some()));
         let bar = reveal::Bar::attach(&win, &toolbar, &menu, switcher.as_ref());
         Rc::new(Self {
             win,
@@ -346,7 +367,8 @@ impl Window {
             bar,
             tab_menu,
             row,
-            fit_first,
+            header,
+            fitted,
         })
     }
 
@@ -387,6 +409,12 @@ impl Window {
             move |_| update()
         });
         self.win.connect_realize(move |win| {
+            if let Some(surface) = win.surface() {
+                let monitor = update.clone();
+                surface.connect_enter_monitor(move |_, _| monitor());
+                let scale = update.clone();
+                surface.connect_scale_notify(move |_| scale());
+            }
             if let Some(surface) = toplevel(win) {
                 let update = update.clone();
                 surface.connect_state_notify(move |_| update());
@@ -398,7 +426,18 @@ impl Window {
                 windows.refresh_commands();
             }
         };
-        self.win.connect_fullscreened_notify(refresh.clone());
+        let weak = Rc::downgrade(self);
+        let changed = refresh.clone();
+        self.win.connect_fullscreened_notify(move |win| {
+            if let Some(window) = weak.upgrade() {
+                if win.is_fullscreen() {
+                    window.row.remove_css_class("voxl-frame");
+                } else {
+                    window.row.add_css_class("voxl-frame");
+                }
+            }
+            changed(win);
+        });
         self.win.connect_visible_notify(refresh.clone());
         self.win.connect_visible_dialog_notify(refresh);
     }
@@ -447,6 +486,7 @@ impl Window {
                 tab.set_visible(visible && !model.is_showing_all() && Some(tab.id) == selected);
             }
         }
+        self.fit(model);
     }
 }
 

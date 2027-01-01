@@ -1,71 +1,144 @@
-//! Give the compositor an initial size. After that the user or a tile owns it.
+//! Request a new size only when the desktop or monitor changes. The compositor
+//! owns interactive resizing, tiling, placement and full screen.
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
+
+const DEFAULT: (i32, i32) = (1200, 748);
+const MARGIN: i32 = 8;
 
 #[derive(Deserialize, Serialize)]
 struct Size {
     width: i32,
     height: i32,
     maximized: bool,
+    #[serde(default)]
+    fitted: Option<Fit>,
 }
 
-fn initial((w, h): (u32, u32)) -> (i32, i32) {
-    let aspect = if w == 0 || h == 0 {
-        1.6
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(super) struct Fit {
+    desktop: (u32, u32),
+    screen: (i32, i32),
+    width: i32,
+    chosen: i32,
+}
+
+pub(super) fn style(win: &adw::ApplicationWindow) {
+    let css = gtk::CssProvider::new();
+    css.load_from_string(&format!(
+        ".voxl-frame {{ background: black; padding: 0 {MARGIN}px {MARGIN}px; }}
+         .voxl-frame > .voxl-content {{ border-radius: 11px; }}"
+    ));
+    gtk::style_context_add_provider_for_display(
+        &WidgetExt::display(win),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    win.connect_destroy(move |win| {
+        gtk::style_context_remove_provider_for_display(&WidgetExt::display(win), &css);
+    });
+}
+
+pub(super) fn restore(win: &adw::ApplicationWindow, own: bool) -> Option<Fit> {
+    let saved = if own {
+        None
     } else {
-        f64::from(w) / f64::from(h)
+        fs::read(settings::directory().join("window.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Size>(&data).ok())
+            .filter(|s| (640..=32768).contains(&s.width) && (400..=32768).contains(&s.height))
     };
-    let width = (800.0 * aspect).round().clamp(640.0, 1200.0);
-    (
-        width as i32,
-        (width / aspect).round().clamp(350.0, 800.0) as i32 + 50,
-    )
-}
-
-pub(super) fn restore(win: &adw::ApplicationWindow, own: Option<&Rc<Session>>) -> bool {
-    if let Some(session) = own {
-        let (w, h) = initial(session.desktop());
-        win.set_default_size(w, h);
-        return false;
-    }
-    let saved = fs::read(settings::directory().join("window.json"))
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Size>(&data).ok())
-        .filter(|s| (640..=32768).contains(&s.width) && (400..=32768).contains(&s.height));
     if let Some(size) = saved {
         win.set_default_size(size.width, size.height);
         if size.maximized {
             win.maximize();
         }
-        false
+        size.fitted
+            .filter(|fit| (640..=32768).contains(&fit.chosen))
     } else {
-        let (w, h) = initial((16, 10));
-        win.set_default_size(w, h);
-        true
+        win.set_default_size(DEFAULT.0, DEFAULT.1);
+        None
     }
 }
 
-/// Only the first hello can refine the initial guess, and only if neither
-/// the user nor the compositor chose a different size in the meantime.
-pub(super) fn fit(win: &adw::ApplicationWindow, desktop: (u32, u32)) {
-    if win.default_size() != initial((16, 10))
-        || win.is_fullscreen()
-        || win.is_maximized()
-        || toplevel(win).is_some_and(|s| s.state().contains(gdk::ToplevelState::TILED))
-    {
-        return;
+fn size(chosen: i32, (w, h): (u32, u32), screen: (i32, i32), header: i32) -> (i32, i32) {
+    let aspect = f64::from(w) / f64::from(h);
+    let width = chosen.min(screen.0).max(640);
+    let rest = header + MARGIN;
+    let available = (screen.1.max(400) - rest).max(1);
+    let height = (f64::from(width - 2 * MARGIN) / aspect).round();
+    if height > f64::from(available) {
+        let narrower = (f64::from(available) * aspect).round() as i32 + 2 * MARGIN;
+        (narrower.max(640), screen.1.max(400))
+    } else {
+        (width, (height as i32 + rest).max(400))
     }
-    let (w, h) = initial(desktop);
-    win.set_default_size(w, h);
 }
 
-pub(super) fn save(win: &adw::ApplicationWindow) {
+impl Window {
+    pub(super) fn fit(&self, model: &AppModel) {
+        let win = &self.win;
+        if !win.is_mapped()
+            || win.is_fullscreen()
+            || win.is_maximized()
+            || model.is_showing_all()
+            || model.is_showing_files()
+            || toplevel(win).is_some_and(|s| {
+                s.state().intersects(
+                    gdk::ToplevelState::TILED
+                        | gdk::ToplevelState::MINIMIZED
+                        | gdk::ToplevelState::SUSPENDED,
+                )
+            })
+        {
+            return;
+        }
+        let Some(session) = self.session(model).filter(|s| s.is_live()) else {
+            return;
+        };
+        let desktop = session.desktop();
+        let Some(monitor) = win
+            .surface()
+            .and_then(|s| s.display().monitor_at_surface(&s))
+        else {
+            return;
+        };
+        let area = monitor.geometry();
+        let screen = (area.width(), area.height());
+        let previous = self.fitted.get();
+        if desktop.0 == 0
+            || desktop.1 == 0
+            || self.header.height() <= 0
+            || previous.is_some_and(|fit| fit.desktop == desktop && fit.screen == screen)
+        {
+            return;
+        }
+        // A tall machine can force a narrower window. Keep the user's width
+        // unless they resized it themselves since the last fit.
+        let current = win.default_size().0;
+        let chosen = previous
+            .filter(|fit| fit.width == current)
+            .map_or(current, |fit| fit.chosen);
+        let (width, height) = size(chosen, desktop, screen, self.header.height());
+        self.fitted.set(Some(Fit {
+            desktop,
+            screen,
+            width,
+            chosen,
+        }));
+        win.set_default_size(width, height);
+    }
+}
+
+pub(super) fn save(window: &Window) {
+    let win = &window.win;
     let (width, height) = win.default_size();
     let size = Size {
         width,
         height,
         maximized: win.is_maximized(),
+        fitted: window.fitted.get(),
     };
     let dir = settings::directory();
     let write = || -> Result<(), Box<dyn std::error::Error>> {
@@ -85,13 +158,15 @@ pub(super) fn save(win: &adw::ApplicationWindow) {
 
 #[cfg(test)]
 mod tests {
-    use super::initial;
+    use super::size;
 
     #[test]
-    fn fits_the_desktop_and_leaves_room_for_the_header() {
-        assert_eq!(initial((1920, 1080)), (1200, 725));
-        assert_eq!(initial((1024, 1024)), (800, 850));
-        assert_eq!(initial((0, 12)), initial((16, 10)));
-        assert_eq!(initial((1, u32::MAX)), (640, 850));
+    fn fit_accounts_for_both_margins_and_the_actual_title_row() {
+        let screen = (1600, 1000);
+        assert_eq!(size(1200, (1920, 1080), screen, 46), (1200, 720));
+        assert_eq!(size(1200, (480, 640), screen, 46), (726, 1000));
+        assert_eq!(size(960, (1024, 1024), screen, 56), (952, 1000));
+        assert_eq!(size(1200, (1, u32::MAX), screen, 46), (640, 1000));
+        assert_eq!(size(1200, (u32::MAX, 1), (800, 600), 46), (800, 400));
     }
 }
