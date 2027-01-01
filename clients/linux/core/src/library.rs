@@ -2,11 +2,11 @@
 
 use crate::secrets::{SecretError, SecretStore};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
+use std::fs::{DirBuilder, File, Permissions};
 use std::io::{self, Read, Write};
-use rustix::fs::{Mode, OFlags};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::PathBuf;
 use url::Url;
 use uuid::Uuid;
 
@@ -155,18 +155,25 @@ impl MachineStore {
     pub fn new(directory: PathBuf) -> Self {
         Self { directory }
     }
-    fn file(&self) -> PathBuf {
-        self.directory.join("machines.json")
+    const FILE: &str = "machines.json";
+    const BACKUP: &str = "machines.json.backup";
+
+    fn open(&self) -> io::Result<File> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir = File::from(fs::open(&self.directory, flags, Mode::empty())?);
+        if dir.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(dir)
     }
 
-    fn backup(&self) -> PathBuf {
-        self.directory.join("machines.json.backup")
-    }
-
-    fn read(path: &Path) -> Option<Library> {
+    fn read(dir: &File, name: &str) -> Option<Library> {
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let file = File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
-        if !file.metadata().ok()?.is_file() {
+        let file = File::from(fs::openat(dir, name, flags, Mode::empty()).ok()?);
+        let info = file.metadata().ok()?;
+        if !info.is_file() || info.uid() != rustix::process::geteuid().as_raw()
+            || info.mode() & 0o022 != 0
+        {
             return None;
         }
         let mut bytes = Vec::new();
@@ -197,9 +204,9 @@ impl MachineStore {
 
     /// The saved library, the backup if that can't be read, or an empty one.
     pub fn load(&self) -> Library {
-        [self.file(), self.backup()]
-            .into_iter()
-            .find_map(|path| Self::read(&path))
+        let Ok(dir) = self.open() else { return Library::default() };
+        Self::read(&dir, Self::FILE)
+            .or_else(|| Self::read(&dir, Self::BACKUP))
             .unwrap_or_default()
     }
 
@@ -211,45 +218,43 @@ impl MachineStore {
             .recursive(true)
             .mode(0o700)
             .create(&self.directory)?;
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let dir = File::from(rustix::fs::open(&self.directory, flags, Mode::empty())?);
+        let dir = self.open()?;
         dir.set_permissions(Permissions::from_mode(0o700))?;
         let data = serde_json::to_vec_pretty(library)?;
         if data.len() as u64 > Self::LIMIT {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        let file = self.file();
         // Keep the last good backup if we're recovering from a damaged file.
-        if let Some(mut old) = Self::read(&file).or_else(|| Self::read(&self.backup())) {
+        if let Some(mut old) = Self::read(&dir, Self::FILE).or_else(|| Self::read(&dir, Self::BACKUP)) {
             // The secret store has only today's password for each id. Never restore
             // an earlier destination or certificate alongside it.
+            let by_id: std::collections::HashMap<_, _> =
+                library.machines.iter().map(|m| (m.id, m)).collect();
             for saved in &mut old.machines {
-                if let Some(current) = library.machine(saved.id) {
+                if let Some(current) = by_id.get(&saved.id) {
                     saved.url = current.url.clone();
                     saved.certificate = current.certificate.clone();
                 }
             }
-            self.replace(&self.backup(), &serde_json::to_vec_pretty(&old)?)?;
+            Self::replace(&dir, Self::BACKUP, &serde_json::to_vec_pretty(&old)?)?;
         }
-        self.replace(&file, &data)?;
+        Self::replace(&dir, Self::FILE, &data)?;
         dir.sync_all()
     }
 
-    fn replace(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        let tmp = self.directory.join(format!(".machines-{}", Uuid::new_v4()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+    fn replace(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
+        let tmp = format!(".machines-{}", Uuid::new_v4());
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let mut file = File::from(fs::openat(dir, &tmp, flags, Mode::RUSR | Mode::WUSR)?);
         let result = (|| {
             file.set_permissions(Permissions::from_mode(0o600))?;
             file.write_all(data)?;
             file.sync_all()?;
-            fs::rename(&tmp, path)
+            fs::renameat(dir, &tmp, dir, name)?;
+            Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(tmp);
+            let _ = fs::unlinkat(dir, tmp, AtFlags::empty());
         }
         result
     }
@@ -259,7 +264,18 @@ impl MachineStore {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecrets;
+    use std::fs;
     use tempfile::tempdir;
+
+    impl MachineStore {
+        fn file(&self) -> PathBuf {
+            self.directory.join(Self::FILE)
+        }
+
+        fn backup(&self) -> PathBuf {
+            self.directory.join(Self::BACKUP)
+        }
+    }
 
     fn library(selected: usize) -> (Library, [Uuid; 4]) {
         let ids = std::array::from_fn(|_| Uuid::new_v4());
@@ -389,7 +405,6 @@ mod tests {
 
     #[test]
     fn private_atomic_replacements() -> io::Result<()> {
-        use std::os::unix::fs::MetadataExt;
         let dir = tempdir()?;
         let store = MachineStore::new(dir.path().join("client"));
         let (mut library, _) = library(0);
@@ -481,6 +496,18 @@ mod tests {
         assert_eq!(store.load(), Library::default());
         current.machines[0].url.set_query(Some("token=synthetic"));
         assert!(store.save(&current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn redirected_store_cannot_supply_a_different_host() -> io::Result<()> {
+        let home = tempdir()?;
+        let real = MachineStore::new(home.path().join("real"));
+        let redirected = MachineStore::new(home.path().join("redirected"));
+        real.save(&library(0).0)?;
+        std::os::unix::fs::symlink(&real.directory, &redirected.directory)?;
+        assert_eq!(redirected.load(), Library::default());
+        assert!(redirected.save(&Library::default()).is_err());
         Ok(())
     }
 }
