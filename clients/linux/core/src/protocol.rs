@@ -285,6 +285,8 @@ pub enum Command {
     ReleaseAll,
     Clipboard(String),
     Microphone(bool),
+    /// The most frames per second this screen can show. Servers that don't know it ignore it.
+    FrameRate(u32),
 }
 
 impl Command {
@@ -304,6 +306,7 @@ impl Command {
             Self::ReleaseAll => "r".into(),
             Self::Clipboard(t) => format!("c,{t}"),
             Self::Microphone(b) => format!("mi,{}", on(b)),
+            Self::FrameRate(n) => format!("fr,{n}"),
         }
     }
 }
@@ -331,7 +334,10 @@ mod tests {
             panic!("not a hello")
         };
         assert_eq!((h.width, h.height), (1280, 800));
-        assert_eq!(h.stripes, [Stripe::from((0, 400)), Stripe::from((400, 400))]);
+        assert_eq!(
+            h.stripes,
+            [Stripe::from((0, 400)), Stripe::from((400, 400))]
+        );
         assert_eq!(h.os.as_deref(), Some("linux"));
         assert!(!h.read_only);
     }
@@ -389,21 +395,36 @@ mod tests {
         }
         for on in [true, false] {
             let text = format!(r#"{{"t":"mic","on":{on}}}"#);
-            assert_eq!(ServerMessage::parse_text(&text), Some(ServerMessage::Microphone(on)));
+            assert_eq!(
+                ServerMessage::parse_text(&text),
+                Some(ServerMessage::Microphone(on))
+            );
         }
     }
 
     #[test]
     fn ping_is_echoed_exactly() {
         for (sent, text) in [
-            (r#"{"t":"ping","s":18446744073709551615}"#, "18446744073709551615"),
-            (r#"{"t":"ping","s":9007199254740993,"rtt":1,"quic":null}"#, "9007199254740993"),
+            (
+                r#"{"t":"ping","s":18446744073709551615}"#,
+                "18446744073709551615",
+            ),
+            (
+                r#"{"t":"ping","s":9007199254740993,"rtt":1,"quic":null}"#,
+                "9007199254740993",
+            ),
             (r#"{"t":"ping","s":"00ff00ff00ff00ff"}"#, "00ff00ff00ff00ff"),
             (r#"{"t":"ping","s":"\u0061\"b"}"#, "a\"b"),
         ] {
-            assert_eq!(ServerMessage::parse_text(sent), Some(ServerMessage::Ping(text.into())));
+            assert_eq!(
+                ServerMessage::parse_text(sent),
+                Some(ServerMessage::Ping(text.into()))
+            );
         }
-        assert_eq!(Command::Pong("9007199254740993".into()).text(), "po,9007199254740993");
+        assert_eq!(
+            Command::Pong("9007199254740993".into()).text(),
+            "po,9007199254740993"
+        );
     }
 
     #[test]
@@ -446,13 +467,38 @@ mod tests {
             (Audio(true), "au,1"),
             (Audio(false), "au,0"),
             (Move { x: 10, y: 20 }, "m,10,20"),
-            (Button { number: 3, down: true }, "b,3,1"),
-            (Scroll { dx: 0.0, dy: -12.34 }, "sp,0.0,-12.3"),
-            (Scroll { dx: -0.01, dy: 12.34 }, "sp,0.0,12.3"),
-            (Key { keysym: 65, down: false }, "k,65,0"),
+            (
+                Button {
+                    number: 3,
+                    down: true,
+                },
+                "b,3,1",
+            ),
+            (
+                Scroll {
+                    dx: 0.0,
+                    dy: -12.34,
+                },
+                "sp,0.0,-12.3",
+            ),
+            (
+                Scroll {
+                    dx: -0.01,
+                    dy: 12.34,
+                },
+                "sp,0.0,12.3",
+            ),
+            (
+                Key {
+                    keysym: 65,
+                    down: false,
+                },
+                "k,65,0",
+            ),
             (Clipboard("hello, 世界\n📝".into()), "c,hello, 世界\n📝"),
             (Microphone(true), "mi,1"),
             (Microphone(false), "mi,0"),
+            (FrameRate(144), "fr,144"),
             (Keyframe, "kf"),
             (ReleaseAll, "r"),
         ] {
@@ -493,8 +539,7 @@ mod tests {
     fn video_header() {
         // Keyframe and paintover, pipeline time 123, stripe 2 of 4, 3 updates.
         let msg = [
-            1, 3, 0xfe, 0xed, 0xbe, 0xef, 0, 0, 0, 123, 2, 4, 3, 0, 4, 0xb0,
-            0, 0, 1, 0x65,
+            1, 3, 0xfe, 0xed, 0xbe, 0xef, 0, 0, 0, 123, 2, 4, 3, 0, 4, 0xb0, 0, 0, 1, 0x65,
         ];
         for data in as_bytes_and_slice(&msg) {
             assert_eq!(
@@ -548,10 +593,13 @@ mod tests {
         for bad in [
             &[0xff][..],
             &[1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], // no parts
-            &[3, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0], // huge cursor
-            &[3, 0, 128, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0], // 4 GiB
+            &[3, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0],  // huge cursor
+            &[3, 0, 128, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0],      // 4 GiB
         ] {
-            assert_eq!(ServerMessage::parse_binary(Bytes::copy_from_slice(bad)), None);
+            assert_eq!(
+                ServerMessage::parse_binary(Bytes::copy_from_slice(bad)),
+                None
+            );
         }
 
         // Reproducible short packets, including unknown tags.

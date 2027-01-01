@@ -85,6 +85,8 @@ pub struct Session {
     connection: RefCell<Option<Connection>>,
     was_live: Cell<bool>,
     visible: Cell<bool>,
+    /// What this connection was told last; 0 for nothing.
+    frame_rate: Cell<u32>,
     previewed: Cell<bool>,
     generation: Cell<u64>,
 }
@@ -107,6 +109,7 @@ impl Session {
             connection: RefCell::default(),
             was_live: Cell::default(),
             visible: Cell::default(),
+            frame_rate: Cell::default(),
             previewed: Cell::default(),
             generation: Cell::default(),
         });
@@ -118,6 +121,15 @@ impl Session {
                 c.presented(stream);
             }
             s.update();
+        });
+        // The window may move to another screen.
+        let weak = Rc::downgrade(&session);
+        glib::timeout_add_seconds_local(5, move || match weak.upgrade() {
+            Some(s) => {
+                s.request_frame_rate();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
         });
         session.input.attach(&session);
         session.clipboard.attach(&session);
@@ -179,6 +191,23 @@ impl Session {
             && self.readiness.borrow().takes_input()
             && self.hello.borrow().as_ref().is_some_and(|h| !h.read_only)
     }
+    /// Asks for as many frames as the screen the picture is on can show.
+    fn request_frame_rate(&self) {
+        use gtk::prelude::*;
+        let widget = self.view.widget();
+        let Some(surface) = widget.native().and_then(|n| n.surface()) else {
+            return;
+        };
+        let Some(monitor) = widget.display().monitor_at_surface(&surface) else {
+            return;
+        };
+        // In thousandths of a hertz, 0 if unknown. 59.94 is a 60.
+        let rate = (monitor.refresh_rate().max(0) as u32).div_ceil(1000);
+        if rate > 0 && self.visible.get() && self.frame_rate.replace(rate) != rate {
+            self.send(Command::FrameRate(rate));
+        }
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible.get()
     }
@@ -277,6 +306,7 @@ impl Session {
             c.set_video(on);
             c.send(Command::Audio(on));
         }
+        self.request_frame_rate();
         self.update();
     }
 
@@ -330,6 +360,8 @@ impl Session {
             }
             Update::Event(Event::State(new)) => self.enter(new),
             Update::Event(Event::Hello(hello)) => {
+                self.frame_rate.set(0);
+                self.request_frame_rate();
                 self.send(Command::Audio(self.visible.get()));
                 self.view.set_desktop(hello.width, hello.height);
                 self.transfers.connected(&hello);
