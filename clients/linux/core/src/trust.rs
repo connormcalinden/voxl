@@ -53,12 +53,9 @@ async fn system_verifier() -> Option<Arc<WebPkiServerVerifier>> {
             tokio::task::spawn_blocking(|| {
                 let mut roots = RootCertStore::empty();
                 roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-                WebPkiServerVerifier::builder_with_provider(
-                    Arc::new(roots),
-                    provider(),
-                )
-                .build()
-                .ok()
+                WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+                    .build()
+                    .ok()
             })
             .await
             .ok()
@@ -109,7 +106,12 @@ impl ServerCertVerifier for Trust {
         cert: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, signature, &provider().signature_verification_algorithms)
+        verify_tls12_signature(
+            message,
+            cert,
+            signature,
+            &provider().signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -118,7 +120,12 @@ impl ServerCertVerifier for Trust {
         cert: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, signature, &provider().signature_verification_algorithms)
+        verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -142,7 +149,10 @@ async fn open(
     discovering: bool,
 ) -> Result<(Stream, Option<String>), Error> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid machine address");
-    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err(invalid().into());
     }
     let host = url.host_str().ok_or_else(invalid)?.trim_matches(['[', ']']);
@@ -209,6 +219,39 @@ mod tests {
             fingerprint(b"abc"),
             "BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD"
         );
+    }
+
+    #[test]
+    fn a_valid_chain_still_works_after_a_pinned_server_moves_to_a_ca() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let key = KeyPair::generate().expect("CA key");
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca.self_signed(&key).expect("CA");
+        let leaf = CertificateParams::new(vec!["desktop.example".into()])
+            .expect("parameters")
+            .signed_by(&KeyPair::generate().expect("server key"), &ca, &key)
+            .expect("server certificate");
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).expect("test root");
+        let system = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .expect("system verifier");
+        let trust = Trust {
+            system: Some(system),
+            pinned: Some("old".into()),
+            discovering: false,
+            unknown: OnceLock::new(),
+        };
+        let check = |host: &'static str| {
+            let name = ServerName::try_from(host).expect("test name");
+            trust.verify_server_cert(leaf.der(), &[], &name, &[], UnixTime::now())
+        };
+        assert!(check("desktop.example").is_ok());
+        assert!(trust.unknown.get().is_none());
+        assert!(check("wrong.example").is_err());
+        assert_eq!(trust.unknown.get(), Some(&fingerprint(leaf.der())));
     }
 
     #[tokio::test]
