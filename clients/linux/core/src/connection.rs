@@ -3,20 +3,22 @@
 
 use crate::library::Machine;
 use crate::pacer::PreviewPacer;
-use crate::protocol::{CLIPBOARD_IMAGE, MICROPHONE, Command, CursorImage, Hello, ServerMessage, VideoPacket};
+use crate::protocol::{
+    CLIPBOARD_IMAGE, Command, CursorImage, Hello, MICROPHONE, ServerMessage, VideoPacket,
+};
 use crate::stream::VideoStream;
-use bytes::Bytes;
 use crate::{probe, trust};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use std::future::pending;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::time::{Instant, sleep, sleep_until, timeout_at};
-use tokio_tungstenite::{WebSocketStream, client_async_with_config};
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
-use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectionState {
@@ -212,11 +214,15 @@ async fn connect(machine: &Machine, password: &str) -> Option<Socket> {
         bearer.set_sensitive(true);
         request.headers_mut().insert(AUTHORIZATION, bearer);
     }
-    let stream = trust::connect(&machine.url, machine.certificate.as_deref()).await.ok()?;
+    let stream = trust::connect(&machine.url, machine.certificate.as_deref())
+        .await
+        .ok()?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(64 << 20))
         .max_frame_size(Some(64 << 20));
-    let (socket, _) = client_async_with_config(request, stream, Some(config)).await.ok()?;
+    let (socket, _) = client_async_with_config(request, stream, Some(config))
+        .await
+        .ok()?;
     Some(socket)
 }
 
@@ -278,7 +284,10 @@ impl Worker {
             // Keep showing a diagnosis while testing whether it's still true.
             if self.attempt == 0 {
                 self.set(ConnectionState::Connecting);
-            } else if !matches!(self.state, ConnectionState::NotRunning | ConnectionState::Unreachable) {
+            } else if !matches!(
+                self.state,
+                ConnectionState::NotRunning | ConnectionState::Unreachable
+            ) {
                 self.set(ConnectionState::Reconnecting);
             }
             let result = self.session(&machine, &password).await;
@@ -375,10 +384,10 @@ impl Worker {
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
                         _ => continue, // tungstenite handles WebSocket ping/pong.
                     };
-                    match parsed {
-                        Some(ServerMessage::Close) => return Ok(()),
-                        Some(message) => self.receive(message),
-                        None => {}
+                    if let Some(message) = parsed
+                        && !self.receive(message)
+                    {
+                        return Ok(());
                     }
                 }
             }
@@ -428,7 +437,8 @@ impl Worker {
         Ok(())
     }
 
-    fn receive(&mut self, message: ServerMessage) {
+    /// False when the server asks us to close this socket.
+    fn receive(&mut self, message: ServerMessage) -> bool {
         match message {
             ServerMessage::Hello(hello) => {
                 if let Some(os) = &hello.os {
@@ -443,10 +453,16 @@ impl Worker {
             }
             ServerMessage::Ping(stamp) => self.open.command(Command::Pong(stamp)),
             ServerMessage::Video(packet) => {
-                if let Some(id) = self.stream && (self.video || self.preview.is_some()) {
+                if let Some(id) = self.stream
+                    && (self.video || self.preview.is_some())
+                {
                     let (frame, parts) = (packet.frame, packet.parts);
                     self.sink.video(id, packet);
-                    if self.preview.as_mut().is_some_and(|p| p.received(frame, parts, Instant::now())) {
+                    if self
+                        .preview
+                        .as_mut()
+                        .is_some_and(|p| p.received(frame, parts, Instant::now()))
+                    {
                         self.end_preview();
                         self.open.command(Command::Video(false));
                         self.rest = Some(Instant::now() + PreviewPacer::REST);
@@ -458,8 +474,9 @@ impl Worker {
             ServerMessage::Clipboard(text) => self.sink.event(Event::ClipboardText(text)),
             ServerMessage::ClipboardImage(png) => self.sink.event(Event::ClipboardImage(png)),
             ServerMessage::Microphone(on) => self.sink.event(Event::Microphone(on)),
-            ServerMessage::Close => {} // handled by session
+            ServerMessage::Close => return false,
         }
+        true
     }
 
     fn start_stream(&mut self) {
