@@ -133,7 +133,7 @@ fn cell(grid: &gtk::Grid, text: &str, col: i32, row: i32) -> gtk::Label {
         .label(text)
         .xalign(if col == 0 { 0. } else { 1. })
         .hexpand(col == 0)
-        .wrap(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
         .build();
     grid.attach(&label, col, row, 1, 1);
     label

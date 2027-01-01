@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use voxl_client_core::connection::ConnectionState;
+use voxl_client_core::connection::{ConnectionState, Transport};
 use voxl_client_core::protocol::{Hello, Ping, VideoPacket};
 use voxl_client_core::report::{Snapshot, ms};
 use voxl_client_core::timing::FrameTiming;
@@ -45,6 +45,7 @@ struct Data {
     pending: VecDeque<Pending>,
     latest: Snapshot,
     max_rate: u32,
+    asked: u32,
     connected: bool,
     events: VecDeque<Event>,
 }
@@ -62,6 +63,7 @@ impl Default for Data {
                 ..Snapshot::default()
             },
             max_rate: 0,
+            asked: 0,
             connected: false,
             events: VecDeque::new(),
         }
@@ -171,7 +173,8 @@ impl Stats {
         let mut d = self.0.lock();
         d.max_rate = hello.max_frame_rate;
         d.timing.reset();
-        d.timing.rate(hello.max_frame_rate, 0);
+        let asked = d.asked;
+        d.timing.rate(hello.max_frame_rate, asked);
         d.latest.stripes = hello.stripes.len();
         d.latest.resolution = format!("{} × {}", hello.width, hello.height);
         d.note(format!(
@@ -181,6 +184,13 @@ impl Stats {
             hello.stripes.len(),
             if hello.read_only { ", read-only" } else { "" }
         ));
+    }
+
+    pub fn rate(&self, asked: u32) {
+        let mut d = self.0.lock();
+        d.asked = asked;
+        let max = d.max_rate;
+        d.timing.rate(max, asked);
     }
 
     pub fn ping(&self, ping: &Ping) {
@@ -265,16 +275,9 @@ impl Stats {
 }
 
 pub fn snapshot(session: &Session) -> Snapshot {
-    let asked = settings::session()
-        .frame_rate
-        .get(&session.id)
-        .copied()
-        .unwrap_or(session.screen_rate.get());
     let (mut s, timing, now) = {
         let mut d = session.stats.0.lock();
         let now = d.tick();
-        let max = d.max_rate;
-        d.timing.rate(max, asked);
         let mut s = d.latest.clone();
         s.queue = d.pending.len();
         s.events = d
@@ -296,7 +299,16 @@ pub fn snapshot(session: &Session) -> Snapshot {
         session.stats.0.lock().latest.measured = s.measured.clone();
     }
     s.state = status(&session.state()).into();
-    s.transport = "WebSocket".into();
+    s.transport = match session.connection().map(|c| c.transport()) {
+        Some(Transport::Quic {
+            loss_pct,
+            recovered,
+        }) => {
+            format!("QUIC ({loss_pct:.1}% lost, {recovered} recovered)")
+        }
+        Some(Transport::Websocket) => "WebSocket".into(),
+        None => "—".into(),
+    };
     s
 }
 

@@ -336,6 +336,7 @@ impl Session {
             .copied()
             .unwrap_or(screen);
         if rate > 0 && self.visible.get() && self.frame_rate.replace(rate) != rate {
+            self.stats.rate(rate);
             self.send(Command::FrameRate(rate));
         }
     }
