@@ -275,6 +275,7 @@ impl Session {
         }
         if let Some(c) = &*self.connection.borrow() {
             c.set_video(on);
+            c.send(Command::Audio(on));
         }
         self.update();
     }
@@ -329,6 +330,7 @@ impl Session {
             }
             Update::Event(Event::State(new)) => self.enter(new),
             Update::Event(Event::Hello(hello)) => {
+                self.send(Command::Audio(self.visible.get()));
                 self.view.set_desktop(hello.width, hello.height);
                 self.transfers.connected(&hello);
                 let (os, mic) = (hello.os.clone(), hello.microphone);
