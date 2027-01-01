@@ -1,5 +1,7 @@
 //! Files dropped on a machine's picture. Mirrors Files/DropHost.swift.
 
+mod portal;
+
 use crate::session::Session;
 use gtk::{gdk, glib, prelude::*};
 use std::rc::Rc;
@@ -60,26 +62,24 @@ pub fn host(session: &Rc<Session>) -> gtk::Widget {
     });
     host.add_overlay(&border);
 
-    // GDK deserializes both text/uri-list and the file-transfer portal into FileList.
-    // Don't request the files until the user actually lets go.
-    let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    let formats = gdk::ContentFormats::for_type(gdk::FileList::static_type())
+        .union_deserialize_mime_types()
+        .union(&gdk::ContentFormats::new(portal::TYPES));
+    let target = gtk::DropTargetAsync::new(Some(formats.clone()), gdk::DragAction::COPY);
     target.connect_accept(glib::clone!(
         #[weak]
         session,
         #[upgrade_or]
         false,
-        move |_, drop| {
-            drop.formats().contains_type(gdk::FileList::static_type())
-                && access(&session, drop).is_some()
-        }
+        move |_, drop| formats.match_(&drop.formats()) && access(&session, drop).is_some()
     ));
     let motion = glib::clone!(
         #[weak]
         session,
         #[upgrade_or]
         gdk::DragAction::empty(),
-        move |target: &gtk::DropTarget, x, y| {
-            let Some(access) = target.current_drop().and_then(|d| access(&session, &d)) else {
+        move |_: &gtk::DropTargetAsync, drop: &gdk::Drop, x, y| {
+            let Some(access) = access(&session, drop) else {
                 session.transfers.set_hint(None);
                 return gdk::DragAction::empty();
             };
@@ -92,37 +92,40 @@ pub fn host(session: &Rc<Session>) -> gtk::Widget {
             gdk::DragAction::COPY
         }
     );
-    target.connect_enter(motion.clone());
-    target.connect_motion(motion);
-    target.connect_leave(glib::clone!(
+    target.connect_drag_enter(motion.clone());
+    target.connect_drag_motion(motion);
+    target.connect_drag_leave(glib::clone!(
         #[weak]
         session,
-        move |_| session.transfers.set_hint(None)
+        move |_, _| session.transfers.set_hint(None)
     ));
     target.connect_drop(glib::clone!(
         #[weak]
         session,
         #[upgrade_or]
         false,
-        move |target, value, x, y| {
+        move |_, drop, x, y| {
             session.transfers.set_hint(None);
-            let Some(access) = target.current_drop().and_then(|d| access(&session, &d)) else {
+            let Some(access) = access(&session, drop) else {
                 return false;
             };
-            let Ok(files) = value.get::<gdk::FileList>() else {
+            let at = destination(&session, &access, x, y);
+            let Some(upload) = session.transfers.prepare_drop(at) else {
                 return false;
             };
-            let paths: Vec<_> = files
-                .files()
-                .into_iter()
-                .filter_map(|file| file.path())
-                .collect();
-            if paths.is_empty() {
-                return false;
-            }
-            session
-                .transfers
-                .upload(paths, destination(&session, &access, x, y));
+            let drop = drop.clone();
+            glib::spawn_future_local(async move {
+                let paths =
+                    glib::future_with_timeout(std::time::Duration::from_secs(15), paths(&drop))
+                        .await
+                        .ok()
+                        .flatten();
+                drop.finish(if paths.is_some_and(upload) {
+                    gdk::DragAction::COPY
+                } else {
+                    gdk::DragAction::empty()
+                });
+            });
             true
         }
     ));
@@ -163,6 +166,27 @@ pub fn host(session: &Rc<Session>) -> gtk::Widget {
         }
     ));
     host.upcast()
+}
+
+/// Don't request the data until the user lets go. Prefer GDK for both URI
+/// lists and portal transfers whenever it has a decoder for the offer.
+async fn paths(drop: &gdk::Drop) -> Option<Vec<std::path::PathBuf>> {
+    let kind = gdk::FileList::static_type();
+    let files = if drop.formats().union_deserialize_types().contains_type(kind) {
+        let value = drop
+            .read_value_future(kind, glib::Priority::DEFAULT)
+            .await
+            .ok()?;
+        value.get::<gdk::FileList>().ok()?
+    } else {
+        portal::files(drop).await?
+    };
+    let paths: Vec<_> = files
+        .files()
+        .into_iter()
+        .filter_map(|file| file.path())
+        .collect();
+    (!paths.is_empty()).then_some(paths)
 }
 
 #[cfg(test)]

@@ -275,31 +275,64 @@ impl Transfers {
         }
     }
 
-    /// Capture the app under the pointer now, even if the upload has to wait.
     pub fn upload(self: &Rc<Self>, paths: Vec<PathBuf>, at: Option<(i32, i32)>) {
-        let Some((rt, client, os, place)) = self.connection.borrow().as_ref().map(|c| {
-            (
+        if let Some(upload) = self.prepare_drop(at) {
+            upload(paths);
+        }
+    }
+
+    /// Note the app under the pointer at release, before the source gives us the files.
+    /// A late response from the source must never upload to a replacement connection.
+    pub fn prepare_drop(
+        self: &Rc<Self>,
+        at: Option<(i32, i32)>,
+    ) -> Option<impl FnOnce(Vec<PathBuf>) -> bool + use<>> {
+        let connection = self.connection.borrow();
+        let c = connection.as_ref()?;
+        let closed = c.closed.subscribe();
+        let mut batch = JoinSet::new();
+        if let Some((x, y)) = at {
+            let client = c.client.clone();
+            let mut stop = closed.clone();
+            batch.spawn_on(
+                async move {
+                    tokio::select! {
+                        id = client.start_drop(x, y) => id,
+                        _ = stop.changed() => None,
+                    }
+                },
+                &c.rt,
+            );
+        }
+        let weak = Rc::downgrade(self);
+        Some(move |paths: Vec<PathBuf>| {
+            let Some(t) = weak.upgrade() else {
+                return false;
+            };
+            if closed.is_closed() {
+                return false;
+            }
+            let title = match paths.as_slice() {
+                [] => return false,
+                [path] => format!("Sending “{}”", display_name(path)),
+                _ => format!("Sending {} items", paths.len()),
+            };
+            let connection = t.connection.borrow();
+            let Some(c) = connection.as_ref() else {
+                return false;
+            };
+            let (rt, client, os, place) = (
                 c.rt.clone(),
                 c.client.clone(),
                 c.os.clone(),
                 c.place.clone(),
-            )
-        }) else {
-            return;
-        };
-        let title = match paths.as_slice() {
-            [] => return,
-            [path] => format!("Sending “{}”", display_name(path)),
-            _ => format!("Sending {} items", paths.len()),
-        };
-        let mut batch = JoinSet::new();
-        if let Some((x, y)) = at {
-            let client = client.clone();
-            batch.spawn_on(async move { client.start_drop(x, y).await }, &rt);
-        }
-        self.start(&rt, Direction::Upload, title, move |running| {
-            upload::send(client, paths, os, place, batch, running)
-        });
+            );
+            drop(connection);
+            t.start(&rt, Direction::Upload, title, move |running| {
+                upload::send(client, paths, os, place, batch, running)
+            });
+            true
+        })
     }
 
     pub async fn list(&self, folder: &str) -> Result<RemoteFolder, String> {
@@ -376,3 +409,6 @@ impl Transfers {
 fn display_name(path: &Path) -> String {
     LocalName::clean(&path.file_name().unwrap_or_default().to_string_lossy())
 }
+
+#[cfg(test)]
+mod tests;

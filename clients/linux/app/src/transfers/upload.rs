@@ -168,6 +168,32 @@ mod tests {
     use voxl_client_core::files::UploadItem;
 
     #[test]
+    fn losing_a_file_after_planning_does_not_stop_its_neighbors() {
+        use super::super::tests::{runtime, server};
+        let rt = runtime();
+        let (machine, requests) = server(&rt);
+        let client = FileClient::new(machine, String::new());
+        let folder = std::env::temp_dir().join(format!("voxl-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).expect("temporary folder");
+        let gone = folder.join("gone");
+        let good = folder.join("good");
+        std::fs::write(&gone, b"file").expect("first");
+        std::fs::write(&good, b"file").expect("second");
+        let plan = rt
+            .block_on(UploadPlan::new(&[gone.clone(), good], None))
+            .expect("plan");
+        std::fs::remove_file(&gone).expect("remove");
+        let result = rt.block_on(run(&client, &plan, None, &TransferMeter::default()));
+        std::fs::remove_dir_all(folder).expect("cleanup");
+        assert_eq!(result.saved.len(), 1);
+        assert_eq!(result.problem, Some(TransferProblem::Vanished));
+        assert_eq!(
+            requests.try_recv().expect("sent"),
+            "/files/upload?name=good"
+        );
+    }
+
+    #[test]
     fn empty_and_partial_drops_explain_what_was_left_out() {
         let mut plan = UploadPlan {
             skipped: 1,
