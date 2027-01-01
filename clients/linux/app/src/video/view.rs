@@ -80,6 +80,7 @@ mod imp {
         pub(super) shown: Cell<bool>,
         pub(super) sharpen: Cell<bool>,
         pub(super) cursor: RefCell<Option<CursorImage>>,
+        pub(super) interactive: Cell<bool>,
         pub(super) presented: Notifier<u64>,
         pub(super) reported: Cell<Option<u64>>,
         pub(super) scale_handler: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
@@ -118,6 +119,18 @@ mod imp {
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
             self.obj().apply_cursor();
+        }
+
+        // Leave the default pointer in the black margins. GTK still delivers
+        // a drag that started on the desktop, even beyond its edges.
+        fn contains(&self, x: f64, y: f64) -> bool {
+            let view = self.obj();
+            let Some(fit) = view.fit(self.desktop.get()) else {
+                return false;
+            };
+            let scale = view.scale();
+            (fit.x..fit.x + fit.width).contains(&(x * scale))
+                && (fit.y..fit.y + fit.height).contains(&(y * scale))
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -202,7 +215,7 @@ impl ScreenWidget {
     fn apply_cursor(&self) {
         let imp = self.imp();
         let cursor = imp.cursor.borrow();
-        let Some(c) = cursor.as_ref() else {
+        let Some(c) = cursor.as_ref().filter(|_| imp.interactive.get()) else {
             return self.set_cursor(None);
         };
         if c.rgba.is_empty() {
@@ -484,6 +497,11 @@ impl StreamView {
     pub fn set_sharpening(&self, on: bool) {
         if self.widget.imp().sharpen.replace(on) != on {
             self.widget.redraw();
+        }
+    }
+    pub fn set_interactive(&self, on: bool) {
+        if self.widget.imp().interactive.replace(on) != on {
+            self.widget.apply_cursor();
         }
     }
     pub fn set_cursor(&self, cursor: &CursorImage) {

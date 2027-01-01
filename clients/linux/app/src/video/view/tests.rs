@@ -140,6 +140,10 @@ fn synthetic_desktop() {
         rgba: vec![255; 8 * 4 * 4].into(),
     };
     view.set_cursor(&cursor);
+    assert!(view.widget().cursor().is_none());
+    assert!(!view.widget().contains(1., 240.));
+    assert!(view.widget().contains(320., 240.));
+    view.set_interactive(true);
     let pointer = view.widget().cursor().unwrap();
     assert_eq!(pointer.texture().unwrap().width(), 128);
     assert_eq!((pointer.hotspot_x(), pointer.hotspot_y()), (32, 16));
@@ -149,6 +153,8 @@ fn synthetic_desktop() {
         view.widget().cursor().unwrap().name().as_deref(),
         Some("none")
     );
+    view.set_interactive(false);
+    assert!(view.widget().cursor().is_none());
     frames.frame(
         1,
         vec![(1, stripe(18, 255, 116, Matrix::Bt709, true, false))],

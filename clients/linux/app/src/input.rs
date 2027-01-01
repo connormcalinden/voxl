@@ -91,6 +91,7 @@ impl Input {
     }
 
     fn update(&self, s: &Session) {
+        s.view.set_interactive(self.accepts(s));
         s.clipboard.update_focus(s);
         let widget = s.view.widget();
         if !self.has_keyboard(s) {
