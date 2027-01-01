@@ -114,34 +114,42 @@ impl Bar {
                 remembered.set(Some(&focus));
             }
         });
-        for button in std::iter::once(&self.menu).chain(&self.switcher) {
-            let weak = Rc::downgrade(self);
+        let weak = Rc::downgrade(self);
+        // Wait for GTK's own focus restoration and any action that opens
+        // another menu, changes the tab or presents a dialog.
+        let restore = move || {
+            let weak = weak.clone();
             let previous = previous.clone();
-            button.connect_active_notify(move |button| {
-                if button.is_active() {
+            glib::idle_add_local_once(move || {
+                let Some(bar) = weak.upgrade() else { return };
+                let Some(win) = bar.toolbar.root().and_downcast::<adw::ApplicationWindow>() else {
                     return;
+                };
+                if !bar.has_menu()
+                    && win.visible_dialog().is_none()
+                    && let Some(target) = previous.upgrade()
+                    && target.is_visible()
+                    && target.root() == win.root()
+                {
+                    target.grab_focus();
                 }
-                // Wait for GTK's own focus restoration and any action that
-                // opens another menu, changes the tab or presents a dialog.
-                let weak = weak.clone();
-                let previous = previous.clone();
-                glib::idle_add_local_once(move || {
-                    let Some(bar) = weak.upgrade() else { return };
-                    let Some(win) = bar.toolbar.root().and_downcast::<adw::ApplicationWindow>()
-                    else {
-                        return;
-                    };
-                    if !bar.has_menu()
-                        && win.visible_dialog().is_none()
-                        && let Some(target) = previous.upgrade()
-                        && target.is_visible()
-                        && target.root() == win.root()
-                    {
-                        target.grab_focus();
-                    }
-                });
+            });
+        };
+        for button in std::iter::once(&self.menu).chain(&self.switcher) {
+            let restore = restore.clone();
+            button.connect_active_notify(move |button| {
+                if !button.is_active() {
+                    restore();
+                }
             });
         }
+        // A dialog launched from a popover also returns focus to the
+        // header, after the popover's own dismissal has already run.
+        win.connect_visible_dialog_notify(move |win| {
+            if win.visible_dialog().is_none() {
+                restore();
+            }
+        });
     }
 
     fn has_menu(&self) -> bool {

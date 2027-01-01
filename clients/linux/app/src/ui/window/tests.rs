@@ -112,6 +112,13 @@ fn selection_visibility_and_window_moves() {
     wait_for("return to grid", || {
         tile.is_focus() && model.is_showing_all()
     });
+    GtkWindowExt::set_focus(main, gtk::Widget::NONE);
+    WidgetExt::activate_action(main, "win.about", None).unwrap();
+    wait_for("about", || main.visible_dialog().is_some());
+    main.visible_dialog().unwrap().force_close();
+    wait_for("dialog returns to grid", || {
+        main.visible_dialog().is_none() && tile.is_focus() && model.is_showing_all()
+    });
     app.activate_action("show-machine", Some(&two.id.to_string().to_variant()));
     assert!(two.is_visible());
     WidgetExt::activate_action(main, "win.expand", None).unwrap();
