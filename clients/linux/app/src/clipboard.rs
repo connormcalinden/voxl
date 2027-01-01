@@ -45,7 +45,10 @@ impl ClipboardBridge {
         }
         // Switching apps leaves the view as the focus of its window. Covering it
         // can also pause video, which shouldn't cancel an in-flight remote copy.
-        let grace = enabled
+        // Wayland stops reporting selection changes when our client loses
+        // keyboard focus. Its last change count cannot protect another app's copy.
+        let grace = !widget.display().is::<gdk_wayland::WaylandDisplay>()
+            && enabled
             && !focused
             && widget.is_focus()
             && widget
@@ -94,18 +97,23 @@ impl ClipboardBridge {
         if !self.update_focus(&session) {
             return;
         }
+        let Some(connection) = session.connection() else {
+            return;
+        };
         let count = selection.count();
         self.pastes.push(selection.read(), move |item| {
             let Some(s) = weak.upgrade() else { return };
-            if !s.clipboard.update_focus(&s) {
+            if !s.clipboard.update_focus(&s)
+                || s.clipboard
+                    .selection
+                    .get()
+                    .is_none_or(|current| current.count() != count)
+            {
                 return;
             }
             let Some(item) = item.filter(Item::is_valid) else {
                 // Never press paste with stale contents on the machine.
                 s.view.widget().error_bell();
-                return;
-            };
-            let Some(connection) = s.connection() else {
                 return;
             };
             s.clipboard.gate.borrow_mut().note_sent(&item, count);

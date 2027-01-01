@@ -219,7 +219,7 @@ impl Session {
     }
     /// For sending from other threads: to this connection only, not one that replaces it.
     pub fn connection(&self) -> Option<Connection> {
-        self.connection.borrow().clone()
+        self.connection.borrow().as_ref()?.current_socket()
     }
 
     pub fn connect(

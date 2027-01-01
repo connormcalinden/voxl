@@ -17,7 +17,9 @@ use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
+use tokio_tungstenite::tungstenite::{
+    Message, client::IntoClientRequest, protocol::WebSocketConfig,
+};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -175,6 +177,16 @@ impl Connection {
     /// A picture of this stream is on screen.
     pub fn presented(&self, stream: u64) {
         let _ = self.control.send(Control::Presented(stream));
+    }
+
+    /// Bind outgoing messages to this socket. A clipboard read or microphone
+    /// capture can finish after automatic reconnection, before the UI hears of it.
+    pub fn current_socket(&self) -> Option<Self> {
+        let sender = self.open.0.lock().clone()?;
+        Some(Self {
+            control: self.control.clone(),
+            open: Outbox(Arc::new(Mutex::new(Some(sender)))),
+        })
     }
 
     /// In the order called; dropped while there's no connection.
@@ -512,6 +524,28 @@ impl Worker {
         self.rest = None;
         self.preview = None;
     }
+}
+
+#[test]
+fn asynchronous_senders_do_not_follow_a_reconnect() {
+    let (control, _) = mpsc::unbounded_channel();
+    let connection = Connection {
+        control,
+        open: Outbox::default(),
+    };
+    assert!(connection.current_socket().is_none());
+    let (first, mut old) = mpsc::unbounded_channel();
+    *connection.open.0.lock() = Some(first);
+    let bound = connection.current_socket().unwrap();
+    bound.send(Command::Microphone(true));
+    assert_eq!(old.try_recv().unwrap(), Message::text("mi,1"));
+    drop(old);
+    let (second, mut new) = mpsc::unbounded_channel();
+    *connection.open.0.lock() = Some(second);
+    bound.send_microphone(Bytes::from_static(b"late"));
+    bound.send_clipboard_image(Bytes::from_static(b"late"));
+    connection.send(Command::Video(true));
+    assert_eq!(new.try_recv().unwrap(), Message::text("v,1"));
 }
 
 #[cfg(test)]
