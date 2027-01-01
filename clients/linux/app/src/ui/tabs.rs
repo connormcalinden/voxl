@@ -31,6 +31,7 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
 
     let strip = Rc::new(Strip {
         model: model.clone(),
+        row: row.downgrade(),
         track,
         viewport,
         tabs: RefCell::default(),
@@ -67,6 +68,7 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
 
 struct Strip {
     model: Rc<AppModel>,
+    row: glib::WeakRef<gtk::Box>,
     track: gtk::Box,
     viewport: gtk::Viewport,
     tabs: RefCell<HashMap<Uuid, Tab>>,
@@ -75,6 +77,9 @@ struct Strip {
 impl Strip {
     fn sync(&self) {
         let sessions = self.model.tabs();
+        if let Some(row) = self.row.upgrade() {
+            row.set_visible(!sessions.is_empty());
+        }
         let selected = self.model.selected().map(|s| s.id);
         let mut tabs = self.tabs.borrow_mut();
         tabs.retain(|id, tab| {
@@ -169,16 +174,29 @@ impl Tab {
         let close = icon_button("window-close-symbolic", "Close Tab");
         close.set_halign(gtk::Align::End);
         overlay.add_overlay(&close);
-        let motion = gtk::EventControllerMotion::new();
-        let stack = indicator.clone();
-        motion.connect_enter(move |_, _, _| stack.set_visible_child_name("expand"));
-        motion.connect_leave(move |_| indicator.set_visible_child_name("status"));
-        root.add_controller(motion);
-
         let app = model.clone();
         expand.connect_clicked(move |_| app.expand(id));
         let app = model.clone();
         close.connect_clicked(move |button| close_tab(&app, id, button.upcast_ref()));
+        let motion = gtk::EventControllerMotion::new();
+        let hover = move |motion: &gtk::EventControllerMotion| {
+            let active = motion
+                .widget()
+                .is_some_and(|w| !w.state_flags().contains(gtk::StateFlags::BACKDROP));
+            let hovered = active && motion.contains_pointer();
+            close.set_visible(hovered);
+            expand.set_can_target(hovered);
+            indicator.set_visible_child_name(if hovered { "expand" } else { "status" });
+        };
+        root.add_controller(motion.clone());
+        hover(&motion);
+        let update = hover.clone();
+        motion.connect_contains_pointer_notify(move |m| update(m));
+        root.connect_state_flags_changed(move |root, _| {
+            root.set_has_tooltip(!root.state_flags().contains(gtk::StateFlags::BACKDROP));
+            hover(&motion);
+        });
+
         let app = model.clone();
         button.connect_clicked(move |_| select(&app, id));
         install_drag(&button, model, id);
@@ -237,8 +255,12 @@ impl Tab {
             return;
         }
         status.show(&self.dot);
-        self.button
+        // A lone tab passes pointer events to the window handle. Keep its tooltip
+        // on the root so it still works, but never over a different active window.
+        self.root
             .set_tooltip_text(Some(&format!("{} — {}", self.name.text(), status.label)));
+        self.root
+            .set_has_tooltip(!self.root.state_flags().contains(gtk::StateFlags::BACKDROP));
         self.button.update_property(&[
             gtk::accessible::Property::Label(&self.name.text()),
             gtk::accessible::Property::Description(status.label),
