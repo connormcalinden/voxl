@@ -10,7 +10,7 @@ pub(crate) fn is_format(c: char) -> bool {
 /// One visible component. Linux lets a colon be a colon.
 pub struct LocalName;
 impl LocalName {
-    pub const LIMIT: usize = 255;
+    pub const LIMIT: usize = 200;
 
     pub fn clean(name: &str) -> String {
         let mut out = String::new();
@@ -122,15 +122,15 @@ mod tests {
     fn byte_limit_includes_numbering_and_zip() {
         for unit in ["a", "é", "日", "👍"] {
             let name = LocalName::clean(&(unit.repeat(400) + ".tar.gz"));
-            assert!((252..=255).contains(&name.len()) && name.ends_with(".gz"));
+            assert!((197..=200).contains(&name.len()) && name.ends_with(".gz"));
             let copy = LocalName::numbered(&name, 1000);
-            assert!(copy.len() <= 255 && copy.ends_with(" 1000.gz"));
+            assert!(copy.len() <= 200 && copy.ends_with(" 1000.gz"));
             let zip = LocalName::zip(&name);
-            assert!(zip.len() <= 255 && zip.ends_with(".zip"));
+            assert!(zip.len() <= 200 && zip.ends_with(".zip"));
         }
         assert_eq!(
             LocalName::clean(&format!("a.{}", "b".repeat(400))).len(),
-            255
+            200
         );
         assert_eq!(LocalName::numbered("a.txt", 2), "a 2.txt");
         assert_eq!(LocalName::numbered("Makefile", 3), "Makefile 3");
@@ -144,5 +144,7 @@ mod tests {
         assert_eq!(RemoteName::clean("e\u{301}", None), "é");
         assert_eq!(RemoteName::clean("...", Some("windows")), "Untitled");
         assert_eq!(RemoteName::clean(".env", Some("linux")), ".env");
+        let name = RemoteName::clean(&("日".repeat(80) + ".zip"), None);
+        assert!(name.len() <= 200 && name.ends_with(".zip"));
     }
 }

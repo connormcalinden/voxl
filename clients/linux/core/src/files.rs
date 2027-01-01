@@ -170,7 +170,9 @@ impl FileClient {
         destination: Destination,
         meter: &TransferMeter,
     ) -> Result<PathBuf, TransferProblem> {
-        let mut partial = PartialFile::new(destination).await?;
+        // Record only the origin, never credentials, a query or the remote path.
+        let origin = self.access.machine.url.origin().ascii_serialization();
+        let mut partial = PartialFile::new(destination, origin).await?;
         let request = FileRequest::download(&RemotePath::join(folder, &remote.name));
         let mut started = false;
         match self

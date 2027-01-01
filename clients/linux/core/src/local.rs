@@ -101,7 +101,7 @@ pub(crate) struct PartialFile {
 }
 
 impl PartialFile {
-    pub async fn new(destination: Destination) -> Result<Self, TransferProblem> {
+    pub async fn new(destination: Destination, origin: String) -> Result<Self, TransferProblem> {
         tokio::task::spawn_blocking(move || {
             let scratch = ScratchFolder::new(&destination.folder)?;
             let fd = fs::openat(
@@ -110,6 +110,14 @@ impl PartialFile {
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::RUSR | Mode::WUSR,
             )?;
+            // Linux has no universal quarantine. Mark the private file before
+            // publication on filesystems that support origin metadata.
+            let _ = fs::fsetxattr(
+                &fd,
+                "user.xdg.origin.url",
+                origin.as_bytes(),
+                fs::XattrFlags::empty(),
+            );
             Ok(Self {
                 destination,
                 scratch,
@@ -189,8 +197,8 @@ mod tests {
     async fn concurrent_publication_keeps_both_complete_files() -> Result<(), TransferProblem> {
         let home = tempfile::tempdir()?;
         let dest = Destination::new(home.path(), "a.txt", Conflict::KeepBoth);
-        let mut first = PartialFile::new(dest.clone()).await?;
-        let mut second = PartialFile::new(dest).await?;
+        let mut first = PartialFile::new(dest.clone(), "https://test".into()).await?;
+        let mut second = PartialFile::new(dest, "https://test".into()).await?;
         first.write(b"one").await?;
         second.write(b"two").await?;
         let (one, two) = tokio::join!(first.finish(), second.finish());
