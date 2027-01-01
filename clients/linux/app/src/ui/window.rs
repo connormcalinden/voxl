@@ -1,8 +1,23 @@
 //! The main window, windows of their own, actions and shortcuts. Mirrors VoxlApp.swift and
 //! Window/{MainWindow,TitleBar}.swift.
 
-use crate::{model::AppModel, secrets, settings, tray::Tray};
+mod actions;
+mod geometry;
+mod reveal;
+
+use super::{editor, files_panel, machine_view, overview, switcher, tabs};
+use crate::{
+    mic::MicrophoneChange,
+    model::{AppModel, ModelChange},
+    secrets,
+    session::Session,
+    settings,
+    tray::Tray,
+};
 use adw::prelude::*;
+use gtk::{gdk, gio, glib};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use uuid::Uuid;
 use voxl_client_core::library::MachineStore;
 
 /// The shortcuts reserved while a machine has the keyboard. Input can activate these
@@ -34,34 +49,369 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("app.quit", "q"),
 ];
 
+/// A single main window survives closing to the tray. GApplication forwards a second
+/// launch to this same instance, even when none of its windows are mapped.
 pub fn activate(app: &adw::Application) {
-    if let Some(window) = app.active_window() {
-        return window.present();
+    if app.has_action("show") {
+        app.activate_action("show", None);
+        return;
     }
-    for (action, key) in SHORTCUTS {
-        app.set_accels_for_action(action, &[&format!("<Control><Alt>{key}")]);
-    }
-    let quit = gtk::gio::SimpleAction::new("quit", None);
-    let weak = app.downgrade();
-    quit.connect_activate(move |_, _| {
-        if let Some(app) = weak.upgrade() {
-            app.quit();
-        }
-    });
-    app.add_action(&quit);
     let model = AppModel::new(MachineStore::new(settings::directory()), secrets::open());
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.append(&super::tabs::bar(&model));
-    content.append(&super::machine_view::stack(&model));
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("voxl")
-        .default_width(1280)
-        .default_height(800)
-        .content(&content)
-        .build();
     model.restore();
-    let tray = Tray::new(app, &model);
-    window.connect_destroy(move |_| tray.apply());
-    window.present();
+    let main = Window::new(app, &model, None);
+    let windows = Rc::new(Windows {
+        main,
+        own: RefCell::default(),
+        files: files_panel::panel(&model),
+        tray: Tray::new(app, &model),
+        model,
+    });
+    windows.place_files(&windows.main);
+    windows.install(app);
+    windows.main.attach(&windows);
+    windows.observe();
+    windows.changed(&ModelChange::Library);
+    windows.main.present();
+    app.connect_shutdown(move |_| windows.shutdown());
+}
+
+struct Windows {
+    model: Rc<AppModel>,
+    tray: Tray,
+    files: gtk::Widget,
+    main: Rc<Window>,
+    own: RefCell<HashMap<Uuid, Rc<Window>>>,
+}
+
+impl Windows {
+    // One panel and its folder history follow the front window. The panel uses
+    // its root to find the right machine when it maps.
+    fn place_files(&self, window: &Window) {
+        if let Some(old) = self.files.parent().and_downcast::<gtk::Box>() {
+            if old == window.row {
+                return;
+            }
+            old.remove(&self.files);
+        }
+        window.row.append(&self.files);
+    }
+
+    fn observe(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.model.changed.connect(move |change| {
+            if let Some(windows) = weak.upgrade() {
+                windows.changed(change);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.model.microphone.changed.connect(move |change| {
+            let Some(windows) = weak.upgrade() else {
+                return;
+            };
+            windows.refresh_commands();
+            if let MicrophoneChange::Problem(reason) = change {
+                let front = windows
+                    .own
+                    .borrow()
+                    .values()
+                    .find(|w| w.win.is_active())
+                    .cloned();
+                alert(
+                    &front.as_ref().unwrap_or(&windows.main).win,
+                    "Microphone Unavailable",
+                    reason,
+                );
+            }
+        });
+    }
+
+    fn changed(self: &Rc<Self>, change: &ModelChange) {
+        match change {
+            ModelChange::Library => {
+                self.sync_windows();
+                for s in self.model.tabs().into_iter().chain(self.model.expanded()) {
+                    s.view.set_sharpening(settings::sharpening(s.id));
+                }
+                self.main.refresh_tabs(&self.model);
+                for window in self.all() {
+                    window.refresh_title(&self.model);
+                    window.video(&self.model);
+                }
+            }
+            ModelChange::Overview => self.main.video(&self.model),
+            ModelChange::Session(id) => {
+                if let Some(window) = self.own.borrow().get(id) {
+                    window.refresh_commands(&self.model);
+                } else if self.model.selected().is_some_and(|s| s.id == *id) {
+                    self.main.refresh_commands(&self.model);
+                }
+                return;
+            }
+            ModelChange::Files => {}
+        }
+        self.refresh_commands();
+    }
+
+    fn all(&self) -> Vec<Rc<Window>> {
+        std::iter::once(self.main.clone())
+            .chain(self.own.borrow().values().cloned())
+            .collect()
+    }
+
+    fn refresh_commands(&self) {
+        for window in self.all() {
+            window.refresh_commands(&self.model);
+        }
+    }
+
+    fn sync_windows(self: &Rc<Self>) {
+        let expanded = self.model.expanded();
+        let old: Vec<_> = self
+            .own
+            .borrow()
+            .keys()
+            .filter(|id| !expanded.iter().any(|s| s.id == **id))
+            .copied()
+            .collect();
+        for id in old {
+            let old = self.own.borrow_mut().remove(&id);
+            if let Some(window) = old {
+                if self.files.parent().as_ref() == Some(window.row.upcast_ref()) {
+                    self.place_files(&self.main);
+                }
+                window.win.destroy();
+            }
+        }
+        for session in expanded {
+            if self.own.borrow().contains_key(&session.id) {
+                continue;
+            }
+            let Some(app) = self.main.win.application() else {
+                return;
+            };
+            let window = Window::new(&app, &self.model, Some(&session));
+            window.attach(self);
+            self.own.borrow_mut().insert(session.id, window.clone());
+            window.win.fullscreen();
+            window.present();
+        }
+    }
+
+    fn show(&self, id: Uuid) {
+        self.model.set_showing_all(false);
+        let own = self.own.borrow().get(&id).cloned();
+        if let Some(window) = own {
+            window.present();
+        } else {
+            self.model.select(id);
+            self.main.present();
+        }
+    }
+
+    fn close(&self, window: &Window) {
+        if let Some(id) = window.machine {
+            self.model.put_back(id);
+            self.show(id);
+        } else {
+            geometry::save(&window.win);
+            self.model.set_showing_all(false);
+            self.model.set_showing_files(false);
+            window.win.set_visible(false);
+            if self.own.borrow().is_empty()
+                && !self.tray.is_shown()
+                && let Some(app) = window.win.application()
+            {
+                app.quit();
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        geometry::save(&self.main.win);
+        self.model.microphone.stop();
+        for s in self.model.tabs().into_iter().chain(self.model.expanded()) {
+            s.set_visible(false);
+            s.set_previewed(false);
+            s.stop();
+        }
+        for window in self.all() {
+            window.win.destroy();
+        }
+    }
+}
+
+struct Window {
+    win: adw::ApplicationWindow,
+    machine: Option<Uuid>,
+    switcher: Option<gtk::Widget>,
+    bar: Rc<reveal::Bar>,
+    tab_menu: gio::Menu,
+    row: gtk::Box,
+}
+
+impl Window {
+    fn new(
+        app: &impl IsA<gtk::Application>,
+        model: &Rc<AppModel>,
+        own: Option<&Rc<Session>>,
+    ) -> Rc<Self> {
+        let toolbar = adw::ToolbarView::new();
+        let header = adw::HeaderBar::new();
+        let tab_menu = gio::Menu::new();
+        let menu = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Main Menu")
+            .menu_model(&actions::menu(own.is_some(), &tab_menu))
+            .build();
+        header.pack_end(&menu);
+        toolbar.add_top_bar(&header);
+        let win = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("voxl")
+            .width_request(640)
+            .height_request(400)
+            .content(&toolbar)
+            .build();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let switcher = if let Some(session) = own {
+            let back = gtk::Button::builder()
+                .icon_name("view-restore-symbolic")
+                .tooltip_text("Put Back as Tab")
+                .action_name("win.expand")
+                .build();
+            header.pack_start(&back);
+            row.append(&machine_view::machine(model, session));
+            toolbar.set_content(Some(&row));
+            None
+        } else {
+            let switcher = switcher::button(model);
+            header.pack_start(&switcher);
+            let tabs = tabs::bar(model);
+            tabs.set_hexpand(true);
+            header.set_title_widget(Some(&tabs));
+            row.append(&machine_view::stack(model));
+            let content = gtk::Overlay::new();
+            content.set_child(Some(&row));
+            content.add_overlay(&overview::overlay(model));
+            toolbar.set_content(Some(&content));
+            Some(switcher)
+        };
+        geometry::restore(
+            &win,
+            own.cloned().or_else(|| model.selected()),
+            own.is_none(),
+        );
+        let bar = reveal::Bar::attach(&win, &toolbar, &menu, switcher.as_ref());
+        Rc::new(Self {
+            win,
+            machine: own.map(|s| s.id),
+            switcher,
+            bar,
+            tab_menu,
+            row,
+        })
+    }
+
+    fn attach(self: &Rc<Self>, windows: &Rc<Windows>) {
+        self.install(windows);
+        let (this, weak) = (Rc::downgrade(self), Rc::downgrade(windows));
+        self.win.connect_is_active_notify(move |win| {
+            if win.is_active()
+                && let (Some(window), Some(windows)) = (this.upgrade(), weak.upgrade())
+            {
+                windows.place_files(&window);
+            }
+        });
+        let (this, weak) = (Rc::downgrade(self), Rc::downgrade(windows));
+        self.win.connect_close_request(move |_| {
+            if let (Some(window), Some(windows)) = (this.upgrade(), weak.upgrade()) {
+                windows.close(&window);
+            }
+            glib::Propagation::Stop
+        });
+        let update = {
+            let (this, model) = (Rc::downgrade(self), Rc::downgrade(&windows.model));
+            move || {
+                if let (Some(window), Some(model)) = (this.upgrade(), model.upgrade()) {
+                    window.video(&model);
+                }
+            }
+        };
+        self.win.connect_map({
+            let update = update.clone();
+            move |_| update()
+        });
+        self.win.connect_unmap({
+            let update = update.clone();
+            move |_| update()
+        });
+        self.win.connect_realize(move |win| {
+            if let Some(surface) = toplevel(win) {
+                let update = update.clone();
+                surface.connect_state_notify(move |_| update());
+            }
+        });
+        let (this, model) = (Rc::downgrade(self), Rc::downgrade(&windows.model));
+        self.win.connect_fullscreened_notify(move |_| {
+            if let (Some(window), Some(model)) = (this.upgrade(), model.upgrade()) {
+                window.refresh_commands(&model);
+            }
+        });
+    }
+
+    fn present(&self) {
+        self.win.unminimize();
+        self.win.present();
+    }
+
+    fn session(&self, model: &AppModel) -> Option<Rc<Session>> {
+        match self.machine {
+            Some(id) => model.session(id),
+            None => model.selected(),
+        }
+    }
+
+    fn refresh_title(&self, model: &AppModel) {
+        let name = self.session(model).map(|s| s.machine().name);
+        self.win.set_title(Some(name.as_deref().unwrap_or("voxl")));
+    }
+
+    fn refresh_tabs(&self, model: &AppModel) {
+        self.tab_menu.remove_all();
+        for (i, session) in model.tabs().iter().take(9).enumerate() {
+            self.tab_menu.append(
+                Some(&session.machine().name.replace('_', "__")),
+                Some(SHORTCUTS[i].0),
+            );
+        }
+    }
+
+    fn video(&self, model: &AppModel) {
+        let visible = self.win.is_mapped()
+            && toplevel(&self.win).is_some_and(|surface| {
+                !surface
+                    .state()
+                    .intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
+            });
+        if let Some(id) = self.machine {
+            if let Some(session) = model.session(id) {
+                session.set_visible(visible);
+            }
+        } else {
+            let selected = model.selected().map(|s| s.id);
+            for tab in model.tabs() {
+                tab.set_visible(visible && !model.is_showing_all() && Some(tab.id) == selected);
+            }
+        }
+    }
+}
+
+fn toplevel(win: &adw::ApplicationWindow) -> Option<gdk::Toplevel> {
+    win.surface()?.dynamic_cast().ok()
+}
+
+fn alert(parent: &adw::ApplicationWindow, title: &str, reason: &str) {
+    let dialog = adw::AlertDialog::new(Some(title), Some(reason));
+    dialog.add_response("ok", "OK");
+    dialog.present(Some(parent));
 }
