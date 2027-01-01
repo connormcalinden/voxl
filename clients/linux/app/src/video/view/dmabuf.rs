@@ -9,6 +9,7 @@ use std::ptr;
 unsafe extern "C" {
     pub(super) fn eglGetProcAddress(name: *const c_char) -> *const c_void;
     fn eglGetCurrentDisplay() -> *mut c_void;
+    fn eglGetError() -> i32;
 }
 
 type Handle = *mut c_void;
@@ -36,7 +37,16 @@ pub(super) unsafe fn import(
         let destroy = std::mem::transmute::<*const c_void, Destroy>(destroy);
         let bind = std::mem::transmute::<*const c_void, Bind>(bind);
 
-        let format = if uv { b"GR88" } else { b"R8  " };
+        // libva-nvidia-driver exports NV12 chroma as RG88; Mesa uses GR88 for
+        // the same UV bytes. Prefer the native format for each modifier.
+        let nvidia = modifier >> 56 == 3;
+        let format = if !uv {
+            b"R8  "
+        } else if nvidia {
+            b"RG88"
+        } else {
+            b"GR88"
+        };
         let mut attrs = [
             0x3057,
             width,
@@ -60,15 +70,25 @@ pub(super) unsafe fn import(
             // Linear or implicit. Also works without EXT_image_dma_buf_import_modifiers.
             attrs[12] = 0x3038;
         }
-        let image = create(
-            display,
-            ptr::null_mut(),
-            0x3270,
-            ptr::null_mut(),
-            attrs.as_ptr(),
-        );
+        let import = |attrs: &[i32]| {
+            create(
+                display,
+                ptr::null_mut(),
+                0x3270,
+                ptr::null_mut(),
+                attrs.as_ptr(),
+            )
+        };
+        let mut image = import(&attrs);
+        if image.is_null() && uv {
+            attrs[5] = i32::from_le_bytes(if nvidia { *b"GR88" } else { *b"RG88" });
+            image = import(&attrs);
+        }
         if image.is_null() {
-            return Err("EGL rejected DMA-BUF plane".into());
+            return Err(format!(
+                "EGL rejected {width}x{height} DMA-BUF plane (error {:#x})",
+                eglGetError()
+            ));
         }
         bind(glow::TEXTURE_2D, image);
         destroy(display, image);
