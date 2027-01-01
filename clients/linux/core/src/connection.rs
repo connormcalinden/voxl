@@ -297,7 +297,7 @@ impl Connection {
 
 type Socket = WebSocketStream<trust::Stream>;
 
-async fn connect(machine: &Machine, password: &str) -> Option<Socket> {
+pub(crate) async fn connect(machine: &Machine, password: &str, path: &str) -> Option<Socket> {
     let mut url = machine.url.clone();
     let scheme = match url.scheme() {
         "http" => "ws",
@@ -305,7 +305,7 @@ async fn connect(machine: &Machine, password: &str) -> Option<Socket> {
         _ => return None,
     };
     url.set_scheme(scheme).ok()?;
-    url.set_path("/ws");
+    url.set_path(path);
     url.set_query(None);
     url.set_fragment(None);
     let mut request = url.as_str().into_client_request().ok()?;
@@ -463,7 +463,7 @@ impl Worker {
 
     async fn session(&mut self, machine: &Machine, password: &str) -> Result<(), Interrupt> {
         self.deadline = Instant::now().checked_add(self.timeout);
-        let handshake = timeout(self.timeout, connect(machine, password));
+        let handshake = timeout(self.timeout, connect(machine, password, "/ws"));
         let Ok(Some(socket)) = self.wait(handshake).await? else {
             return Ok(());
         };
