@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 const RATE: u32 = 48_000;
 const FRAME: usize = 960;
+const DEVICE_DELAY: Duration = Duration::from_millis(300);
 const NO_INPUT: &str = "No Microphone Found\n\nConnect a microphone, or choose one in System Settings under Sound, then turn it on again.";
 const DENIED: &str = "voxl Can’t Use the Microphone\n\nAllow microphone access in System Settings, then turn it on again.";
 const FAILED: &str = "The Microphone Didn’t Start";
@@ -66,7 +67,52 @@ fn run(tx: Sender<Packet>, stop: pw::channel::Receiver<()>) -> Result<(), String
     let main = pw::main_loop::MainLoopRc::new(None).map_err(failed)?;
     // Wake iterate immediately, including while waiting for the first device.
     let _wake = stop.attach(main.loop_(), |_| {});
-    let context = pw::context::ContextRc::new(&main, None).map_err(failed)?;
+    let mut retries = None;
+    while !tx.is_closed() {
+        let last = Rc::new(Cell::new(None));
+        let Err(reason) = capture(&main, &tx, last.clone(), retries.is_some()) else {
+            break;
+        };
+        // The session manager usually moves the existing stream. If it died,
+        // let the device settle, then try opening again, with five retries.
+        // Never retry a denied request or a device that never started.
+        retries = reopen(retries, last.get().is_some(), &reason);
+        if retries.is_none() {
+            return Err(reason);
+        }
+        let until = Instant::now() + DEVICE_DELAY;
+        while !tx.is_closed() && Instant::now() < until {
+            iterate(&main, until.saturating_duration_since(Instant::now()))?;
+        }
+    }
+    Ok(())
+}
+
+fn reopen(remaining: Option<u8>, received: bool, reason: &str) -> Option<u8> {
+    if reason == DENIED {
+        None
+    } else if received {
+        Some(5)
+    } else {
+        remaining?.checked_sub(1)
+    }
+}
+
+fn iterate(main: &pw::main_loop::MainLoopRc, wait: Duration) -> Result<(), String> {
+    let result = main.loop_().iterate(pw::loop_::Timeout::Finite(wait));
+    if result < 0 && result != -libc::EINTR {
+        return Err(failed("Lost the connection to PipeWire."));
+    }
+    Ok(())
+}
+
+fn capture(
+    main: &pw::main_loop::MainLoopRc,
+    tx: &Sender<Packet>,
+    last: Rc<Cell<Option<Instant>>>,
+    reopening: bool,
+) -> Result<(), String> {
+    let context = pw::context::ContextRc::new(main, None).map_err(failed)?;
     let core = context
         .connect_rc(None)
         .map_err(|_| failed("Couldn’t connect to PipeWire."))?;
@@ -100,7 +146,7 @@ fn run(tx: Sender<Packet>, stop: pw::channel::Receiver<()>) -> Result<(), String
         },
     )
     .map_err(failed)?;
-    let last = Rc::new(Cell::new(Instant::now()));
+    let opened = Instant::now();
     let received = last.clone();
     let packets = tx.clone();
     let error = problem.clone();
@@ -121,7 +167,7 @@ fn run(tx: Sender<Packet>, stop: pw::channel::Receiver<()>) -> Result<(), String
             let Some(bytes) = data.data() else { return };
             let samples = samples(bytes, offset, size, silent);
             let result = encoder.encode(samples, |packet| {
-                received.set(Instant::now());
+                received.set(Some(Instant::now()));
                 let _ = packets.force_send(Ok(packet));
             });
             if let Err(e) = result {
@@ -157,13 +203,15 @@ fn run(tx: Sender<Packet>, stop: pw::channel::Receiver<()>) -> Result<(), String
             StreamState::Unconnected => return Err(NO_INPUT.into()),
             _ => {}
         }
-        let Some(wait) = Duration::from_millis(1800).checked_sub(last.get().elapsed()) else {
+        let timeout = if reopening || last.get().is_some() {
+            DEVICE_DELAY
+        } else {
+            Duration::from_millis(1800)
+        };
+        let Some(wait) = timeout.checked_sub(last.get().unwrap_or(opened).elapsed()) else {
             return Err(NO_INPUT.into());
         };
-        let result = main.loop_().iterate(pw::loop_::Timeout::Finite(wait));
-        if result < 0 && result != -libc::EINTR {
-            return Err(failed("Lost the connection to PipeWire."));
-        }
+        iterate(main, wait)?;
     }
     Ok(())
 }
@@ -243,6 +291,20 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_only_a_lost_input_and_stop_after_five_failed_retries() {
+        assert_eq!(reopen(None, false, NO_INPUT), None);
+        assert_eq!(reopen(None, true, DENIED), None);
+        let mut retries = reopen(None, true, NO_INPUT);
+        for _ in 0..5 {
+            retries = reopen(retries, false, NO_INPUT);
+            assert!(retries.is_some());
+        }
+        assert_eq!(reopen(retries, false, NO_INPUT), None);
+        assert_eq!(reopen(retries, true, NO_INPUT), Some(5));
+        assert_eq!(reopen(retries, true, DENIED), None);
+    }
 
     #[test]
     fn capture_reads_only_the_current_chunk_and_respects_silence() {
