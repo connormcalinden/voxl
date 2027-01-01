@@ -76,6 +76,10 @@ impl AppModel {
     fn sessions_of(&self, ids: &[Uuid]) -> Vec<Rc<Session>> {
         ids.iter().filter_map(|id| self.session(*id)).collect()
     }
+    /// All open machines in tab order, including those in their own windows.
+    pub fn tab_order(&self) -> Vec<Uuid> {
+        self.library.borrow().tabs.clone()
+    }
     /// The main window's tabs.
     pub fn tabs(&self) -> Vec<Rc<Session>> {
         let ids = self.library.borrow().shown();

@@ -1,0 +1,173 @@
+use super::tile::{CAPTION, Tile};
+use crate::model::AppModel;
+use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use uuid::Uuid;
+use voxl_client_core::grid::{Direction, MachineGrid};
+
+mod imp {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    pub struct Tiles {
+        pub(super) items: RefCell<Vec<Tile>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Tiles {
+        const NAME: &'static str = "VoxlOverviewTiles";
+        type Type = super::Tiles;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Tiles {
+        fn dispose(&self) {
+            self.items.borrow_mut().clear();
+        }
+    }
+
+    impl WidgetImpl for Tiles {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, direction: gtk::Orientation, width: i32) -> (i32, i32, i32, i32) {
+            // Tell the viewport how tall the grid is with its smallest pictures.
+            let min = if direction == gtk::Orientation::Vertical && width > 0 {
+                self.obj().layout(width, 0).height as i32
+            } else {
+                0
+            };
+            (min, min, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, _: i32) {
+            let layout = self.obj().layout(width, height);
+            for (item, r) in self.items.borrow().iter().zip(layout.pictures) {
+                let rect = gtk::Allocation::new(
+                    r.x as i32,
+                    r.y as i32,
+                    r.width as i32,
+                    r.height as i32 + CAPTION,
+                );
+                item.button.size_allocate(&rect, -1);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Tiles(ObjectSubclass<imp::Tiles>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Tiles {
+    fn layout(&self, width: i32, height: i32) -> MachineGrid {
+        let aspects: Vec<_> = self.imp().items.borrow().iter().map(|t| t.aspect).collect();
+        MachineGrid::new(&aspects, width.into(), height.into(), CAPTION.into())
+    }
+
+    pub fn clear(&self) {
+        self.imp().items.borrow_mut().clear();
+    }
+
+    pub fn refresh(&self, model: &Rc<AppModel>, opening: bool) {
+        let expanded: HashSet<_> = model.expanded().iter().map(|s| s.id).collect();
+        let open: HashMap<_, _> = model
+            .tab_order()
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        let mut machines = model.machines();
+        machines.sort_by_key(|m| open.get(&m.id).copied().unwrap_or(usize::MAX));
+
+        let mut old: HashMap<_, _> = self
+            .imp()
+            .items
+            .take()
+            .into_iter()
+            .map(|t| (t.id, t))
+            .collect();
+        let selected = if opening {
+            model.selected().map(|s| Some(s.id))
+        } else {
+            old.values().find(|t| t.button.is_focus()).map(|t| t.id)
+        };
+        let mut items = Vec::with_capacity(machines.len() + 1);
+        for machine in machines {
+            let id = Some(machine.id);
+            let mut tile = old.remove(&id).unwrap_or_else(|| Tile::new(id, model));
+            tile.show(
+                &machine.name,
+                model.session(machine.id).as_ref(),
+                expanded.contains(&machine.id),
+            );
+            items.push(tile);
+        }
+        items.push(old.remove(&None).unwrap_or_else(|| Tile::new(None, model)));
+        drop(old);
+        let mut previous = None;
+        for tile in &items {
+            tile.button.insert_after(self, previous);
+            previous = Some(&tile.button);
+        }
+        let target = items
+            .iter()
+            .find(|t| Some(t.id) == selected)
+            .unwrap_or(&items[0])
+            .button
+            .clone();
+        self.imp().items.replace(items);
+        self.queue_resize();
+        self.preview(true);
+        target.grab_focus();
+    }
+
+    pub fn update(&self, model: &AppModel, id: Uuid) {
+        let mut items = self.imp().items.borrow_mut();
+        if let Some(tile) = items.iter_mut().find(|t| t.id == Some(id))
+            && let Some(machine) = model.machine(id)
+        {
+            let aspect = tile.aspect;
+            tile.show(
+                &machine.name,
+                model.session(id).as_ref(),
+                model.expanded().iter().any(|s| s.id == id),
+            );
+            if tile.aspect != aspect {
+                self.queue_resize();
+            }
+        }
+    }
+
+    pub fn preview(&self, on: bool) {
+        let on = on
+            && self.is_mapped()
+            && self.toplevel().is_some_and(|t| {
+                !t.state()
+                    .intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
+            });
+        for tile in self.imp().items.borrow().iter() {
+            tile.preview(on);
+        }
+    }
+
+    pub fn toplevel(&self) -> Option<gdk::Toplevel> {
+        self.native()?.surface()?.dynamic_cast().ok()
+    }
+
+    pub fn navigate(&self, direction: Direction) {
+        let items = self.imp().items.borrow();
+        let Some(index) = items.iter().position(|t| t.button.is_focus()) else {
+            return;
+        };
+        let next = self
+            .layout(self.width(), self.height())
+            .move_from(index, direction);
+        items[next].button.grab_focus();
+    }
+}

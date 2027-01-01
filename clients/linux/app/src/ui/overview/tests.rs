@@ -1,0 +1,142 @@
+//! Run the test executable with test-desktop.sh and --ignored ui::overview.
+use super::*;
+use parking_lot::Mutex;
+use std::{
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use voxl_client_core::{
+    library::{Library, Machine, MachineStore},
+    secrets::{SecretError, SecretStore},
+};
+
+#[derive(Default)]
+struct Secrets(Mutex<Vec<Uuid>>);
+
+impl SecretStore for Secrets {
+    fn password(&self, id: Uuid) -> Result<Option<String>, SecretError> {
+        self.0.lock().push(id);
+        // Stop here, before a network connection can be made.
+        Err(SecretError("test".into()))
+    }
+    fn set_password(&self, _: &str, _: Uuid) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
+
+fn until(condition: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < end, "timed out");
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn input(args: &str) {
+    assert!(
+        Command::new("voxl-input")
+            .args(args.split_whitespace())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+#[ignore = "needs a private Wayland desktop and voxl-input"]
+fn choose_and_cancel() {
+    let dir = std::env::var("VOXL_TEST_ROOT").expect("run with test-desktop.sh");
+    adw::init().unwrap();
+    let store = MachineStore::new(std::path::Path::new(&dir).join("overview"));
+    let mut library = Library::default();
+    for i in 0..60 {
+        library.machines.push(Machine {
+            id: Uuid::new_v4(),
+            name: format!("Desktop {i}"),
+            url: "http://127.0.0.1:1".parse().unwrap(),
+            certificate: None,
+            os: None,
+        });
+    }
+    let a = library.machines[2].id;
+    let b = library.machines[1].id;
+    let c = library.machines[0].id;
+    library.tabs = vec![a, b];
+    library.selected = Some(a);
+    store.save(&library).unwrap();
+    let secrets = Arc::new(Secrets::default());
+    let model = AppModel::new(store, secrets.clone());
+    model.restore();
+    let desktop = model.selected().unwrap().view.widget().clone();
+    let overlay = gtk::Overlay::builder().child(&desktop).build();
+    let panel = super::overlay(&model).downcast::<gtk::Revealer>().unwrap();
+    overlay.add_overlay(&panel);
+    let window = gtk::Window::builder()
+        .child(&overlay)
+        .default_width(640)
+        .default_height(400)
+        .build();
+    window.present();
+    until(|| window.is_active() && secrets.0.lock().len() == 2);
+    model.set_showing_all(true);
+    until(|| panel.is_child_revealed());
+    let scroll = panel.child().and_downcast::<gtk::ScrolledWindow>().unwrap();
+    let viewport = scroll.child().and_downcast::<gtk::Viewport>().unwrap();
+    let grid = viewport.child().and_downcast::<Tiles>().unwrap();
+    until(|| grid.height() > scroll.height() && scroll.height() > 0);
+    let first = grid.first_child().unwrap();
+    let second = first.next_sibling().unwrap();
+    let saved = second.next_sibling().unwrap();
+    assert!(first.is_focus());
+    assert_eq!(
+        saved.tooltip_text().as_deref(),
+        Some("Desktop 0, Not Connected")
+    );
+    assert!(model.session(c).is_none());
+    assert!(!secrets.0.lock().contains(&c));
+
+    model.expand(a);
+    assert!(first.is_focus());
+    assert!(first.tooltip_text().unwrap().starts_with("Desktop 2,"));
+    model.put_back(a);
+    model.select(a);
+    input("key 106");
+    until(|| second.is_focus());
+    input("key 1");
+    until(|| !model.is_showing_all());
+    assert_eq!(model.selected().unwrap().id, a);
+    assert!(desktop.is_focus());
+
+    // Reopen while the fade is still running. Closing a tab keeps its tile.
+    model.set_showing_all(true);
+    model.close(b);
+    assert!(grid.first_child().unwrap().is_focus());
+    assert_eq!(
+        grid.first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap()
+            .tooltip_text()
+            .as_deref(),
+        Some("Desktop 0, Not Connected")
+    );
+    input("key 108 key 108 key 108 key 108");
+    until(|| scroll.vadjustment().value() > 0.0);
+    input("key 1");
+    until(|| !model.is_showing_all());
+    gtk::Settings::default()
+        .unwrap()
+        .set_gtk_enable_animations(false);
+    model.set_showing_all(true);
+    until(|| panel.is_child_revealed());
+    input("key 106 key 28");
+    until(|| !model.is_showing_all() && secrets.0.lock().contains(&c));
+    assert_eq!(model.selected().unwrap().id, c);
+    assert_eq!(secrets.0.lock().len(), 3);
+    model.set_showing_all(true);
+    window.close();
+    until(|| !model.is_showing_all());
+}
