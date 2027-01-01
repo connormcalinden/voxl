@@ -6,9 +6,7 @@ type Point = (i32, i32);
 
 #[derive(Default)]
 pub(super) struct Pointer {
-    pending: Cell<Option<Point>>,
     last: Cell<Option<Point>>,
-    scheduled: Cell<bool>,
 }
 
 impl Pointer {
@@ -21,7 +19,9 @@ impl Pointer {
             if s.input.accepts(&s)
                 && let Some(at) = s.view.desktop_point(x, y)
             {
-                s.input.pointer.queue(&s, at);
+                // GDK already compresses pointer motion. Waiting for another
+                // frame tick here delays even an otherwise idle desktop.
+                s.input.pointer.send(&s, at);
             }
         };
         motion.connect_enter(moved.clone());
@@ -45,20 +45,26 @@ impl Pointer {
                 }
                 let down = event.event_type() == gdk::EventType::ButtonPress;
                 if down {
-                    s.view.widget().grab_focus();
+                    if !in_use(&s) {
+                        return glib::Propagation::Proceed;
+                    }
+                    if number == 1 {
+                        s.view.widget().grab_focus();
+                    }
                     s.input.sync_pointer_modifiers(&s, event);
                 }
                 let command = s.input.held.borrow_mut().button(number, down);
                 if let Some(command) = command {
-                    pointer.flush(&s);
                     if let Some(at) = position(&s, event) {
                         pointer.send(&s, at);
                     }
                     s.send(command);
                 }
             } else if let Some(wheel) = event.downcast_ref::<gdk::ScrollEvent>() {
+                if !in_use(&s) {
+                    return glib::Propagation::Proceed;
+                }
                 s.input.sync_pointer_modifiers(&s, event);
-                pointer.flush(&s);
                 if let Some(at) = position(&s, event) {
                     pointer.send(&s, at);
                 }
@@ -75,32 +81,6 @@ impl Pointer {
         widget.add_controller(events);
     }
 
-    fn queue(&self, s: &Rc<Session>, at: Point) {
-        self.pending.set(Some(at));
-        if self.scheduled.replace(true) {
-            return;
-        }
-        let weak = Rc::downgrade(s);
-        s.view.widget().add_tick_callback(move |_, _| {
-            if let Some(s) = weak.upgrade() {
-                let pointer = &s.input.pointer;
-                pointer.scheduled.set(false);
-                if s.input.accepts(&s) {
-                    pointer.flush(&s);
-                } else {
-                    pointer.clear();
-                }
-            }
-            glib::ControlFlow::Break
-        });
-    }
-
-    fn flush(&self, s: &Session) {
-        if let Some(at) = self.pending.take() {
-            self.send(s, at);
-        }
-    }
-
     fn send(&self, s: &Session, (x, y): Point) {
         if self.last.replace(Some((x, y))) != Some((x, y)) {
             s.send(Command::Move { x, y });
@@ -108,9 +88,21 @@ impl Pointer {
     }
 
     pub(super) fn clear(&self) {
-        self.pending.set(None);
         self.last.set(None);
     }
+}
+
+// A compositor can deliver scroll and secondary clicks to the window underneath.
+// When an unrelated app is active, scrolling the hovered desktop is still useful.
+fn in_use(s: &Session) -> bool {
+    let Some(window) = s.view.widget().root().and_downcast::<gtk::Window>() else {
+        return false;
+    };
+    window.is_active()
+        || !gtk::Window::list_toplevels().iter().any(|w| {
+            w.downcast_ref::<gtk::Window>()
+                .is_some_and(|w| w.is_active())
+        })
 }
 
 fn position(s: &Session, event: &gdk::Event) -> Option<Point> {

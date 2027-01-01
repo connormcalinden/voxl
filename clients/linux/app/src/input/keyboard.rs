@@ -80,7 +80,7 @@ impl Keyboard {
             let Some(s) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if !s.input.accepts(&s) || !s.view.widget().has_focus() {
+            if !s.input.is_enabled() || !s.is_visible() || !s.view.widget().has_focus() {
                 return glib::Propagation::Proceed;
             }
             let keyboard = &s.input.keyboard;
@@ -90,7 +90,11 @@ impl Keyboard {
             if !s.input.keyboard_enabled() {
                 return glib::Propagation::Proceed;
             }
-            keyboard.handle(&s, key);
+            // Don't let Tab or Space move focus to the toolbar while the first
+            // whole picture is on its way, or let early keys reach the machine.
+            if s.input.accepts(&s) {
+                keyboard.handle(&s, key);
+            }
             glib::Propagation::Stop
         });
         // Application accelerators are capture controllers on the window. Run
