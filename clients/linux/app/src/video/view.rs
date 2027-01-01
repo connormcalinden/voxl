@@ -44,7 +44,16 @@ impl Frames for Inbox {
         self.pending.lock().canvas.end(stream);
     }
 
-    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>, timing: Option<Timing>) {
+    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>) {
+        self.frame_with_timing(stream, stripes, None);
+    }
+
+    fn frame_with_timing(
+        &self,
+        stream: u64,
+        stripes: Vec<(usize, Picture)>,
+        timing: Option<Timing>,
+    ) {
         let mut pending = self.pending.lock();
         let mut changed = false;
         for (i, picture) in stripes {
@@ -515,11 +524,18 @@ impl StreamView {
             }
         }
     }
-    pub fn connect_sharpening_changed(&self, f: impl Fn(bool) + 'static) {
-        self.widget
+    pub fn on_sharpening_change(&self, owner: &impl IsA<gtk::Widget>, f: impl Fn(bool) + 'static) {
+        let id = self
+            .widget
             .imp()
             .sharpening_changed
             .connect(move |on| f(*on));
+        let weak = self.widget.downgrade();
+        owner.connect_destroy(move |_| {
+            if let Some(widget) = weak.upgrade() {
+                widget.imp().sharpening_changed.disconnect(id);
+            }
+        });
     }
     pub fn set_interactive(&self, on: bool) {
         if self.widget.imp().interactive.replace(on) != on {

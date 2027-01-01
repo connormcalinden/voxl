@@ -18,6 +18,7 @@ use voxl_client_core::stream::{FrameAssembler, VideoStream};
 // See src/video.rs::stripe_layout.
 const MAX_STRIPES: usize = 16;
 const MAX_FRAMES: usize = 12;
+const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// A cheap handle to the decoder's thread, which ends with the last handle.
@@ -58,22 +59,26 @@ impl Inbox {
     }
 
     fn request(&mut self) {
-        if self
-            .asked
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
-        {
+        if self.asked.is_none_or(|t| t.elapsed() >= KEYFRAME_INTERVAL) {
             self.asked = Some(Instant::now());
             self.send(Command::Keyframe);
         }
     }
 
-    fn import_failed(&mut self, stream: u64) {
-        if self.id() == Some(stream) && !self.no_dmabuf {
-            self.no_dmabuf = true;
-            // Even a still desktop needs the failed surfaces replaced.
-            self.asked = None;
-            self.request();
+    fn import_failed(&mut self, stream: u64) -> Option<Duration> {
+        if self.id() != Some(stream) || self.no_dmabuf {
+            return None;
         }
+        self.no_dmabuf = true;
+        // A still desktop needs a software IDR even if the failed picture
+        // was itself the response to a recent recovery request.
+        if let Some(last) = self.asked
+            && let Some(wait) = KEYFRAME_INTERVAL.checked_sub(last.elapsed())
+        {
+            return Some(wait);
+        }
+        self.request();
+        None
     }
 
     fn reset(&mut self) {
@@ -141,9 +146,20 @@ impl Decoder {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let weak = Arc::downgrade(&inbox);
         frames.on_dmabuf_failure(Arc::new(move |stream| {
-            if let Some(q) = weak.upgrade() {
-                q.lock().import_failed(stream);
-            }
+            let Some(q) = weak.upgrade() else { return };
+            let Some(delay) = q.lock().import_failed(stream) else {
+                return;
+            };
+            let weak = weak.clone();
+            // GLib rounds the interval down to whole milliseconds.
+            glib::timeout_add_once(delay + Duration::from_millis(1), move || {
+                if let Some(q) = weak.upgrade() {
+                    let mut q = q.lock();
+                    if q.id() == Some(stream) {
+                        q.request();
+                    }
+                }
+            });
         }));
         let (wake, calls) = async_channel::bounded(1);
         let worker = inbox.clone();
@@ -165,7 +181,6 @@ impl Decoder {
         inbox.stream = Some(stream);
         inbox.last = None;
         inbox.slow = false;
-        inbox.asked = None;
         let _ = self.wake.try_send(());
     }
 
@@ -271,7 +286,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                     });
                 drop(q);
                 if !frame.parts.is_empty() {
-                    frames.frame(s.id, frame.parts, timing);
+                    frames.frame_with_timing(s.id, frame.parts, timing);
                 }
                 let mut q = inbox.lock();
                 if generation == q.generation {

@@ -79,7 +79,15 @@ pub trait Frames: Send + Sync + 'static {
     fn on_dmabuf_failure(&self, _notify: Arc<dyn Fn(u64) + Send + Sync>) {}
     fn began(&self, stream: VideoStream);
     /// The stripes of one whole frame that changed: (stripe index, picture).
-    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>, timing: Option<Timing>);
+    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>);
+    fn frame_with_timing(
+        &self,
+        stream: u64,
+        stripes: Vec<(usize, Picture)>,
+        _timing: Option<Timing>,
+    ) {
+        self.frame(stream, stripes);
+    }
     fn ended(&self, stream: u64);
 }
 

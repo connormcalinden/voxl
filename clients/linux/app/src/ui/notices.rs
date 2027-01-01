@@ -59,7 +59,7 @@ pub fn overlay(model: &Rc<AppModel>, session: &Rc<Session>) -> gtk::Widget {
         }
     });
     let (mic, row) = (mic.downgrade(), sharpen.downgrade());
-    session.view.connect_sharpening_changed(move |on| {
+    session.view.on_sharpening_change(&sharpen, move |on| {
         let Some(row) = row.upgrade() else { return };
         if mic.upgrade().is_some_and(|mic| mic.is_visible()) {
             return;

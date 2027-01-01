@@ -47,7 +47,7 @@ struct Sink {
 
 impl Frames for Sink {
     fn began(&self, _: VideoStream) {}
-    fn frame(&self, id: u64, parts: Updates, _: Option<Timing>) {
+    fn frame(&self, id: u64, parts: Updates) {
         self.frames.lock().push((id, parts));
     }
     fn ended(&self, _: u64) {}
@@ -476,4 +476,25 @@ fn large_bands_prefer_hardware_unless_overridden() {
         assert!(prefer_hardware(&s, "vaapi"));
         assert!(!prefer_hardware(&s, "software"));
     }
+}
+
+#[test]
+fn import_failure_and_stream_restart_respect_the_keyframe_limit() {
+    let (decoder, _, received) = setup(1);
+    {
+        let mut q = decoder.inbox.lock();
+        q.request();
+        assert!(q.import_failed(6).is_none());
+        assert!(!q.no_dmabuf);
+        assert!(q.import_failed(7).is_some());
+        assert!(q.no_dmabuf);
+        assert!(q.import_failed(7).is_none());
+    }
+    decoder.begin(stream(8, 1));
+    let mut q = decoder.inbox.lock();
+    q.request();
+    assert_eq!(received.try_iter().collect::<Vec<_>>(), [Command::Keyframe]);
+    q.asked = Some(Instant::now() - KEYFRAME_INTERVAL);
+    q.request();
+    assert_eq!(received.try_recv(), Ok(Command::Keyframe));
 }
