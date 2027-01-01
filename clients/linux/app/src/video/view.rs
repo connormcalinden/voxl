@@ -176,12 +176,15 @@ impl ScreenWidget {
         let scale = self.scale();
         // At fractional scale the widget may itself start halfway through a backing
         // pixel (e.g. under a title bar). Align the picture in surface coordinates.
-        let origin = self
+        let (x, y) = self
             .native()
-            .and_then(|n| n.dynamic_cast::<gtk::Widget>().ok())
-            .and_then(|w| self.compute_point(&w, &graphene::Point::new(0., 0.)));
-        let x = origin.as_ref().map_or(0., |p| p.x() as f64 * scale);
-        let y = origin.as_ref().map_or(0., |p| p.y() as f64 * scale);
+            .and_then(|native| {
+                let (sx, sy) = native.surface_transform();
+                let widget = native.dynamic_cast::<gtk::Widget>().ok()?;
+                let p = self.compute_point(&widget, &graphene::Point::new(0., 0.))?;
+                Some(((p.x() as f64 - sx) * scale, (p.y() as f64 - sy) * scale))
+            })
+            .unwrap_or_default();
         let mut fit = DesktopFit::new(
             width,
             height,
@@ -340,12 +343,9 @@ impl ScreenWidget {
             logical(fit.width),
             logical(fit.height),
         );
-        if (image.texture.width(), image.texture.height()) == (fit.width as i32, fit.height as i32)
-        {
-            snapshot.append_scaled_texture(&image.texture, gtk::gsk::ScalingFilter::Nearest, &rect);
-        } else {
-            snapshot.append_texture(&image.texture, &rect);
-        }
+        // append_scaled_texture would resample to logical pixels before GTK applies
+        // the surface scale. Keep the native resolution all the way to the window.
+        snapshot.append_texture(&image.texture, &rect);
         if imp.shown.get() {
             self.after_paint(&image.stream, self.upcast_ref());
         }

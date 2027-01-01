@@ -210,6 +210,76 @@ fn synthetic_desktop() {
     pump(|| presented.borrow().len() == 2);
     assert_eq!(&*presented.borrow(), &[1, 2]);
     check_rows(&image(), [255, 255, 255], [255, 0, 0]);
+    // No filtering at 1:1, including at a fractional window scale. The two stripes
+    // deliberately meet away from the midpoint. This also exercises planar 4:2:0.
+    let scale = view.widget.scale();
+    let width = (view.widget.width() as f64 * scale).round() as u32;
+    let height = (view.widget.height() as f64 * scale).round() as u32;
+    let split = height / 2 - 2;
+    view.set_desktop(width, height);
+    frames.began(VideoStream {
+        id: 3,
+        width,
+        height,
+        stripes: vec![(0, split).into(), (split, height - split).into()],
+    });
+    let checker = |y0: u32, rows: u32| {
+        let data = (y0..y0 + rows)
+            .flat_map(|y| (0..width).map(move |x| if (x + y) % 2 == 0 { 0 } else { 255 }))
+            .collect::<Vec<_>>();
+        let luma = Plane {
+            data: data.into(),
+            stride: width as usize,
+        };
+        let stride = width.div_ceil(2) as usize;
+        let chroma = Plane {
+            data: vec![128; stride * rows.div_ceil(2) as usize].into(),
+            stride,
+        };
+        Picture {
+            width,
+            height: rows,
+            colour: Colour {
+                matrix: Matrix::Bt601,
+                full_range: true,
+            },
+            pixels: Pixels::Planar {
+                chroma_444: false,
+                planes: [luma, chroma.clone(), chroma],
+            },
+        }
+    };
+    frames.frame(
+        3,
+        vec![(0, checker(0, split)), (1, checker(split, height - split))],
+    );
+    pump(|| presented.borrow().len() == 3);
+    assert_eq!(view.desktop_per_view(), scale);
+    let native = image();
+    assert_eq!(
+        (native.width(), native.height()),
+        (width as i32, height as i32)
+    );
+    let snap = gtk::Snapshot::new();
+    snap.scale(scale as f32, scale as f32);
+    let paintable = gtk::WidgetPaintable::new(Some(view.widget()));
+    paintable.snapshot(
+        &snap,
+        view.widget().width() as f64,
+        view.widget().height() as f64,
+    );
+    let node = snap.to_node().unwrap();
+    let dst = w.renderer().unwrap().render_texture(&node, None);
+    assert_eq!((dst.width(), dst.height()), (width as i32, height as i32));
+    let (data, stride) = gdk::TextureDownloader::new(&dst).download_bytes();
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            assert_eq!(
+                data[y * stride + x * 4],
+                if (x + y) % 2 == 0 { 0 } else { 255 }
+            );
+        }
+    }
     if std::env::var_os("SHOT").is_some() {
         let start = Instant::now();
         pump(|| start.elapsed() >= Duration::from_secs(3));
@@ -226,16 +296,17 @@ fn synthetic_desktop() {
         .child(&picture)
         .build();
     overview.present();
-    frames.began(stream(3));
+    view.set_desktop(8, 8);
+    frames.began(stream(4));
     frames.frame(
-        3,
+        4,
         vec![
             (0, stripe(81, 90, 240, Matrix::Bt601, false, true)),
             (1, stripe(18, 255, 116, Matrix::Bt709, true, false)),
         ],
     );
-    pump(|| presented.borrow().len() == 3);
-    assert_eq!(&*presented.borrow(), &[1, 2, 3]);
+    pump(|| presented.borrow().len() == 4);
+    assert_eq!(&*presented.borrow(), &[1, 2, 3, 4]);
     check_rows(&image(), [255, 0, 0], [0, 0, 254]);
     overview.close();
     w.close();

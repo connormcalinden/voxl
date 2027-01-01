@@ -156,6 +156,8 @@ impl Renderer {
                 Some(output),
                 0,
             );
+            // NV12 leaves the third sampler unused. Never leave the render target on it.
+            gl.bind_texture(TEXTURE_2D, None);
             let result = self.compose(stream, pictures, w, h, sharpen);
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
