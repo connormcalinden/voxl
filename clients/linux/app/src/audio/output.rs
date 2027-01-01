@@ -2,7 +2,7 @@
 //! PipeWire delivers process on this loop too, so its real-time thread never
 //! touches the decoder or the packet queue.
 use super::buffer::{FRAME, Jitter, RATE, STRIDE};
-use super::{MAX_AGE, Packet};
+use super::{MAX_AGE, PACKETS, Packet};
 use async_channel::Receiver;
 use pipewire as pw;
 use pw::properties::properties;
@@ -111,7 +111,7 @@ pub(super) fn play(
     let mut last_sound = last_packet;
     while visible.load(Relaxed) == generation && !packets.is_closed() {
         // Bound work per iteration, even on a connection flooding us with data.
-        for _ in 0..12 {
+        for _ in 0..PACKETS {
             let Ok(packet) = packets.try_recv() else {
                 break;
             };

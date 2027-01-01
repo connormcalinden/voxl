@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 pub(super) const RATE: u32 = 48_000;
 pub(super) const FRAME: usize = 480;
+pub(super) const DOUBLE: usize = 2 * FRAME;
 const START: usize = 4 * FRAME;
 const MAX_TARGET: usize = 8 * FRAME;
 const LIMIT: usize = 12 * FRAME;
@@ -26,7 +27,7 @@ impl Jitter {
     pub fn new() -> Result<Self, opus::Error> {
         Ok(Self {
             decoder: Decoder::new(RATE, Channels::Stereo)?,
-            pcm: VecDeque::with_capacity(LIMIT + FRAME),
+            pcm: VecDeque::with_capacity(LIMIT + DOUBLE),
             quiet_frames: 0,
             playing: false,
             waited: 0,
@@ -51,12 +52,14 @@ impl Jitter {
     }
 
     pub fn push(&mut self, packet: &[u8]) -> bool {
-        let mut samples = [0.0; FRAME * 2];
-        if self.decoder.decode_float(packet, &mut samples, false).ok() != Some(FRAME) {
+        let mut decoded = [0.0; DOUBLE * 2];
+        let Ok(count @ (FRAME | DOUBLE)) = self.decoder.decode_float(packet, &mut decoded, false)
+        else {
             return false;
-        }
+        };
+        let samples = &decoded[..count * 2];
         if samples.iter().all(|s| s.abs() < 1e-4) {
-            self.quiet_frames = self.quiet_frames.saturating_add(1);
+            self.quiet_frames = self.quiet_frames.saturating_add(count / FRAME);
         } else {
             self.quiet_frames = 0;
         }
@@ -117,6 +120,11 @@ impl Jitter {
                 }
                 out.fill(0);
                 return;
+            }
+            // Device setup or a long network gap can deliver a burst. Don't
+            // spend seconds correcting delay we can discard before starting.
+            if self.pcm.len() > MAX_TARGET {
+                self.pcm.drain(..self.pcm.len() - self.target);
             }
             self.waited = 0;
             self.playing = true;

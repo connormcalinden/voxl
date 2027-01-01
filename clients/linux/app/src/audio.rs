@@ -1,16 +1,17 @@
 //! Desktop sound. Session opts in with au,1. The connection strips the 0x02 byte.
-//! As in web/src/worker.ts, each remaining packet is 10 ms of stereo Opus.
+//! The server sends 10 ms of stereo Opus. Also accept 20 ms packets (the test server).
 
 mod buffer;
 mod output;
 
 use async_channel::{Receiver, Sender};
-use buffer::{FRAME, Jitter, RATE};
+use buffer::{DOUBLE, FRAME, Jitter, RATE};
 use bytes::Bytes;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+const PACKETS: usize = 12;
 const MAX_AGE: Duration = Duration::from_millis(120);
 
 struct Packet {
@@ -45,12 +46,15 @@ impl Player {
         let generation = self.0.generation.load(Relaxed);
         if generation.is_multiple_of(2)
             || !(1..=4000).contains(&bytes.len())
-            || opus::packet::get_nb_samples(&bytes, RATE).ok() != Some(FRAME)
+            || !matches!(
+                opus::packet::get_nb_samples(&bytes, RATE),
+                Ok(FRAME | DOUBLE)
+            )
         {
             return;
         }
         let sender = self.0.sender.get_or_init(|| {
-            let (sender, receiver) = async_channel::bounded(12);
+            let (sender, receiver) = async_channel::bounded(PACKETS);
             let visible = self.0.generation.clone();
             let _ = std::thread::Builder::new()
                 .name("voxl sound".into())
@@ -89,5 +93,35 @@ fn run(packets: Receiver<Packet>, visible: Arc<AtomicUsize>) {
         }
         let Ok(next) = Jitter::new() else { return };
         audio = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opus::{Application, Channels, Encoder};
+
+    #[test]
+    fn visible_only_and_hiding_invalidates_queued_packets() {
+        // Substitute a receiver so this never opens PipeWire.
+        let player = Player::new();
+        let (tx, rx) = async_channel::bounded(2);
+        assert!(player.0.sender.set(tx).is_ok());
+        let mut encoder = Encoder::new(RATE, Channels::Stereo, Application::Audio).unwrap();
+        let packet = Bytes::from(encoder.encode_vec(&[300; DOUBLE * 2], 4000).unwrap());
+        player.push(packet.clone());
+        assert!(rx.is_empty());
+        player.set_audible(true);
+        player.push(Bytes::new());
+        player.push(Bytes::from_static(&[0; 4001]));
+        assert!(rx.is_empty());
+        player.clone().push(packet.clone());
+        let old = rx.try_recv().unwrap();
+        let mut audio = Jitter::new().unwrap();
+        assert!(audio.start(&old.bytes));
+        player.set_audible(false);
+        player.set_audible(true);
+        player.push(packet);
+        assert_ne!(old.generation, rx.try_recv().unwrap().generation);
     }
 }
