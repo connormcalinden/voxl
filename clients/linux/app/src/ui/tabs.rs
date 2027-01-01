@@ -14,10 +14,11 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
         .spacing(3)
         .accessible_role(gtk::AccessibleRole::TabList)
         .build();
+    let viewport = gtk::Viewport::builder().child(&track).build();
     let scroll = gtk::ScrolledWindow::builder()
         .hexpand(true)
         .vscrollbar_policy(gtk::PolicyType::Never)
-        .child(&track)
+        .child(&viewport)
         .build();
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     row.append(&scroll);
@@ -31,6 +32,7 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
     let strip = Rc::new(Strip {
         model: model.clone(),
         track,
+        viewport,
         tabs: RefCell::default(),
     });
     strip.sync();
@@ -66,6 +68,7 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
 struct Strip {
     model: Rc<AppModel>,
     track: gtk::Box,
+    viewport: gtk::Viewport,
     tabs: RefCell<HashMap<Uuid, Tab>>,
 }
 
@@ -104,10 +107,11 @@ impl Strip {
             let active = selected == Some(id);
             if active {
                 tab.button.set_state_flags(gtk::StateFlags::CHECKED, false);
-                tab.name.add_css_class("heading");
+                tab.name.remove_css_class("dim-label");
+                self.viewport.scroll_to(&tab.root, None);
             } else {
                 tab.button.unset_state_flags(gtk::StateFlags::CHECKED);
-                tab.name.remove_css_class("heading");
+                tab.name.add_css_class("dim-label");
             }
             tab.button
                 .update_state(&[gtk::accessible::State::Selected(Some(active))]);
@@ -153,10 +157,15 @@ impl Tab {
 
         let dot = gtk::Label::new(Some("●"));
         let expand = icon_button("view-fullscreen-symbolic", "Open in Full Screen Window");
-        let indicator = gtk::Stack::builder().halign(gtk::Align::Start).build();
+        let indicator = gtk::Stack::new();
         indicator.add_named(&dot, Some("status"));
-        indicator.add_named(&expand, Some("expand"));
-        overlay.add_overlay(&indicator);
+        indicator.add_named(
+            &gtk::Image::from_icon_name("view-fullscreen-symbolic"),
+            Some("expand"),
+        );
+        expand.set_child(Some(&indicator));
+        expand.set_halign(gtk::Align::Start);
+        overlay.add_overlay(&expand);
         let close = icon_button("window-close-symbolic", "Close Tab");
         close.set_halign(gtk::Align::End);
         overlay.add_overlay(&close);
@@ -183,6 +192,9 @@ impl Tab {
                 return;
             };
             match gesture.current_button() {
+                gdk::BUTTON_PRIMARY if app.is_showing_all() && app.tabs().len() == 1 => {
+                    app.set_showing_all(false);
+                }
                 gdk::BUTTON_MIDDLE => {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     close_tab(&app, id, &widget);
@@ -356,7 +368,11 @@ fn menu(model: &Rc<AppModel>, id: Uuid, root: &gtk::Widget, x: i32, y: i32) {
     popover.set_has_arrow(false);
     popover.set_parent(root);
     popover.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
-    popover.connect_closed(|p| p.unparent());
+    // GTK dismisses the menu before it dispatches the chosen action.
+    popover.connect_closed(|p| {
+        let menu = p.clone();
+        glib::idle_add_local_once(move || menu.unparent());
+    });
     popover.popup();
 }
 
