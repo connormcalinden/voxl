@@ -93,6 +93,20 @@ fn selection_visibility_and_window_moves() {
     assert!(model.is_showing_all());
     assert!(!main.is_action_enabled("expand"));
     assert!(!two.is_visible());
+    let tile = GtkWindowExt::focus(main).expect("focused tile");
+    WidgetExt::activate_action(main, "win.switcher", None).unwrap();
+    wait_for("switcher", || {
+        GtkWindowExt::focus(main)
+            .is_some_and(|w| w.is_mapped() && w.ancestor(gtk::SearchEntry::static_type()).is_some())
+    });
+    GtkWindowExt::focus(main)
+        .and_then(|w| w.ancestor(gtk::Popover::static_type()))
+        .and_downcast::<gtk::Popover>()
+        .expect("switcher menu")
+        .popdown();
+    wait_for("return to grid", || {
+        tile.is_focus() && model.is_showing_all()
+    });
     app.activate_action("show-machine", Some(&two.id.to_string().to_variant()));
     assert!(two.is_visible());
     WidgetExt::activate_action(main, "win.expand", None).unwrap();

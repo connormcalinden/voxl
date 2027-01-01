@@ -30,6 +30,7 @@ impl Bar {
             watching: Cell::default(),
         });
 
+        bar.restore_focus(win);
         let weak = Rc::downgrade(&bar);
         win.connect_fullscreened_notify(move |win| {
             if let Some(bar) = weak.upgrade() {
@@ -99,6 +100,58 @@ impl Bar {
         bar
     }
 
+    // GTK normally returns focus to the menu button. In this window that
+    // would leave typing disconnected from the desktop or the selected tile.
+    fn restore_focus(self: &Rc<Self>, win: &adw::ApplicationWindow) {
+        let previous = Rc::new(glib::WeakRef::<gtk::Widget>::new());
+        let remembered = previous.clone();
+        let toolbar = self.toolbar.downgrade();
+        win.connect_focus_widget_notify(move |win| {
+            if let Some(focus) = GtkWindowExt::focus(win)
+                && let Some(content) = toolbar.upgrade().and_then(|bar| bar.content())
+                && focus.is_ancestor(&content)
+            {
+                remembered.set(Some(&focus));
+            }
+        });
+        for button in std::iter::once(&self.menu).chain(&self.switcher) {
+            let weak = Rc::downgrade(self);
+            let previous = previous.clone();
+            button.connect_active_notify(move |button| {
+                if button.is_active() {
+                    return;
+                }
+                // Wait for GTK's own focus restoration and any action that
+                // opens another menu, changes the tab or presents a dialog.
+                let weak = weak.clone();
+                let previous = previous.clone();
+                glib::idle_add_local_once(move || {
+                    let Some(bar) = weak.upgrade() else { return };
+                    let Some(win) = bar.toolbar.root().and_downcast::<adw::ApplicationWindow>()
+                    else {
+                        return;
+                    };
+                    if !bar.has_menu()
+                        && win.visible_dialog().is_none()
+                        && let Some(target) = previous.upgrade()
+                        && target.is_visible()
+                        && target.root() == win.root()
+                    {
+                        target.grab_focus();
+                    }
+                });
+            });
+        }
+    }
+
+    fn has_menu(&self) -> bool {
+        self.menu.is_active()
+            || self
+                .switcher
+                .as_ref()
+                .is_some_and(gtk::MenuButton::is_active)
+    }
+
     fn reset(&self) {
         self.reveal.set(BarReveal::default());
         self.down.set(false);
@@ -123,12 +176,7 @@ impl Bar {
             return false;
         }
         let mut reveal = self.reveal.get();
-        let held = self.down.get()
-            || self.menu.is_active()
-            || self
-                .switcher
-                .as_ref()
-                .is_some_and(gtk::MenuButton::is_active);
+        let held = self.down.get() || self.has_menu();
         reveal.update(
             self.depth.get(),
             f64::from(self.toolbar.top_bar_height()),

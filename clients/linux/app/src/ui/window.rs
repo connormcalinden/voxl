@@ -165,6 +165,7 @@ impl Windows {
             }
             ModelChange::Files => {
                 for window in self.all() {
+                    window.refresh_files(&self.model);
                     window.fit(&self.model);
                 }
             }
@@ -293,6 +294,7 @@ struct Window {
     machine: Option<Uuid>,
     bar: Rc<reveal::Bar>,
     tab_menu: gio::Menu,
+    view_menu: gio::Menu,
     row: gtk::Box,
     header: adw::HeaderBar,
     fitted: Cell<Option<geometry::Fit>>,
@@ -307,10 +309,12 @@ impl Window {
         let toolbar = adw::ToolbarView::new();
         let header = adw::HeaderBar::new();
         let tab_menu = gio::Menu::new();
+        let view_menu = gio::Menu::new();
+        view_menu.append(Some(actions::files_label(model)), Some("win.files"));
         let menu = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .tooltip_text("Main Menu")
-            .menu_model(&actions::menu(own.is_some(), &tab_menu))
+            .menu_model(&actions::menu(own.is_some(), &tab_menu, &view_menu))
             .build();
         toolbar.add_top_bar(&header);
         let win = adw::ApplicationWindow::builder()
@@ -367,6 +371,7 @@ impl Window {
             machine: own.map(|s| s.id),
             bar,
             tab_menu,
+            view_menu,
             row,
             header,
             fitted,
@@ -458,6 +463,12 @@ impl Window {
     fn refresh_title(&self, model: &AppModel) {
         let name = self.session(model).map(|s| s.machine().name);
         self.win.set_title(Some(name.as_deref().unwrap_or("voxl")));
+    }
+
+    fn refresh_files(&self, model: &AppModel) {
+        self.view_menu.remove(0);
+        self.view_menu
+            .prepend(Some(actions::files_label(model)), Some("win.files"));
     }
 
     fn refresh_tabs(&self, model: &AppModel) {

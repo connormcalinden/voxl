@@ -44,7 +44,15 @@ impl Windows {
     }
 }
 
-pub(super) fn menu(own: bool, tabs: &gio::Menu) -> gio::Menu {
+pub(super) fn files_label(model: &AppModel) -> &'static str {
+    if model.is_showing_files() {
+        "Hide Files"
+    } else {
+        "Show Files"
+    }
+}
+
+pub(super) fn menu(own: bool, tabs: &gio::Menu, view: &gio::Menu) -> gio::Menu {
     let menu = gio::Menu::new();
     let machines = gio::Menu::new();
     machines.append(Some("Add Machine…"), Some("win.add"));
@@ -59,13 +67,11 @@ pub(super) fn menu(own: bool, tabs: &gio::Menu) -> gio::Menu {
     machines.append_submenu(Some("Machine"), &manage);
     menu.append_section(None, &machines);
 
-    let view = gio::Menu::new();
-    view.append(Some("Show Files"), Some("win.files"));
     view.append(Some("Use Microphone"), Some("win.microphone"));
     view.append(Some("Capture Keyboard"), Some("win.keyboard"));
     view.append(Some("Sharpen Upscaled Video"), Some("win.sharpen"));
     view.append(Some("Full Screen"), Some("win.fullscreen"));
-    menu.append_section(None, &view);
+    menu.append_section(None, view);
 
     let window = gio::Menu::new();
     let go = gio::Menu::new();
@@ -91,6 +97,7 @@ pub(super) fn menu(own: bool, tabs: &gio::Menu) -> gio::Menu {
 
     let app = gio::Menu::new();
     app.append(Some("Show in System Tray"), Some("win.tray"));
+    app.append(Some("Hide voxl"), Some("win.hide"));
     app.append(Some("About voxl"), Some("win.about"));
     app.append(Some("Quit voxl"), Some("app.quit"));
     menu.append_section(None, &app);
@@ -102,9 +109,9 @@ impl Window {
         let shortcuts = SHORTCUTS
             .iter()
             .filter_map(|(name, _)| name.strip_prefix("win."));
-        for name in shortcuts.chain(["edit", "reconnect", "remove", "tray", "about"]) {
+        for name in shortcuts.chain(["edit", "reconnect", "remove", "tray", "hide", "about"]) {
             let action = match name {
-                "files" | "microphone" | "keyboard" | "sharpen" | "fullscreen" | "tray" => {
+                "microphone" | "keyboard" | "sharpen" | "fullscreen" | "tray" => {
                     gio::SimpleAction::new_stateful(name, None, &false.to_variant())
                 }
                 _ => gio::SimpleAction::new(name, None),
@@ -175,11 +182,12 @@ impl Window {
             visible
                 && !overview
                 && (model.is_showing_files() || session.and_then(Session::file_access).is_some()),
-            Some(model.is_showing_files()),
+            None,
         );
         set("fullscreen", visible, Some(self.win.is_fullscreen()));
         set("tray", true, Some(settings::tray()));
         set("add", true, None);
+        set("hide", visible, None);
         set("about", visible, None);
     }
 
@@ -228,6 +236,13 @@ impl Window {
                 settings::set_tray(!settings::tray());
                 windows.tray.apply();
                 windows.refresh_commands();
+            }
+            "hide" => {
+                for window in windows.all() {
+                    if window.win.is_visible() {
+                        window.win.minimize();
+                    }
+                }
             }
             "about" => adw::AboutDialog::builder()
                 .application_name("voxl")
