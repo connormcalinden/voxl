@@ -64,11 +64,7 @@ impl Table {
         self.selection.connect_selection_changed(glib::clone!(
             #[weak]
             panel,
-            move |selection, _, _| {
-                panel
-                    .download
-                    .set_sensitive(!selection.selection().is_empty() && panel.can_download());
-            }
+            move |_, _, _| panel.update_download()
         ));
     }
 
@@ -76,6 +72,10 @@ impl Table {
         if !self.selection.is_selected(index) {
             self.selection.select_item(index, true);
         }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selection.selection().is_empty()
     }
 
     pub fn chosen(&self) -> Vec<RemoteFile> {
@@ -181,4 +181,27 @@ fn modified(ms: f64) -> String {
     let today = glib::DateTime::now_local().is_ok_and(|now| now.ymd() == date.ymd());
     date.format(if today { "%H:%M" } else { "%x" })
         .map_or_else(|_| "–".into(), |s| s.to_string())
+}
+
+#[test]
+#[ignore = "run only under test-desktop.sh"]
+fn refresh_keeps_selection_by_remote_name() {
+    assert!(std::env::var_os("VOXL_TEST_ROOT").is_some());
+    gtk::test_synced(|| {
+        let file = |name: &str| RemoteFile {
+            name: name.into(),
+            is_folder: false,
+            size: 1,
+            modified: 1.0,
+        };
+        let table = Table::new();
+        // Two names look alike after cleaning. Only the one actually chosen is saved.
+        table.fill(vec![file("a"), file("b"), file("a\u{202e}")]);
+        table.selection.select_item(1, false);
+        table.selection.select_item(2, false);
+        table.fill(vec![file("c"), file("a\u{202e}"), file("a"), file("b")]);
+        assert_eq!(table.chosen(), [file("a\u{202e}"), file("b")]);
+        table.fill(vec![file("a")]);
+        assert!(!table.has_selection());
+    });
 }

@@ -51,6 +51,7 @@ pub fn panel(model: &Rc<AppModel>) -> gtk::Widget {
     let root = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .width_request(380)
+        .focusable(true)
         .hexpand(false)
         .css_classes(["view"])
         .visible(false)
@@ -216,6 +217,9 @@ pub fn panel(model: &Rc<AppModel>) -> gtk::Widget {
         #[weak]
         panel,
         move |change| {
+            if *change != ModelChange::Files && !panel.model.is_showing_files() {
+                return;
+            }
             if let ModelChange::Session(id) = change
                 && panel.session().is_none_or(|s| s.id != *id)
             {
@@ -232,9 +236,9 @@ pub fn panel(model: &Rc<AppModel>) -> gtk::Widget {
     root.connect_map(glib::clone!(
         #[strong]
         panel,
-        move |_| {
+        move |root| {
             panel.update();
-            panel.table.view.grab_focus();
+            root.grab_focus();
         }
     ));
     panel.update();
@@ -279,6 +283,14 @@ impl Panel {
         let Some(root) = self.root.upgrade() else {
             return;
         };
+        if !self.model.is_showing_files()
+            && root.is_mapped()
+            && (root.has_focus() || root.focus_child().is_some())
+            && let Some(session) = self.session()
+            && session.view.widget().is_mapped()
+        {
+            session.view.widget().grab_focus();
+        }
         root.set_visible(self.model.is_showing_files());
         if !root.is_mapped() {
             return;
@@ -347,11 +359,15 @@ impl Panel {
         let Some(s) = self.session() else { return };
         if let Some(folder) = folder {
             self.folders.borrow_mut().insert(s.id, folder);
+            if let Some(root) = self.root.upgrade() {
+                root.grab_focus();
+            }
         }
         let folder = self.folder(&s);
         self.place.set_label(&RemotePath::title(&folder));
         self.up.set_sensitive(!folder.is_empty());
         self.table.clear();
+        self.download.set_sensitive(false);
         self.cut_short.set_visible(false);
         self.message.set_label("Loading…");
         self.load();
@@ -392,10 +408,20 @@ impl Panel {
                                     ""
                                 });
                                 panel.cut_short.set_visible(contents.is_cut_short);
+                                let has_files = !contents.files.is_empty();
                                 panel.table.fill(contents.files);
+                                panel.update_download();
+                                // Keep the keyboard in the table after changing folders,
+                                // unless the user went elsewhere while it was loading.
+                                if has_files
+                                    && panel.root.upgrade().is_some_and(|root| root.is_focus())
+                                {
+                                    panel.table.view.grab_focus();
+                                }
                             }
                             Err(why) => {
                                 panel.table.clear();
+                                panel.download.set_sensitive(false);
                                 panel.cut_short.set_visible(false);
                                 panel
                                     .message
@@ -412,6 +438,11 @@ impl Panel {
         self.session()
             .and_then(|s| s.file_access())
             .is_some_and(|a| a.download)
+    }
+
+    fn update_download(&self) {
+        self.download
+            .set_sensitive(self.can_download() && self.table.has_selection());
     }
 
     fn open(self: &Rc<Self>) {
@@ -483,6 +514,9 @@ impl Panel {
         };
         let folder = self.folder(&session);
         let files = self.table.chosen();
+        if files.is_empty() {
+            return;
+        }
         glib::spawn_future_local(async move {
             let Ok(Ok(downloads)) = gio::spawn_blocking(|| {
                 let path = glib::user_special_dir(glib::UserDirectory::Downloads)
@@ -494,14 +528,9 @@ impl Panel {
                 return problem(&window, "Downloads isn’t available on this computer.");
             };
             for file in files {
-                let mut to = Destination {
-                    folder: downloads.clone(),
-                    name: saved_name(&file),
-                    conflict: Conflict::KeepBoth,
-                };
-                let path = to.folder.join(&to.name);
-                if let Ok(true) = gio::spawn_blocking(move || path.symlink_metadata().is_ok()).await
-                {
+                let mut to = Destination::new(&downloads, saved_name(&file), Conflict::KeepBoth);
+                let check = to.clone();
+                if let Ok(true) = gio::spawn_blocking(move || check.is_taken()).await {
                     let Some(choice) = ask(&window, &to.name).await else {
                         continue;
                     };

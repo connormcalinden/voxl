@@ -3,16 +3,17 @@
 
 use super::{Conflict, Destination, RemoteFile, Session, saved_name};
 use gtk::{gdk, gio, glib, prelude::*};
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
+use tokio::sync::watch;
 use uuid::Uuid;
 
-type Fetch = Pin<Box<dyn Future<Output = Result<Vec<gio::File>, String>>>>;
+type Batch = Option<Result<gdk::FileList, String>>;
 
 mod imp {
     use super::*;
@@ -20,8 +21,7 @@ mod imp {
 
     #[derive(Default)]
     pub struct Promise {
-        pub fetch: RefCell<Option<Fetch>>,
-        ready: tokio::sync::OnceCell<Result<gdk::FileList, String>>,
+        pub batch: OnceCell<watch::Receiver<Batch>>,
     }
 
     #[glib::object_subclass]
@@ -57,20 +57,21 @@ mod imp {
             stream: &gio::OutputStream,
             priority: glib::Priority,
         ) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>>>> {
-            let (provider, mime, stream) = (self.obj().clone(), mime.to_string(), stream.clone());
+            let mut batch = self.batch.get().expect("drag provider").clone();
+            let (mime, stream) = (mime.to_owned(), stream.clone());
             Box::pin(async move {
-                let imp = provider.imp();
-                let files = imp
-                    .ready
-                    .get_or_init(|| async {
-                        let fetch = imp.fetch.take().ok_or("No files to transfer.")?;
-                        let files = fetch.await?;
-                        Ok(gdk::FileList::from_array(&files))
-                    })
-                    .await
-                    .as_ref()
-                    .map_err(|why| glib::Error::new(gio::IOErrorEnum::Failed, why))?;
-                gdk::content_serialize_future(&stream, &mime, &files.to_value(), priority).await
+                let files = {
+                    let ready = batch.wait_for(Option::is_some).await.map_err(|_| {
+                        glib::Error::new(gio::IOErrorEnum::Cancelled, "Download cancelled.")
+                    })?;
+                    ready
+                        .as_ref()
+                        .expect("ready batch")
+                        .as_ref()
+                        .map_err(|why| glib::Error::new(gio::IOErrorEnum::Failed, why))?
+                        .to_value()
+                };
+                gdk::content_serialize_future(&stream, &mime, &files, priority).await
             })
         }
     }
@@ -80,11 +81,12 @@ glib::wrapper! {
     pub struct Promise(ObjectSubclass<imp::Promise>) @extends gdk::ContentProvider;
 }
 
-fn provider(fetch: Fetch) -> gdk::ContentProvider {
+fn provider() -> (gdk::ContentProvider, watch::Sender<Batch>) {
     use glib::subclass::prelude::*;
     let promise: Promise = glib::Object::new();
-    promise.imp().fetch.replace(Some(fetch));
-    promise.upcast()
+    let (send, receive) = watch::channel(None);
+    promise.imp().batch.set(receive).expect("new drag provider");
+    (promise.upcast(), send)
 }
 
 pub(super) fn promise(
@@ -92,37 +94,48 @@ pub(super) fn promise(
     folder: String,
     files: Vec<RemoteFile>,
 ) -> gdk::ContentProvider {
-    provider(Box::pin(async move {
-        let dir = gio::spawn_blocking(|| create_folder(&base()))
-            .await
-            .map_err(|_| "Couldn’t prepare the download.")?
-            .map_err(|e| e.to_string())?;
-        let mut finished = Vec::new();
-        for file in files {
-            if !session.file_access().is_some_and(|a| a.download) {
-                break;
-            }
-            let to = Destination {
-                folder: dir.clone(),
-                name: saved_name(&file),
-                conflict: Conflict::KeepBoth,
-            };
-            match session.transfers.download(file, folder.clone(), to).await {
-                Ok(path) => finished.push(gio::File::for_path(path)),
-                Err(why) => {
-                    remove(dir);
-                    return Err(why);
-                }
-            }
-        }
-        if finished.is_empty() || !session.file_access().is_some_and(|a| a.download) {
+    let (promise, send) = provider();
+    // Some Dolphin versions wait for URLs before accepting the drag. Give the
+    // download a head start while the pointer travels to the destination.
+    glib::spawn_future_local(async move {
+        let result = fetch(session, folder, files, &send).await;
+        let _ = send.send(Some(result));
+    });
+    promise
+}
+
+async fn fetch(
+    session: Rc<Session>,
+    folder: String,
+    files: Vec<RemoteFile>,
+    send: &watch::Sender<Batch>,
+) -> Result<gdk::FileList, String> {
+    let dir = gio::spawn_blocking(|| create_folder(&base()))
+        .await
+        .map_err(|_| "Couldn’t prepare the download.")?
+        .map_err(|e| e.to_string())?;
+    let mut finished = Vec::new();
+    for file in files {
+        if send.is_closed() || !session.file_access().is_some_and(|a| a.download) {
             remove(dir);
-            return Err("The machine is no longer connected.".into());
+            return Err("Download cancelled.".into());
         }
-        // The drop finishes before the other app has necessarily copied the files.
-        glib::timeout_add_local_once(Duration::from_secs(3600), move || remove(dir));
-        Ok(finished)
-    }))
+        let to = Destination::new(&dir, saved_name(&file), Conflict::KeepBoth);
+        match session.transfers.download(file, folder.clone(), to).await {
+            Ok(path) => finished.push(gio::File::for_path(path)),
+            Err(why) => {
+                remove(dir);
+                return Err(why);
+            }
+        }
+    }
+    if send.is_closed() || finished.is_empty() {
+        remove(dir);
+        return Err("The machine is no longer connected.".into());
+    }
+    // The drop finishes before the other app has necessarily copied the files.
+    glib::timeout_add_local_once(Duration::from_secs(3600), move || remove(dir));
+    Ok(gdk::FileList::from_array(&finished))
 }
 
 fn base() -> PathBuf {
@@ -198,49 +211,50 @@ mod tests {
     #[ignore = "run only under test-desktop.sh"]
     fn delayed_drag_data() {
         assert!(std::env::var_os("VOXL_TEST_ROOT").is_some());
-        gtk::init().expect("private display");
-        glib::MainContext::default().block_on(async {
-            let (send, wait) = async_channel::bounded(1);
-            let promise = provider(Box::pin(async move {
-                wait.recv().await.map_err(|_| "cancelled")?;
-                Ok(vec![
+        gtk::test_synced(|| {
+            glib::MainContext::default().block_on(async {
+                let (promise, send) = provider();
+                let read = |output: &gio::MemoryOutputStream| {
+                    glib::spawn_future_local(promise.write_mime_type_future(
+                        "text/uri-list",
+                        output,
+                        glib::Priority::DEFAULT,
+                    ))
+                };
+                let first = gio::MemoryOutputStream::new_resizable();
+                let second = gio::MemoryOutputStream::new_resizable();
+                let (a, b) = (read(&first), read(&second));
+                glib::timeout_future(Duration::from_millis(10)).await;
+                assert_eq!(first.data_size() + second.data_size(), 0);
+                send.send(Some(Ok(gdk::FileList::from_array(&[
                     gio::File::for_path("/tmp/a b"),
                     gio::File::for_path("/tmp/c.zip"),
-                ])
-            }));
-            let read = |output: &gio::MemoryOutputStream| {
-                glib::spawn_future_local(promise.write_mime_type_future(
-                    "text/uri-list",
-                    output,
-                    glib::Priority::DEFAULT,
-                ))
-            };
-            let first = gio::MemoryOutputStream::new_resizable();
-            let second = gio::MemoryOutputStream::new_resizable();
-            let (a, b) = (read(&first), read(&second));
-            glib::timeout_future(Duration::from_millis(10)).await;
-            assert_eq!(first.data_size() + second.data_size(), 0);
-            send.send(()).await.expect("one batch");
-            a.await.expect("task").expect("first request");
-            b.await.expect("task").expect("second request");
-            let late = gio::MemoryOutputStream::new_resizable();
-            read(&late).await.expect("task").expect("late request");
-            for stream in [first, second, late] {
-                stream.close(gio::Cancellable::NONE).expect("close");
-                assert_eq!(
-                    &*stream.steal_as_bytes(),
-                    b"file:///tmp/a%20b\r\nfile:///tmp/c.zip\r\n"
+                ]))))
+                .expect("one batch");
+                drop(send);
+                a.await.expect("task").expect("first request");
+                b.await.expect("task").expect("second request");
+                let late = gio::MemoryOutputStream::new_resizable();
+                read(&late).await.expect("task").expect("late request");
+                for stream in [first, second, late] {
+                    stream.close(gio::Cancellable::NONE).expect("close");
+                    assert_eq!(
+                        &*stream.steal_as_bytes(),
+                        b"file:///tmp/a%20b\r\nfile:///tmp/c.zip\r\n"
+                    );
+                }
+                let (failed, send) = provider();
+                send.send(Some(Err("interrupted".into())))
+                    .expect("interrupted batch");
+                let output = gio::MemoryOutputStream::new_resizable();
+                assert!(
+                    failed
+                        .write_mime_type_future("text/uri-list", &output, glib::Priority::DEFAULT)
+                        .await
+                        .is_err()
                 );
-            }
-            let failed = provider(Box::pin(async { Err("interrupted".into()) }));
-            let output = gio::MemoryOutputStream::new_resizable();
-            assert!(
-                failed
-                    .write_mime_type_future("text/uri-list", &output, glib::Priority::DEFAULT)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(output.data_size(), 0);
+                assert_eq!(output.data_size(), 0);
+            })
         });
     }
 }
