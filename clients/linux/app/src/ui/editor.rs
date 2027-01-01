@@ -63,7 +63,7 @@ pub fn present(model: &Rc<AppModel>, parent: &gtk::Widget, machine: Option<Machi
     name.add_suffix(&suggestion);
     if let Some(machine) = &machine {
         address.set_text(machine.url.as_str());
-        name.set_text(&machine.name);
+        name.set_text(&machine.name.replace('\0', "�"));
     }
     let fields = adw::PreferencesGroup::builder()
         .description("Enter a host name, IP address or sign-in link.")
@@ -75,6 +75,7 @@ pub fn present(model: &Rc<AppModel>, parent: &gtk::Widget, machine: Option<Machi
     let problem = gtk::Label::builder()
         .wrap(true)
         .wrap_mode(pango::WrapMode::WordChar)
+        .max_width_chars(32)
         .xalign(0.0)
         .css_classes(["error"])
         .build();
@@ -182,8 +183,16 @@ impl Editor {
             && let (Some(password), Some(url)) = (parsed.password, parsed.candidates.first())
         {
             self.address.set_enable_undo(false);
-            self.address.set_text(url.as_str());
+            let invalid = password.chars().any(char::is_control);
+            self.address
+                .set_text(if invalid { "" } else { url.as_str() });
             self.address.set_enable_undo(true);
+            if invalid {
+                self.problem
+                    .set_text("The sign-in link contains an invalid password.");
+                self.problem.set_visible(true);
+                return;
+            }
             self.password.set_text(&password);
         }
         self.refresh();
@@ -269,6 +278,9 @@ impl Editor {
 
     fn save(self: &Rc<Self>, (machine, password): Save) {
         // Once the wallet is writing, a dismissal can no longer undo the change.
+        if let Some(dialog) = self.dialog.upgrade() {
+            dialog.set_focus(gtk::Widget::NONE);
+        }
         self.fields.set_sensitive(false);
         self.cancel.set_sensitive(false);
         self.refresh();
@@ -284,6 +296,7 @@ impl Editor {
                 editor.fields.set_sensitive(true);
                 editor.cancel.set_sensitive(true);
                 editor.refresh();
+                editor.password.grab_focus();
             }
         });
     }
@@ -336,12 +349,18 @@ fn fingerprint(prints: &gtk::Box, title: &str, value: &str) {
         .xalign(0.0)
         .css_classes(["heading"])
         .build();
+    // Keep the same bytes on the same lines in both fingerprints.
+    let mut fingerprint = value.replace('\0', "�");
+    if fingerprint.is_char_boundary(48) {
+        fingerprint.insert(48, '\n');
+    }
     let text = gtk::Label::builder()
-        .label(value)
+        .label(fingerprint)
         .selectable(true)
         .xalign(0.0)
         .wrap(true)
         .wrap_mode(pango::WrapMode::Char)
+        .width_chars(48)
         .max_width_chars(48)
         .css_classes(["monospace", "caption"])
         .build();

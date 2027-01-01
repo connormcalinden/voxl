@@ -79,8 +79,10 @@ impl SecretStore for Wallet {
         secret
             .map(|value| {
                 std::str::from_utf8(value.as_bytes())
+                    .ok()
+                    .filter(|password| !password.chars().any(char::is_control))
                     .map(str::to_owned)
-                    .map_err(|_| SecretError("The saved password isn’t valid text.".into()))
+                    .ok_or_else(|| SecretError("The saved password isn’t valid text.".into()))
             })
             .transpose()
     }
