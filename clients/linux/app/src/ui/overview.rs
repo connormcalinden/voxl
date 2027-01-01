@@ -105,8 +105,14 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
     panel.connect_unmap(glib::clone!(
         #[weak]
         model,
-        move |_| {
+        #[weak]
+        tiles,
+        move |panel| {
             model.set_showing_all(false);
+            tiles.stop_zoom();
+            panel.set_reveal_child(false);
+            panel.set_can_target(false);
+            tiles.clear();
         }
     ));
     panel.connect_child_revealed_notify(glib::clone!(
@@ -164,11 +170,19 @@ fn show(model: &Rc<AppModel>, panel: &gtk::Revealer, tiles: &Tiles) {
     }
     panel.set_can_target(open || tiles.is_mapped());
     panel.set_can_focus(open);
-    panel.set_reveal_child(open);
+    tiles.stop_zoom();
+    if !open {
+        tiles.preview(false);
+    }
+    let zoom = tiles.zoom(model, panel, open);
+    panel.set_transition_duration(if zoom { 0 } else { 150 });
     if open {
+        panel.set_reveal_child(true);
         tiles.refresh(model, true);
     } else {
-        tiles.preview(false);
+        if !zoom {
+            panel.set_reveal_child(false);
+        }
         if !tiles.is_mapped() {
             panel.set_can_target(false);
             tiles.clear();

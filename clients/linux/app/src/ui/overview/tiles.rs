@@ -1,10 +1,18 @@
 use super::tile::{CAPTION, Tile};
 use crate::model::AppModel;
-use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uuid::Uuid;
 use voxl_client_core::grid::{Direction, MachineGrid};
+
+#[derive(Clone, Copy)]
+struct Zoom {
+    id: Uuid,
+    // 0 at the tile, 1 at the desktop.
+    amount: f64,
+    frozen: Option<(i32, i32)>,
+}
 
 mod imp {
     use super::*;
@@ -15,6 +23,8 @@ mod imp {
         pub(super) items: RefCell<Vec<Tile>>,
         pub(super) origin: glib::WeakRef<gtk::Window>,
         pub(super) pointer: Cell<Option<(f64, f64)>>,
+        pub(super) zoom: Cell<Option<Zoom>>,
+        pub(super) tick: Cell<Option<gtk::TickCallbackId>>,
     }
 
     #[glib::object_subclass]
@@ -31,6 +41,35 @@ mod imp {
     }
 
     impl WidgetImpl for Tiles {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let Some(zoom) = self.zoom.get() else {
+                return self.parent_snapshot(snapshot);
+            };
+            let items = self.items.borrow();
+            snapshot.push_opacity(1.0 - zoom.amount);
+            for tile in items.iter() {
+                if tile.id == Some(zoom.id) {
+                    // Fade its caption without drawing a second, stationary desktop.
+                    if let Some(card) = tile.picture.compute_bounds(&*self.obj()) {
+                        snapshot.push_clip(&graphene::Rect::new(
+                            card.x(),
+                            card.y() + card.height(),
+                            card.width(),
+                            CAPTION as f32,
+                        ));
+                        self.obj().snapshot_child(&tile.button, snapshot);
+                        snapshot.pop();
+                    }
+                } else {
+                    self.obj().snapshot_child(&tile.button, snapshot);
+                }
+            }
+            snapshot.pop();
+            if let Some(tile) = items.iter().find(|t| t.id == Some(zoom.id)) {
+                self.obj().draw_zoom(snapshot, tile, zoom.amount);
+            }
+        }
+
         fn request_mode(&self) -> gtk::SizeRequestMode {
             gtk::SizeRequestMode::HeightForWidth
         }
@@ -46,6 +85,11 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, _: i32) {
+            let (width, height) = self
+                .zoom
+                .get()
+                .and_then(|z| z.frozen)
+                .unwrap_or((width, height));
             let layout = self.obj().layout(width, height);
             for (item, r) in self.items.borrow().iter().zip(layout.pictures) {
                 let rect = gtk::Allocation::new(
@@ -95,6 +139,96 @@ impl Tiles {
             }
         });
         self.add_controller(motion);
+    }
+
+    pub fn stop_zoom(&self) {
+        if let Some(tick) = self.imp().tick.take() {
+            tick.remove();
+        }
+        self.imp().zoom.set(None);
+    }
+
+    // A live picture travels between its actual allocations, including any
+    // letterboxing, scroll offset and the new desktop size on the way out.
+    pub fn zoom(&self, model: &AppModel, panel: &gtk::Revealer, opening: bool) -> bool {
+        if !panel.is_mapped()
+            || !panel.settings().is_gtk_enable_animations()
+            || !panel
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|w| w.is_active())
+        {
+            return false;
+        }
+        let Some(session) = model.selected().filter(|s| s.is_live()) else {
+            return false;
+        };
+        let zoom = Zoom {
+            id: session.id,
+            amount: if opening { 1.0 } else { 0.0 },
+            frozen: (!opening).then(|| (self.width(), self.height())),
+        };
+        self.imp().zoom.set(Some(zoom));
+        let session = Rc::downgrade(&session);
+        let panel = panel.downgrade();
+        let start = glib::monotonic_time();
+        let tick = self.add_tick_callback(move |tiles, clock| {
+            let elapsed = (clock.frame_time() - start).max(0);
+            let progress = (elapsed as f64 / 280_000.0).min(1.0);
+            let remaining = (1.0 - progress).powi(3);
+            let amount = if opening { remaining } else { 1.0 - remaining };
+            tiles.imp().zoom.set(Some(Zoom { amount, ..zoom }));
+            tiles.queue_draw();
+            // Give the first full-size frame up to another 480 ms to arrive.
+            let waiting = !opening
+                && elapsed < 760_000
+                && session.upgrade().is_some_and(|s| {
+                    s.is_live() && !s.takes_input() && !s.hello().is_some_and(|h| h.read_only)
+                });
+            if progress < 1.0 || waiting {
+                return glib::ControlFlow::Continue;
+            }
+            tiles.imp().tick.take();
+            tiles.imp().zoom.set(None);
+            if !opening && let Some(panel) = panel.upgrade() {
+                panel.set_reveal_child(false);
+            }
+            glib::ControlFlow::Break
+        });
+        self.imp().tick.set(Some(tick));
+        true
+    }
+
+    fn draw_zoom(&self, snapshot: &gtk::Snapshot, tile: &Tile, amount: f64) {
+        let Some(session) = tile.session.upgrade() else {
+            return;
+        };
+        let Some(area) = session.view.widget().compute_bounds(self) else {
+            return;
+        };
+        let Some(from) = tile.picture.compute_bounds(self) else {
+            return;
+        };
+        let Some(picture) = tile.picture.paintable() else {
+            return;
+        };
+        let aspect = tile.aspect as f32;
+        let w = area.width().min(area.height() * aspect);
+        let h = w / aspect;
+        let to = graphene::Rect::new(
+            area.x() + (area.width() - w) / 2.0,
+            area.y() + (area.height() - h) / 2.0,
+            w,
+            h,
+        );
+        let frame = from.interpolate(&to, amount);
+        if frame.width() <= 0.0 || frame.height() <= 0.0 {
+            return;
+        }
+        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(frame, 11.0));
+        snapshot.translate(&graphene::Point::new(frame.x(), frame.y()));
+        picture.snapshot(snapshot, frame.width().into(), frame.height().into());
+        snapshot.pop();
     }
 
     pub fn clear(&self) {
