@@ -34,25 +34,24 @@ impl ClipboardBridge {
             return false;
         };
         let widget = s.view.widget();
-        let ready = s.takes_input()
-            && s.is_visible()
-            && s.input.is_enabled()
+        let enabled = s.input.is_enabled()
             && s.input.keyboard_enabled()
             && widget.is_mapped()
             && widget.is_sensitive();
+        let ready = enabled && s.is_visible() && s.takes_input();
         let focused = ready && widget.has_focus();
         if !focused {
             self.pastes.cancel();
         }
-        // A switch to another app leaves the widget as its window's focus.
-        // Switching tabs, opening the overview or another voxl window doesn't count.
-        let grace = ready
+        // Switching apps leaves the view as the focus of its window. Covering it
+        // can also pause video, which shouldn't cancel an in-flight remote copy.
+        let grace = enabled
             && !focused
             && widget.is_focus()
-            && !gtk::Window::list_toplevels().iter().any(|w| {
-                w.downcast_ref::<gtk::Window>()
-                    .is_some_and(|w| w.is_active())
-            });
+            && widget
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|window| (ready || window.is_suspended()) && left_app_from(&window));
         self.gate
             .borrow_mut()
             .set_focused(focused, grace, selection.count(), Instant::now());
@@ -123,6 +122,20 @@ impl ClipboardBridge {
         self.pastes.cancel();
         self.gate.borrow_mut().reset();
     }
+}
+
+fn left_app_from(window: &gtk::Window) -> bool {
+    // GTK remembers the last active application window even while we're away.
+    // A quick switch to a different machine and then away must close this one's grace.
+    if let Some(last) = window.application().and_then(|app| app.active_window())
+        && last != *window
+    {
+        return false;
+    }
+    !gtk::Window::list_toplevels().iter().any(|w| {
+        w.downcast_ref::<gtk::Window>()
+            .is_some_and(|w| w.is_active())
+    })
 }
 
 // Start each read immediately, but wait for the previous paste before sending.
