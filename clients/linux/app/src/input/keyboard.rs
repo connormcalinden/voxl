@@ -6,7 +6,7 @@ use gtk::{
 };
 use std::collections::HashSet;
 use voxl_client_core::{
-    keys::{self, AppShortcut, Modifiers, *},
+    keys::{self, *},
     protocol::Command,
 };
 
@@ -19,6 +19,16 @@ pub(super) struct Keyboard {
 }
 
 impl Input {
+    pub(super) fn sync_pointer_modifiers(&self, s: &Session, event: &gdk::Event) {
+        if self.has_keyboard(s) {
+            sync(
+                &mut self.held.borrow_mut(),
+                modifiers(event.modifier_state()),
+                |c| s.send(c),
+            );
+        }
+    }
+
     /// The modifiers down on the machine when an asynchronous paste is ready.
     pub fn held_modifiers(&self) -> Vec<u32> {
         let held = self.held.borrow();
@@ -67,19 +77,69 @@ impl Keyboard {
             let Some(key) = event.downcast_ref::<gdk::KeyEvent>() else {
                 return glib::Propagation::Proceed;
             };
-            let Some(s) = weak.upgrade().filter(|s| s.input.has_keyboard(s)) else {
+            let Some(s) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            s.input.keyboard.handle(&s, key);
+            if !s.input.accepts(&s) || !s.view.widget().has_focus() {
+                return glib::Propagation::Proceed;
+            }
+            let keyboard = &s.input.keyboard;
+            if keyboard.local_key(&s, key) {
+                return glib::Propagation::Stop;
+            }
+            if !s.input.keyboard_enabled() {
+                return glib::Propagation::Proceed;
+            }
+            keyboard.handle(&s, key);
             glib::Propagation::Stop
         });
-        session.view.widget().add_controller(events);
+        // Application accelerators are capture controllers on the window. Run
+        // first there, and follow the view when it moves to a window of its own.
+        let controller = events.clone();
+        session.view.widget().connect_map(move |view| {
+            if let Some(root) = view.root() {
+                root.add_controller(controller.clone());
+            }
+        });
+        session.view.widget().connect_unmap(move |_| {
+            if let Some(root) = events.widget() {
+                root.remove_controller(&events);
+            }
+        });
     }
 
     pub(super) fn reset(&self) {
         self.compose.reset();
         self.composing.set(false);
         self.local.borrow_mut().clear();
+    }
+
+    // Handle the reserved shortcuts even while the keyboard is released. In
+    // particular, holding Ctrl+Alt+Escape must only toggle capture once.
+    fn local_key(&self, s: &Session, event: &gdk::KeyEvent) -> bool {
+        let code = event.keycode();
+        if event.event_type() == gdk::EventType::KeyRelease {
+            return self.local.borrow_mut().remove(&code);
+        }
+        if self.local.borrow().contains(&code) {
+            return true;
+        }
+        let mods = modifiers(event.modifier_state());
+        if mods != AppShortcut::MODIFIERS || s.input.held.borrow().keysym(code).is_some() {
+            return false;
+        }
+        let (sym, latin, alt_gr) = translated(s, event, mods);
+        if !alt_gr && let Some(shortcut) = keys::app_shortcut(sym, latin, mods) {
+            if let Some(name) = action(shortcut) {
+                let _ = s.view.widget().activate_action(name, None);
+            }
+            // The action itself can reset all input, open a dialog or switch tabs.
+            if s.input.accepts(s) && s.view.widget().has_focus() {
+                self.local.borrow_mut().insert(code);
+            }
+            return true;
+        }
+        false
     }
 
     fn handle(&self, s: &Session, event: &gdk::KeyEvent) {
@@ -96,38 +156,17 @@ impl Keyboard {
             return;
         }
         if !down {
-            self.local.borrow_mut().remove(&code);
             if let Some(command) = held.borrow_mut().release(code) {
                 s.send(command);
             }
             return;
         }
-        if self.local.borrow().contains(&code) {
-            return;
-        }
-        let repeat = held.borrow().keysym(code);
-        if let Some(keysym) = repeat {
-            sync(&mut held.borrow_mut(), mods, |c| s.send(c));
+        sync(&mut held.borrow_mut(), mods, |c| s.send(c));
+        if let Some(keysym) = held.borrow().keysym(code) {
             s.send(Command::Key { keysym, down: true });
             return;
         }
-
-        let sym = keyval(key);
-        let alt_gr = held.borrow().keysym(slot(ALT_GR)).is_some() || event.level() >= 2;
-        let latin = if !alt_gr && (mods.ctrl || mods.super_key) && sym > 0xff {
-            latin_key(s, code, mods.shift)
-        } else {
-            None
-        };
-        if !alt_gr && let Some(shortcut) = keys::app_shortcut(sym, latin, mods) {
-            self.local.borrow_mut().insert(code);
-            if let Some(name) = action(shortcut) {
-                let _ = s.view.widget().activate_action(name, None);
-            }
-            return;
-        }
-
-        sync(&mut held.borrow_mut(), mods, |c| s.send(c));
+        let (sym, latin, alt_gr) = translated(s, event, mods);
         if !alt_gr && is_paste(sym, latin, mods) {
             self.local.borrow_mut().insert(code);
             s.clipboard.paste(mods.shift);
@@ -176,6 +215,17 @@ fn keyval(key: Key) -> u32 {
         return raw;
     }
     key.to_unicode().map_or(raw, character)
+}
+
+fn translated(s: &Session, event: &gdk::KeyEvent, mods: Modifiers) -> (u32, Option<u32>, bool) {
+    let sym = keyval(event.keyval());
+    let alt_gr = s.input.held.borrow().keysym(slot(ALT_GR)).is_some() || event.level() >= 2;
+    let latin = if !alt_gr && (mods.ctrl || mods.super_key) && sym > 0xff {
+        latin_key(s, event.keycode(), mods.shift)
+    } else {
+        None
+    };
+    (sym, latin, alt_gr)
 }
 
 fn latin_key(s: &Session, code: u32, shift: bool) -> Option<u32> {

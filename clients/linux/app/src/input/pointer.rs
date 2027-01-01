@@ -16,14 +16,16 @@ impl Pointer {
         let widget = session.view.widget();
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(session);
-        motion.connect_motion(move |_, x, y| {
+        let moved = move |_: &gtk::EventControllerMotion, x, y| {
             let Some(s) = weak.upgrade() else { return };
             if s.input.accepts(&s)
                 && let Some(at) = s.view.desktop_point(x, y)
             {
                 s.input.pointer.queue(&s, at);
             }
-        });
+        };
+        motion.connect_enter(moved.clone());
+        motion.connect_motion(moved);
         widget.add_controller(motion);
 
         // GTK keeps delivering events to the pressed widget until the last button
@@ -44,6 +46,7 @@ impl Pointer {
                 let down = event.event_type() == gdk::EventType::ButtonPress;
                 if down {
                     s.view.widget().grab_focus();
+                    s.input.sync_pointer_modifiers(&s, event);
                 }
                 let command = s.input.held.borrow_mut().button(number, down);
                 if let Some(command) = command {
@@ -54,6 +57,7 @@ impl Pointer {
                     s.send(command);
                 }
             } else if let Some(wheel) = event.downcast_ref::<gdk::ScrollEvent>() {
+                s.input.sync_pointer_modifiers(&s, event);
                 pointer.flush(&s);
                 if let Some(at) = position(&s, event) {
                     pointer.send(&s, at);

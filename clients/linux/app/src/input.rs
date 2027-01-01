@@ -7,7 +7,6 @@ use crate::session::{Session, SessionChange};
 use gtk::{gdk, glib, prelude::*};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
-
 use voxl_client_core::input::HeldInput;
 
 #[derive(Default)]
