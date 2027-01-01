@@ -1,5 +1,6 @@
 //! Only the decode thread owns or calls libavcodec. One packet in, one picture out.
 
+use super::vaapi;
 use crate::video::{Colour, Matrix, Picture, Pixels, Plane};
 use ffmpeg_sys_next::{self as av, AVPixelFormat::*};
 use std::ptr;
@@ -24,7 +25,7 @@ impl Drop for Codec {
 }
 
 impl Codec {
-    pub(super) fn open(width: u32, height: u32) -> Option<Self> {
+    pub(super) fn open(width: u32, height: u32, device: Option<&vaapi::Device>) -> Option<Self> {
         // Allow for macroblock padding, but don't allocate for a larger desktop
         // just because an SPS says so.
         let pixels = i64::from(width.checked_next_multiple_of(64)?)
@@ -53,8 +54,15 @@ impl Codec {
             ctx.flags |= av::AV_CODEC_FLAG_LOW_DELAY as i32;
             ctx.err_recognition |= av::AV_EF_EXPLODE;
             ctx.max_pixels = pixels;
+            if let Some(device) = device {
+                device.attach(ctx, width as i32, height as i32)?;
+            }
             (av::avcodec_open2(ctx, codec, ptr::null_mut()) >= 0).then_some(this)
         }
+    }
+
+    pub(super) fn hardware(&self) -> bool {
+        unsafe { !(*self.context).hw_device_ctx.is_null() }
     }
 
     pub(super) fn decode(&mut self, payload: &[u8]) -> Option<Picture> {
@@ -93,7 +101,11 @@ impl Codec {
                         || f.format == AV_PIX_FMT_YUVJ420P as i32
                         || f.format == AV_PIX_FMT_YUVJ444P as i32,
                 },
-                pixels: pixels(f, self.width as i32, self.height as i32)?,
+                pixels: if f.format == AV_PIX_FMT_VAAPI as i32 {
+                    vaapi::export(f)?
+                } else {
+                    pixels(f, self.width as i32, self.height as i32)?
+                },
             };
             av::av_frame_unref(self.frame);
             Some(picture)

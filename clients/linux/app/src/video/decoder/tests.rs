@@ -1,6 +1,7 @@
 use super::*;
 use crate::video::{Colour, Frames, Matrix, Pixels};
 use bytes::{Buf, Bytes};
+use std::path::Path;
 use std::sync::mpsc;
 use voxl_client_core::protocol::{ServerMessage, Stripe};
 
@@ -183,4 +184,216 @@ fn bounded_even_if_the_first_frame_never_finishes() {
         expect(&received, Command::Ack(id));
     }
     expect(&received, Command::Keyframe);
+}
+
+#[test]
+#[ignore = "requires ffmpeg with libx264 and VAAPI render nodes"]
+fn measure_decode() {
+    // Match src/video.rs::stripe_layout, including its short final stripe. Encode
+    // once, then time complete updates of the same moving picture on every backend.
+    for count in [1u32, 4, 8, 16] {
+        let step = 1440u32.div_ceil(count).next_multiple_of(16);
+        let mut bands = Vec::new();
+        for y in (0..1440).step_by(step as usize) {
+            let h = (1440 - y).min(step);
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size=2560x1440:rate=60,crop=2560:{h}:0:{y}"),
+                    "-frames:v",
+                    "72",
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "1",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "23",
+                    "-tune",
+                    "zerolatency",
+                    "-x264-params",
+                    "aud=1:keyint=90",
+                    "-f",
+                    "h264",
+                    "-",
+                ])
+                .output()
+                .expect("ffmpeg");
+            assert!(output.status.success());
+            let data = Bytes::from(output.stdout);
+            let mut offsets: Vec<_> = data
+                .windows(5)
+                .enumerate()
+                .filter(|(_, w)| *w == [0, 0, 0, 1, 9])
+                .map(|(i, _)| i)
+                .collect();
+            offsets.push(data.len());
+            assert_eq!(offsets.len(), 73);
+            let packets: Vec<_> = offsets.windows(2).map(|p| data.slice(p[0]..p[1])).collect();
+            bands.push((h, packets));
+        }
+        eprintln!(
+            "2560x1440, {} stripes {}..{}",
+            bands.len(),
+            step,
+            bands.last().unwrap().0
+        );
+        for name in ["software", "/dev/dri/renderD128", "/dev/dri/renderD129"] {
+            let device = if name == "software" {
+                None
+            } else {
+                let Some(device) = vaapi::Device::open(Path::new(name)) else {
+                    continue;
+                };
+                Some(device)
+            };
+            let mut codecs = Vec::new();
+            let mut samples = Vec::new();
+            let mut last = Vec::new();
+            'frames: for frame in 0..72 {
+                let start = Instant::now();
+                let mut pictures = Vec::new();
+                for (i, (h, packets)) in bands.iter().enumerate() {
+                    if frame == 0 {
+                        let Some(codec) = Codec::open(2560, *h, device.as_ref()) else {
+                            eprintln!("{name} cannot open stripe {i}");
+                            break 'frames;
+                        };
+                        codecs.push(codec);
+                    }
+                    let Some(picture) = codecs[i].decode(&packets[frame]) else {
+                        eprintln!("{name} failed at stripe {i} frame {frame}");
+                        break 'frames;
+                    };
+                    assert_eq!(
+                        matches!(picture.pixels, Pixels::Dmabuf { .. }),
+                        device.is_some()
+                    );
+                    pictures.push(picture);
+                }
+                last = pictures;
+                samples.push(start.elapsed().as_micros());
+            }
+            if samples.len() == 72 {
+                let first = samples[0];
+                samples.drain(..8);
+                samples.sort_unstable();
+                eprintln!(
+                    "{name} first {first} us; median {} us; p95 {} us",
+                    samples[32], samples[60]
+                );
+            }
+            drop(last);
+        }
+    }
+}
+
+#[test]
+fn full_range_444_crops_to_the_visible_band() {
+    // A 64x48 solid red x264 IDR with full range and BT.709 signalled in the SPS.
+    let idr = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0xf4, 0x00, 0x0a, 0x91, 0x96, 0x84, 0x7b, 0x01, 0x6e, 0x04,
+        0x04, 0x02, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x03, 0x01, 0x47, 0x89, 0x13,
+        0x50, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x19, 0x20, 0x00, 0x00, 0x01, 0x65, 0x88,
+        0x84, 0x3a, 0x24, 0x50, 0x00, 0x11, 0x4b, 0x8a, 0x00, 0x02, 0x05, 0x31, 0x40, 0x00, 0x44,
+        0x5a, 0x4f, 0x27, 0x93, 0xd7, 0xaf, 0x5e, 0xbd, 0x7a, 0xf5, 0xeb, 0xe0,
+    ];
+    let mut codec = Codec::open(58, 42, None).expect("H.264");
+    let picture = codec.decode(&idr).expect("High 4:4:4");
+    assert_eq!(
+        picture.colour,
+        Colour {
+            matrix: Matrix::Bt709,
+            full_range: true
+        }
+    );
+    assert_eq!((picture.width, picture.height), (58, 42));
+    let Pixels::Planar {
+        planes,
+        chroma_444: true,
+    } = picture.pixels
+    else {
+        panic!("expected 4:4:4")
+    };
+    for plane in &planes {
+        assert_eq!(plane.stride, 58);
+        assert_eq!(plane.data.len(), 58 * 42);
+    }
+    assert!(planes[2].data[0] > planes[1].data[0]);
+}
+
+#[test]
+#[ignore = "requires a private Wayland desktop, VAAPI and ffmpeg"]
+fn decoded_desktop() {
+    use crate::video::view::StreamView;
+    use gtk::{glib, prelude::*};
+    use std::{cell::Cell, rc::Rc};
+
+    assert!(std::env::var_os("VOXL_TEST_ROOT").is_some());
+    gtk::init().expect("private desktop");
+    let _ = env_logger::try_init();
+    let view = StreamView::new();
+    view.set_desktop(1280, 720);
+    view.set_shown(true);
+    let window = gtk::Window::builder()
+        .default_width(640)
+        .default_height(360)
+        .child(view.widget())
+        .build();
+    let presented = Rc::new(Cell::new(0));
+    let seen = presented.clone();
+    view.connect_presented(move |stream| seen.set(stream));
+    window.present();
+    let output = std::process::Command::new("ffmpeg")
+        .args("-v error -f lavfi -i testsrc2=s=1280x720 -frames:v 1 -c:v libx264 -threads 1 -preset ultrafast -tune zerolatency -f h264 -".split_whitespace())
+        .output().expect("ffmpeg");
+    assert!(output.status.success());
+    let packet = VideoPacket {
+        keyframe: true,
+        frame: 1,
+        stripe: 0,
+        parts: 1,
+        y: 0,
+        payload: output.stdout.into(),
+    };
+    let decoder = Decoder::spawn(view.frames());
+    let (send, rx) = mpsc::channel();
+    decoder.set_commands(move |c| {
+        let _ = send.send(c);
+    });
+    decoder.begin(VideoStream {
+        id: 7,
+        width: 1280,
+        height: 720,
+        stripes: vec![(0, 720).into()],
+    });
+    decoder.decode(7, packet.clone());
+    let start = Instant::now();
+    while presented.get() != 7 {
+        assert!(start.elapsed() < Duration::from_secs(10), "no picture");
+        glib::MainContext::default().iteration(false);
+        if let Ok(command) = rx.try_recv() {
+            eprintln!("{command:?}");
+            if command == Command::Keyframe {
+                decoder.decode(
+                    7,
+                    VideoPacket {
+                        frame: 2,
+                        ..packet.clone()
+                    },
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    eprintln!(
+        "Presented. DMA-BUF rejected: {}",
+        decoder.inbox.lock().no_dmabuf
+    );
+    window.close();
 }

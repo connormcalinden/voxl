@@ -1,10 +1,13 @@
 //! Mirrors VoxlKit/VideoDecoder.swift. Each stripe is an independent Annex B stream.
 
 mod codec;
+mod probe;
+mod vaapi;
 
 use super::{Picture, SharedFrames};
 use codec::Codec;
 use parking_lot::Mutex;
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +36,8 @@ struct Inbox {
     bytes: usize,
     last: Option<u32>,
     asked: Option<Instant>,
+    no_dmabuf: bool,
+    slow: bool,
 }
 
 impl Inbox {
@@ -49,6 +54,15 @@ impl Inbox {
         {
             self.asked = Some(Instant::now());
             self.send(Command::Keyframe);
+        }
+    }
+
+    fn import_failed(&mut self, stream: u64) {
+        if self.id() == Some(stream) && !self.no_dmabuf {
+            self.no_dmabuf = true;
+            // Even a still desktop needs the failed surfaces replaced.
+            self.asked = None;
+            self.request();
         }
     }
 
@@ -95,6 +109,12 @@ impl Inbox {
 impl Decoder {
     pub fn spawn(frames: SharedFrames) -> Self {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let weak = Arc::downgrade(&inbox);
+        frames.on_dmabuf_failure(Arc::new(move |stream| {
+            if let Some(q) = weak.upgrade() {
+                q.lock().import_failed(stream);
+            }
+        }));
         let (wake, calls) = async_channel::bounded(1);
         let worker = inbox.clone();
         std::thread::Builder::new()
@@ -114,6 +134,7 @@ impl Decoder {
         inbox.reset();
         inbox.stream = Some(stream);
         inbox.last = None;
+        inbox.slow = false;
         inbox.asked = None;
         let _ = self.wake.try_send(());
     }
@@ -140,7 +161,9 @@ impl Decoder {
 fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: SharedFrames) {
     let mut generation = 0;
     let mut stream: Option<VideoStream> = None;
-    let mut stripes: Vec<Option<Codec>> = Vec::new();
+    let device = OnceCell::new();
+    let mut stripes = Vec::new();
+    let mut probe = probe::Probe::default();
     let mut assembler = FrameAssembler::new();
     while calls.recv_blocking().is_ok() {
         loop {
@@ -151,8 +174,9 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 drop(q);
                 assembler.reset();
                 stripes.clear();
+                probe = probe::Probe::default();
                 if let Some(s) = &next {
-                    stripes.resize_with(s.stripes.len().min(256), || None);
+                    stripes.resize_with(s.stripes.len().min(256), Stripe::default);
                 }
                 if stream != next {
                     if let Some(old) = stream.take() {
@@ -170,10 +194,21 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 break;
             };
             q.bytes -= packet.payload.len();
+            let hardware = !q.no_dmabuf && !q.slow;
             drop(q);
 
             assembler.expect(packet.frame, packet.parts);
-            let picture = decode(&mut stripes, s, &packet);
+            let start = Instant::now();
+            let picture = stripes
+                .get_mut(packet.stripe)
+                .and_then(|stripe| stripe.decode(s, &packet, hardware.then_some(&device)));
+            if let Some(Picture {
+                pixels: super::Pixels::Dmabuf { .. },
+                ..
+            }) = &picture
+            {
+                probe.observe(&inbox, s, &packet, start.elapsed());
+            }
             if picture.is_none() {
                 let mut q = inbox.lock();
                 if generation == q.generation {
@@ -197,26 +232,75 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
     }
 }
 
-fn decode(
-    stripes: &mut [Option<Codec>],
-    stream: &VideoStream,
-    packet: &VideoPacket,
-) -> Option<Picture> {
-    let slot = stripes.get_mut(packet.stripe)?;
-    let band = stream.stripes[packet.stripe];
-    if band.y != packet.y || band.y.checked_add(band.height)? > stream.height {
-        *slot = None;
-        return None;
+#[derive(Default)]
+struct Stripe {
+    codec: Option<Codec>,
+    failed: bool,
+}
+
+impl Stripe {
+    fn decode(
+        &mut self,
+        stream: &VideoStream,
+        packet: &VideoPacket,
+        device: Option<&OnceCell<Option<vaapi::Device>>>,
+    ) -> Option<Picture> {
+        let band = stream.stripes[packet.stripe];
+        if band.y != packet.y
+            || band
+                .y
+                .checked_add(band.height)
+                .is_none_or(|y| y > stream.height)
+        {
+            self.codec = None;
+            return None;
+        }
+
+        // Keep decoding deltas until the requested IDR: switching sooner would break
+        // the reference chain. Never try the same broken session twice in a stream.
+        if packet.keyframe && device.is_none() && self.codec.as_ref().is_some_and(Codec::hardware) {
+            self.codec = None;
+        }
+        if self.codec.is_none() && packet.keyframe {
+            // Small bands cost more to submit and export than to decode. This also
+            // keeps a heavily striped screen from allocating dozens of surface pools.
+            let use_gpu = !self.failed
+                && band.height >= 128
+                && stream.width >= 128
+                && u64::from(stream.width) * u64::from(band.height) >= 512 * 1024;
+            if use_gpu
+                && let Some(gpu) = device.and_then(|d| d.get_or_init(vaapi::Device::find).as_ref())
+            {
+                self.codec = Codec::open(stream.width, band.height, Some(gpu));
+                self.failed = self.codec.is_none();
+            }
+            if self.codec.is_none() {
+                self.codec = Codec::open(stream.width, band.height, None);
+            }
+        }
+        let codec = self.codec.as_mut()?;
+        if let Some(picture) = codec.decode(&packet.payload) {
+            return Some(picture);
+        }
+        // Never use a damaged reference for the next delta. When the driver fails
+        // opening or exporting the IDR, replay that same packet in software.
+        let hardware = codec.hardware();
+        self.codec = None;
+        if hardware {
+            log::debug!(
+                "VAAPI failed for stripe {}, switching to software",
+                packet.stripe
+            );
+            self.failed = true;
+            if packet.keyframe {
+                let mut software = Codec::open(stream.width, band.height, None)?;
+                let picture = software.decode(&packet.payload)?;
+                self.codec = Some(software);
+                return Some(picture);
+            }
+        }
+        None
     }
-    if slot.is_none() && packet.keyframe {
-        *slot = Codec::open(stream.width, band.height);
-    }
-    let picture = slot.as_mut()?.decode(&packet.payload);
-    if picture.is_none() {
-        // Never use a damaged reference for the next delta. The next IDR carries SPS/PPS.
-        *slot = None;
-    }
-    picture
 }
 
 #[cfg(test)]
