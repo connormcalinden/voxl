@@ -496,3 +496,6 @@ impl Worker {
         self.preview = None;
     }
 }
+
+#[cfg(test)]
+mod tests;
