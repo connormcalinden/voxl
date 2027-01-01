@@ -360,6 +360,9 @@ impl Session {
 
     pub fn stop(&self) {
         self.generation.set(self.generation.get() + 1);
+        *self.state.borrow_mut() = ConnectionState::Disconnected;
+        self.readiness.borrow_mut().disconnected();
+        self.password.take();
         self.changed
             .emit(&SessionChange::MicrophoneLost(MicrophoneLoss::Closed));
         self.player.take().set_audible(false);
@@ -411,10 +414,10 @@ impl Session {
 
     /// In the overview, which shows it now and then even if it isn't visible otherwise.
     pub fn set_previewed(&self, on: bool) {
-        if self.previewed.replace(on) != on {
-            if let Some(c) = &*self.connection.borrow() {
-                c.set_preview(on);
-            }
+        if self.previewed.replace(on) != on
+            && let Some(c) = &*self.connection.borrow()
+        {
+            c.set_preview(on);
         }
     }
 
@@ -468,6 +471,9 @@ impl Session {
             }
             Update::Event(Event::State(new)) => self.enter(new),
             Update::Event(Event::Hello(hello)) => {
+                // The next stream notification may be in a later GTK dispatch.
+                // The current picture no longer matches this layout.
+                self.readiness.borrow_mut().paused();
                 self.frame_rate.set(0);
                 self.request_frame_rate();
                 self.send(Command::Audio(self.visible.get()));
@@ -480,6 +486,7 @@ impl Session {
                         .emit(&SessionChange::MicrophoneLost(MicrophoneLoss::Closed));
                 }
                 if let Some(os) = os {
+                    self.machine.borrow_mut().os = Some(os.clone());
                     self.changed.emit(&SessionChange::Platform(os));
                 }
                 self.update();
@@ -509,6 +516,48 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use voxl_client_core::protocol::CursorImage;
+
+    #[test]
+    #[ignore = "requires ./test-desktop.sh"]
+    fn hello_invalidates_input_before_the_next_stream_and_stop_clears_readiness() {
+        let root = std::env::var("VOXL_TEST_ROOT").expect("private desktop");
+        assert_eq!(std::env::var("HOME").as_deref(), Ok(root.as_str()));
+        adw::init().unwrap();
+        let s = Session::new(Machine {
+            id: Uuid::new_v4(),
+            name: "Test".into(),
+            url: "http://127.0.0.1:1".parse().unwrap(),
+            certificate: None,
+            os: None,
+        });
+        let mut hello = Hello {
+            width: 640,
+            height: 480,
+            stripes: Vec::new(),
+            os: Some("macos".into()),
+            read_only: false,
+            files: None,
+            microphone: true,
+        };
+        s.set_visible(true);
+        s.handle(Update::Event(Event::Hello(hello.clone())));
+        s.handle(Update::Began(1));
+        s.enter(ConnectionState::Connected);
+        s.readiness.borrow_mut().presented(1);
+        assert!(s.takes_input() && s.takes_microphone());
+        hello.width = 800;
+        hello.os = None;
+        hello.microphone = false;
+        s.handle(Update::Event(Event::Hello(hello)));
+        assert!(s.is_live() && !s.takes_input() && !s.takes_microphone());
+        assert_eq!(s.os().as_deref(), Some("macos"));
+        s.readiness.borrow_mut().presented(2);
+        s.handle(Update::Began(2));
+        assert!(s.takes_input());
+        s.stop();
+        assert!(!s.is_live() && !s.takes_input() && !s.takes_microphone());
+        assert_eq!(s.state(), ConnectionState::Disconnected);
+    }
 
     #[test]
     fn stalled_ui_keeps_only_the_latest_cursor_and_clipboard_in_event_order() {
