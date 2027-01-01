@@ -397,3 +397,35 @@ fn decoded_desktop() {
     );
     window.close();
 }
+
+#[test]
+fn repeated_packet_cannot_complete_a_frame_twice() {
+    let (decoder, sink, received) = setup(2);
+    let packets = recording(TWO);
+    for i in [0, 0, 1, 1, 2, 3] {
+        decoder.decode(7, packets[i].clone());
+    }
+    expect(&received, Command::Ack(1));
+    expect(&received, Command::Ack(2));
+    let frames = sink.frames.lock();
+    assert_eq!(frames.len(), 2);
+    assert!(
+        frames
+            .iter()
+            .all(|(_, parts)| parts.len() == 2 && parts[0].0 != parts[1].0)
+    );
+}
+
+#[test]
+fn slow_hardware_requests_a_software_restart() {
+    let (decoder, _, received) = setup(1);
+    let mut probe = probe::Probe::default();
+    let current = stream(7, 1);
+    for packet in recording(ONE).iter().cycle().take(10) {
+        probe.observe(&decoder.inbox, &current, packet, Duration::from_secs(1));
+    }
+    expect(&received, Command::Keyframe);
+    assert!(decoder.inbox.lock().slow);
+    decoder.begin(stream(8, 1));
+    assert!(!decoder.inbox.lock().slow);
+}

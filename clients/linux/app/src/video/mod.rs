@@ -4,7 +4,6 @@
 pub mod decoder;
 pub mod view;
 
-use parking_lot::Mutex;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use voxl_client_core::stream::VideoStream;
@@ -77,12 +76,3 @@ pub trait Frames: Send + Sync + 'static {
 }
 
 pub type SharedFrames = Arc<dyn Frames>;
-
-/// For code that isn't there yet.
-#[derive(Default)]
-pub struct Discard(#[allow(dead_code)] Mutex<()>);
-impl Frames for Discard {
-    fn began(&self, _: VideoStream) {}
-    fn frame(&self, _: u64, _: Vec<(usize, Picture)>) {}
-    fn ended(&self, _: u64) {}
-}

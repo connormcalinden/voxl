@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use voxl_client_core::protocol::{Command, VideoPacket};
 use voxl_client_core::stream::{FrameAssembler, VideoStream};
 
+// See src/video.rs::stripe_layout.
+const MAX_STRIPES: usize = 16;
 const MAX_FRAMES: usize = 12;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -24,6 +26,12 @@ pub struct Decoder {
     wake: async_channel::Sender<()>,
 }
 
+struct Pending {
+    id: u32,
+    parts: usize,
+    seen: u16,
+}
+
 // Keep the frame at the head until it is acked, including while decoding. That way a
 // reset can drop *and ack* everything without waiting on the codec or the display.
 #[derive(Default)]
@@ -31,7 +39,7 @@ struct Inbox {
     commands: Option<Arc<dyn Fn(Command) + Send + Sync>>,
     stream: Option<VideoStream>,
     generation: u64,
-    pending: VecDeque<u32>,
+    pending: VecDeque<Pending>,
     packets: VecDeque<VideoPacket>,
     bytes: usize,
     last: Option<u32>,
@@ -69,8 +77,8 @@ impl Inbox {
     fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.packets.clear();
-        while let Some(id) = self.pending.pop_front() {
-            self.send(Command::Ack(id));
+        while let Some(frame) = self.pending.pop_front() {
+            self.send(Command::Ack(frame.id));
         }
         self.bytes = 0;
     }
@@ -81,7 +89,9 @@ impl Inbox {
 
     fn push(&mut self, packet: VideoPacket) {
         let id = packet.frame;
-        if !self.pending.contains(&id) {
+        let index = if let Some(i) = self.pending.iter().position(|frame| frame.id == id) {
+            i
+        } else {
             // Late parts of a frame discarded under pressure. Frame ids wrap.
             if self
                 .last
@@ -94,13 +104,30 @@ impl Inbox {
                 self.request();
             }
             self.last = Some(id);
-            self.pending.push_back(id);
-        }
-        if self.packets.len() >= MAX_FRAMES * 16 || packet.payload.len() > MAX_BYTES - self.bytes {
+            self.pending.push_back(Pending {
+                id,
+                parts: packet.parts,
+                seen: 0,
+            });
+            self.pending.len() - 1
+        };
+        let frame = &mut self.pending[index];
+        if !(1..=MAX_STRIPES).contains(&packet.parts)
+            || packet.parts != frame.parts
+            || packet.stripe >= MAX_STRIPES
+            || packet.payload.len() > MAX_BYTES - self.bytes
+        {
             self.reset();
             self.request();
             return;
         }
+        // A duplicate queued while its original is still in libavcodec must
+        // neither fill another stripe's slot nor create a second ack.
+        let bit = 1 << packet.stripe;
+        if frame.seen & bit != 0 || frame.seen.count_ones() as usize >= frame.parts {
+            return;
+        }
+        frame.seen |= bit;
         self.bytes += packet.payload.len();
         self.packets.push_back(packet);
     }
@@ -176,7 +203,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 stripes.clear();
                 probe = probe::Probe::default();
                 if let Some(s) = &next {
-                    stripes.resize_with(s.stripes.len().min(256), Stripe::default);
+                    stripes.resize_with(s.stripes.len().min(MAX_STRIPES), Stripe::default);
                 }
                 if stream != next {
                     if let Some(old) = stream.take() {
