@@ -47,7 +47,7 @@ struct Sink {
 
 impl Frames for Sink {
     fn began(&self, _: VideoStream) {}
-    fn frame(&self, id: u64, parts: Updates) {
+    fn frame(&self, id: u64, parts: Updates, _: Option<Timing>) {
         self.frames.lock().push((id, parts));
     }
     fn ended(&self, _: u64) {}

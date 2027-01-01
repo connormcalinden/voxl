@@ -4,8 +4,9 @@ mod codec;
 mod probe;
 mod vaapi;
 
-use super::{Picture, SharedFrames};
+use super::{Picture, SharedFrames, Timing};
 use codec::Codec;
+use gtk::glib;
 use parking_lot::Mutex;
 use std::cell::OnceCell;
 use std::collections::VecDeque;
@@ -30,6 +31,7 @@ struct Pending {
     id: u32,
     parts: usize,
     seen: u16,
+    arrived: Option<i64>,
 }
 
 // Keep the frame at the head until it is acked, including while decoding. That way a
@@ -108,6 +110,7 @@ impl Inbox {
                 id,
                 parts: packet.parts,
                 seen: 0,
+                arrived: log::log_enabled!(log::Level::Debug).then(glib::monotonic_time),
             });
             self.pending.len() - 1
         };
@@ -186,6 +189,8 @@ impl Decoder {
 }
 
 fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: SharedFrames) {
+    // Allow reproducible comparisons on the same machine, retaining failure fallback.
+    let decoder = std::env::var("VOXL_VIDEO_DECODER").unwrap_or_default();
     let mut generation = 0;
     let mut stream: Option<VideoStream> = None;
     let device = OnceCell::new();
@@ -221,7 +226,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 break;
             };
             q.bytes -= packet.payload.len();
-            let hardware = !q.no_dmabuf && !q.slow;
+            let hardware = decoder != "software" && !q.no_dmabuf && !q.slow;
             drop(q);
 
             assembler.expect(packet.frame, packet.parts);
@@ -233,6 +238,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 pixels: super::Pixels::Dmabuf { .. },
                 ..
             }) = &picture
+                && decoder != "vaapi"
             {
                 probe.observe(&inbox, s, &packet, start.elapsed());
             }
@@ -243,8 +249,22 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 }
             }
             for frame in assembler.finish(packet.frame, picture.map(|p| (packet.stripe, p))) {
-                if !frame.parts.is_empty() && generation == inbox.lock().generation {
-                    frames.frame(s.id, frame.parts);
+                let q = inbox.lock();
+                if generation != q.generation {
+                    break;
+                }
+                let timing = q
+                    .pending
+                    .front()
+                    .and_then(|p| p.arrived)
+                    .map(|arrived| Timing {
+                        frame: frame.id,
+                        arrived,
+                        decoded: glib::monotonic_time(),
+                    });
+                drop(q);
+                if !frame.parts.is_empty() {
+                    frames.frame(s.id, frame.parts, timing);
                 }
                 let mut q = inbox.lock();
                 if generation == q.generation {

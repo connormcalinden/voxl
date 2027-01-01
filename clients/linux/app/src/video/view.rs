@@ -6,7 +6,7 @@ mod gpu;
 #[cfg(test)]
 mod tests;
 
-use super::{Frames, Picture, Pixels, SharedFrames};
+use super::{Frames, Picture, Pixels, SharedFrames, Timing};
 use crate::notify::Notifier;
 use gtk::{gdk, glib, graphene, prelude::*, subclass::prelude::*};
 use parking_lot::Mutex;
@@ -22,6 +22,7 @@ type Failure = Arc<dyn Fn(u64) + Send + Sync>;
 struct Pending {
     canvas: StreamCanvas<Arc<Picture>>,
     revision: u64,
+    timing: Option<Timing>,
     failure: Option<Failure>,
 }
 
@@ -43,7 +44,7 @@ impl Frames for Inbox {
         self.pending.lock().canvas.end(stream);
     }
 
-    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>) {
+    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>, timing: Option<Timing>) {
         let mut pending = self.pending.lock();
         let mut changed = false;
         for (i, picture) in stripes {
@@ -51,6 +52,7 @@ impl Frames for Inbox {
         }
         if changed {
             pending.revision += 1;
+            pending.timing = timing;
             let _ = self.wake.try_send(());
         }
     }
@@ -58,6 +60,7 @@ impl Frames for Inbox {
 
 struct Image {
     revision: u64,
+    timing: Option<Timing>,
     stream: VideoStream,
     sharpen: bool,
     texture: gdk::Texture,
@@ -283,6 +286,7 @@ impl ScreenWidget {
         };
         let stream = stream.clone();
         let revision = pending.revision;
+        let timing = pending.timing;
         let failure = pending.failure.clone();
         drop(pending);
 
@@ -301,6 +305,7 @@ impl ScreenWidget {
                     texture,
                     stream,
                     revision,
+                    timing,
                     sharpen,
                 }));
             }
@@ -328,7 +333,7 @@ impl ScreenWidget {
             if !imp.shown.get()
                 && let Some(target) = imp.preview.upgrade()
             {
-                self.after_paint(&image.stream, target.upcast_ref());
+                self.after_paint(image, target.upcast_ref());
             }
             return;
         }
@@ -347,19 +352,21 @@ impl ScreenWidget {
         // the surface scale. Keep the native resolution all the way to the window.
         snapshot.append_texture(&image.texture, &rect);
         if imp.shown.get() {
-            self.after_paint(&image.stream, self.upcast_ref());
+            self.after_paint(image, self.upcast_ref());
         }
     }
 
-    fn after_paint(&self, video: &VideoStream, target: &gtk::Widget) {
-        let stream = video.id;
-        if self.imp().reported.get() == Some(stream) || !target.is_mapped() {
+    fn after_paint(&self, image: &Image, target: &gtk::Widget) {
+        let stream = image.stream.id;
+        let first = self.imp().reported.get() != Some(stream);
+        let timing = image.timing;
+        if (!first && timing.is_none()) || !target.is_mapped() {
             return;
         }
         let Some(clock) = target.frame_clock() else {
             return self.finished(stream, 0, false);
         };
-        let count = video.stripes.len();
+        let count = image.stream.stripes.len();
         let weak = self.downgrade();
         let target = target.downgrade();
         let handler = std::rc::Rc::new(Cell::new(None));
@@ -368,7 +375,10 @@ impl ScreenWidget {
             if let Some(id) = once.take() {
                 clock.disconnect(id);
             }
-            if let Some(view) = weak.upgrade() {
+            if let Some(timing) = timing {
+                trace_paint(clock, stream, timing);
+            }
+            if first && let Some(view) = weak.upgrade() {
                 let visible = target.upgrade().is_some_and(|t| t.is_mapped());
                 view.finished(stream, count, visible);
             }
@@ -398,6 +408,24 @@ impl ScreenWidget {
             AfterDrawing::Nothing => {}
         }
     }
+}
+
+// Presentation feedback arrives later. Never hold up a draw or request another
+// frame for it. A missing timestamp means the backend only confirmed submission.
+fn trace_paint(clock: &gdk::FrameClock, stream: u64, timing: Timing) {
+    let paint = glib::monotonic_time() - timing.arrived;
+    let timings = clock.current_timings();
+    glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+        let shown = timings
+            .filter(|t| t.is_complete() && t.presentation_time() > 0)
+            .map_or(-1, |t| t.presentation_time() - timing.arrived);
+        log::debug!(
+            "stream={stream} frame={} arrival_us={} decode_us={} paint_us={paint} present_us={shown}",
+            timing.frame,
+            timing.arrived,
+            timing.decoded - timing.arrived
+        );
+    });
 }
 
 #[derive(Clone)]

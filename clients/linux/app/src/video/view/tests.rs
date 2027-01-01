@@ -51,12 +51,12 @@ fn only_one_wakeup_and_latest_of_each_stripe() {
     };
     inbox.began(stream(2));
     let gray = |y| stripe(y, 128, 128, Matrix::Bt601, true, true);
-    inbox.frame(1, vec![(0, gray(1))]);
+    inbox.frame(1, vec![(0, gray(1))], None);
     assert!(rx.is_empty());
-    inbox.frame(2, vec![(0, gray(2))]);
+    inbox.frame(2, vec![(0, gray(2))], None);
     assert!(inbox.pending.lock().canvas.picture().is_none());
     for value in 0..=255 {
-        inbox.frame(2, vec![(1, gray(value))]);
+        inbox.frame(2, vec![(1, gray(value))], None);
     }
     let pictures = inbox.pending.lock().canvas.picture().unwrap();
     let luma = |p: &Picture| match &p.pixels {
@@ -124,6 +124,7 @@ fn synthetic_desktop() {
     frames.frame(
         1,
         vec![(0, stripe(81, 90, 240, Matrix::Bt601, false, true))],
+        None,
     );
     w.present();
     pump(|| w.is_mapped() && view.widget().width() > 0);
@@ -151,6 +152,7 @@ fn synthetic_desktop() {
     frames.frame(
         1,
         vec![(1, stripe(18, 255, 116, Matrix::Bt709, true, false))],
+        None,
     );
     assert!(presented.borrow().is_empty());
     pump(|| presented.borrow().len() == 1);
@@ -173,6 +175,7 @@ fn synthetic_desktop() {
     frames.frame(
         1,
         vec![(0, stripe(173, 42, 26, Matrix::Bt709, false, true))],
+        None,
     );
     pump(|| image() != first);
     check_rows(&image(), [0, 255, 0], [0, 0, 254]);
@@ -199,6 +202,7 @@ fn synthetic_desktop() {
             (0, bad),
             (1, stripe(76, 85, 255, Matrix::Bt601, true, false)),
         ],
+        None,
     );
     pump(|| failures.load(std::sync::atomic::Ordering::Relaxed) >= 2);
     assert_eq!(&*presented.borrow(), &[1]);
@@ -206,6 +210,7 @@ fn synthetic_desktop() {
     frames.frame(
         2,
         vec![(0, stripe(235, 128, 128, Matrix::Bt709, false, true))],
+        None,
     );
     pump(|| presented.borrow().len() == 2);
     assert_eq!(&*presented.borrow(), &[1, 2]);
@@ -252,6 +257,7 @@ fn synthetic_desktop() {
     frames.frame(
         3,
         vec![(0, checker(0, split)), (1, checker(split, height - split))],
+        None,
     );
     pump(|| presented.borrow().len() == 3);
     assert_eq!(view.desktop_per_view(), scale);
@@ -304,6 +310,7 @@ fn synthetic_desktop() {
             (0, stripe(81, 90, 240, Matrix::Bt601, false, true)),
             (1, stripe(18, 255, 116, Matrix::Bt709, true, false)),
         ],
+        None,
     );
     pump(|| presented.borrow().len() == 4);
     assert_eq!(&*presented.borrow(), &[1, 2, 3, 4]);

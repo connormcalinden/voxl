@@ -64,6 +64,14 @@ pub struct Picture {
     pub pixels: Pixels,
 }
 
+/// Debug only. GDK reports presentation on the GLib monotonic clock, in microseconds.
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub frame: u32,
+    pub arrived: i64,
+    pub decoded: i64,
+}
+
 /// Where the decoder puts its results, from its own thread. The view wakes up on `frame`
 /// and draws the latest of every stripe; pictures it never got to are dropped there.
 pub trait Frames: Send + Sync + 'static {
@@ -71,7 +79,7 @@ pub trait Frames: Send + Sync + 'static {
     fn on_dmabuf_failure(&self, _notify: Arc<dyn Fn(u64) + Send + Sync>) {}
     fn began(&self, stream: VideoStream);
     /// The stripes of one whole frame that changed: (stripe index, picture).
-    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>);
+    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>, timing: Option<Timing>);
     fn ended(&self, stream: u64);
 }
 
