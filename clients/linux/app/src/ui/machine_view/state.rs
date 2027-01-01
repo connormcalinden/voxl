@@ -206,7 +206,7 @@ fn message(
     content.append(&actions);
     page.set_icon_name(Some(icon));
     page.set_title(&title);
-    page.set_description(Some(&glib::markup_escape_text(&detail)));
+    page.set_description(Some(&glib::markup_escape_text(&detail.replace('\0', "�"))));
     page.set_child(Some(&content));
     page.upcast()
 }
@@ -311,7 +311,7 @@ fn fingerprints(change: &CertificateChange) -> gtk::Box {
         name.set_xalign(0.);
         titles.add_widget(&name);
         line.append(&name);
-        let mut text = fingerprint.to_owned();
+        let mut text = fingerprint.replace('\0', "�");
         if let Some((middle, _)) = text.char_indices().nth(48) {
             text.insert(middle, '\n');
         }

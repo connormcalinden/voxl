@@ -164,10 +164,17 @@ impl MachineStore {
 
     /// The saved library, the backup if that can't be read, or an empty one.
     pub fn load(&self) -> Library {
-        [self.file(), self.backup()]
+        let mut library: Library = [self.file(), self.backup()]
             .into_iter()
             .find_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // JSON can contain NUL, but desktop labels and D-Bus strings cannot.
+        for machine in &mut library.machines {
+            if machine.name.contains('\0') {
+                machine.name = machine.name.replace('\0', "�");
+            }
+        }
+        library
     }
 
     pub fn save(&self, library: &Library) -> io::Result<()> {
@@ -336,6 +343,18 @@ mod tests {
         assert_eq!(store.load(), library);
         store.save(&newer)?;
         fs::write(store.file(), "")?;
+        assert_eq!(store.load(), library);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_name_does_not_hide_the_rest_of_the_library() -> io::Result<()> {
+        let dir = tempdir()?;
+        let store = MachineStore::new(dir.path().join("client"));
+        let (mut library, _) = library(0);
+        library.machines[0].name = "A\0B".into();
+        store.save(&library)?;
+        library.machines[0].name = "A�B".into();
         assert_eq!(store.load(), library);
         Ok(())
     }
