@@ -1,16 +1,20 @@
 //! Add or edit a machine, as in VoxlKit/MachineForm.swift.
 //!
-//! Keep MachineForm::new(existing: Option<Machine>) on the main thread. For edits,
-//! read the password off-thread and fill the field with form.load_password(result).
-//! Split pasted links with ServerAddress::parse first. Call edited() on field changes.
-//! Spawn the future (if any) from form.submit(&address, &name, &password, async |a| {
+//! Keep `MachineForm::new(existing)` on the main thread. For edits, read the password
+//! off-thread and fill the field with `form.load_password(result)`. Split pasted links
+//! with `ServerAddress::parse` first. Call `edited()` on field changes.
+//!
+//! Spawn the future, if any, from this call on the runtime.
+//! ```text
+//! form.submit(&address, &name, &password, async |a| {
 //!     probe::find(a).await.map(|f| (f.url, f.certificate))
-//! }) on the runtime. Pass its output to form.finish(result) on the main thread.
-//! Show busy(), problem() and question(). For Question::Certificate(change) or
-//! Question::Unencrypted { host }, offer confirm() and back().
-//! Both finish() and confirm() can return Some((machine, password)). Pass these to
-//! model.save, then call form.saved(result) and close on Some(id). Call cancel()
-//! on dismissal. Both cancel() and edited() stop the probe.
+//! })
+//! ```
+//! Pass its output to `form.finish(result)` on the main thread. Show `busy()`,
+//! `problem()` and `question()`. Offer `confirm()` and `back()` for questions.
+//! Both `finish()` and `confirm()` can return `Some((machine, password))`. Disable
+//! editing during `model.save`, call `form.saved(result)` and close on `Some(id)`.
+//! Call `cancel()` on dismissal. Both `cancel()` and `edited()` stop the probe.
 
 use crate::address::ServerAddress;
 use crate::library::Machine;
@@ -156,16 +160,17 @@ impl MachineForm {
 
     /// Accept only the current reply. An existing machine may just be asleep.
     pub fn finish(&mut self, result: ProbeResult) -> Option<Save> {
-        if !matches!(self.phase, Phase::Probing { id, .. } if id == result.id) {
-            return None;
-        }
-        let Phase::Probing { name, password, .. } = mem::replace(&mut self.phase, Phase::Idle)
-        else {
-            return None;
+        let (name, password) = match &mut self.phase {
+            Phase::Probing {
+                id, name, password, ..
+            } if *id == result.id => (mem::take(name), password.take()),
+            _ => return None,
         };
+        self.phase = Phase::Idle;
         let existing = self.existing.as_ref();
+        let offline = result.found.is_none();
         let (url, presented) = match result.found {
-            Some((url, certificate)) => (url, Some(certificate)),
+            Some(found) => found,
             None if existing.is_some() => (result.address.candidates.into_iter().next()?, None),
             None => {
                 self.problem = Some(format!(
@@ -178,13 +183,12 @@ impl MachineForm {
         let known = existing
             .filter(|m| url.scheme() == "https" && url.host() == m.url.host())
             .and_then(|m| m.certificate.clone());
-        let certificate = presented.unwrap_or_else(|| known.clone());
-        let question = if let Some(new) = &certificate
+        let question = if let Some(new) = &presented
             && Some(new) != known.as_ref()
         {
             Some(Question::Certificate(CertificateChange::new(
                 &url,
-                known,
+                known.clone(),
                 new.clone(),
             )))
         } else if url.scheme() == "http"
@@ -205,7 +209,7 @@ impl MachineForm {
                 name
             },
             url,
-            certificate,
+            certificate: if offline { known } else { presented },
             os: existing.and_then(|m| m.os.clone()),
         };
         if let Some(question) = question {
@@ -218,14 +222,16 @@ impl MachineForm {
     }
 
     pub fn confirm(&mut self) -> Option<Save> {
-        let Phase::Asking(_, (machine, _)) = &self.phase else {
-            return None;
-        };
-        let saving = Phase::Saving(machine.id);
-        let Phase::Asking(_, save) = mem::replace(&mut self.phase, saving) else {
-            return None;
-        };
-        Some(save)
+        match mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Asking(_, save) => {
+                self.phase = Phase::Saving(save.0.id);
+                Some(save)
+            }
+            phase => {
+                self.phase = phase;
+                None
+            }
+        }
     }
 
     /// Give the dialog the saved machine's id exactly once. A failed save can be retried.
@@ -430,5 +436,81 @@ mod tests {
         assert!(!f.busy());
         assert_eq!(f.problem(), Some("Locked. Nothing was changed."));
         assert!(f.submit("pi.local", "", "secret", online).is_some());
+    }
+
+    #[tokio::test]
+    async fn new_machine_must_answer_and_can_be_retried() {
+        let mut f = MachineForm::new(None);
+        assert!(f.submit("bad address", "", "", offline).is_none());
+        let reply = f.submit("pi.local", "", "", offline).unwrap().await;
+        assert!(f.finish(reply).is_none());
+        assert!(!f.busy());
+        assert_eq!(
+            f.problem(),
+            Some(
+                "No voxl found at pi.local. Check that it’s running there and that this computer can reach it."
+            )
+        );
+        let reply = f
+            .submit("https://pi.local/?token=x", "", "x", online)
+            .unwrap()
+            .await;
+        assert!(f.problem().is_none());
+        let (saved, password) = f.finish(reply).unwrap();
+        assert_eq!(saved.url.as_str(), "https://pi.local/");
+        assert!(password.as_deref() == Some("x"));
+    }
+
+    #[tokio::test]
+    async fn only_local_http_skips_confirmation() {
+        for host in ["localhost", "127.0.0.1", "[::1]", "pi.local"] {
+            let mut f = MachineForm::new(None);
+            let reply = f
+                .submit(&format!("http://{host}"), "", "", online)
+                .unwrap()
+                .await;
+            let save = f.finish(reply);
+            if host == "pi.local" {
+                assert!(save.is_none());
+                assert!(matches!(f.question(), Some(Question::Unencrypted { .. })));
+                f.edited();
+                assert!(f.confirm().is_none());
+            } else {
+                assert!(save.is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pin_belongs_only_to_its_host_and_only_while_needed() {
+        let mut f = MachineForm::new(Some(machine()));
+        let reply = f
+            .submit("10.0.0.3", "", "", async |a| {
+                Some((a.candidates[0].clone(), Some("OLD".into())))
+            })
+            .unwrap()
+            .await;
+        assert!(f.finish(reply).is_none());
+        assert!(matches!(
+            f.question(),
+            Some(Question::Certificate(CertificateChange {
+                trusted: None,
+                ..
+            }))
+        ));
+        f.back();
+        let reply = f.submit("10.0.0.2", "", "", online).unwrap().await;
+        assert!(f.finish(reply).unwrap().0.certificate.is_none());
+    }
+
+    #[tokio::test]
+    async fn unchanged_password_is_preserved_and_clearing_it_is_explicit() {
+        for input in ["saved", ""] {
+            let mut f = MachineForm::new(Some(machine()));
+            f.load_password(Ok(Some("saved".into())));
+            let reply = f.submit("pi", "", input, online).unwrap().await;
+            let (_, password) = f.finish(reply).unwrap();
+            assert!(password.as_deref() == input.is_empty().then_some(""));
+        }
     }
 }

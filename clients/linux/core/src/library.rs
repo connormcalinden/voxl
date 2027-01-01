@@ -196,6 +196,7 @@ impl MachineStore {
             .mode(0o600)
             .open(&tmp)?;
         let result = (|| {
+            file.set_permissions(Permissions::from_mode(0o600))?;
             file.write_all(data)?;
             file.sync_all()?;
             fs::rename(&tmp, path)
@@ -355,6 +356,17 @@ mod tests {
         for file in [store.file(), store.backup()] {
             assert_eq!(fs::metadata(file)?.mode() & 0o777, 0o600);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_replacement_cleans_up_its_temporary_file() -> io::Result<()> {
+        let dir = tempdir()?;
+        let store = MachineStore::new(dir.path().to_owned());
+        fs::create_dir(store.file())?;
+        assert!(store.save(&Library::default()).is_err());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert!(store.file().is_dir());
         Ok(())
     }
 
