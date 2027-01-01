@@ -352,7 +352,7 @@ def schedule(enable):
                 plistlib.dumps(
                     {
                         "Label": LABEL,
-                        "StartInterval": 21600,
+                        "StartInterval": 10800,
                         "ProgramArguments": [sys.executable, str(program), "apply"],
                         "StandardOutPath": str(ROOT / "updates.log"),
                         "StandardErrorPath": str(ROOT / "updates.log"),
@@ -370,7 +370,7 @@ def schedule(enable):
                 "[Service]\nType=oneshot\nTimeoutStartSec=240\nExecStart=/usr/bin/python3 %h/.local/share/voxl-updates/voxl-update apply\n"
             )
             timer.write_text(
-                "[Timer]\nOnCalendar=*-*-* 00,06,12,18:00:00\nPersistent=true\n[Install]\nWantedBy=timers.target\n"
+                "[Timer]\nOnCalendar=*-*-* 00/3:00:00\nPersistent=true\n[Install]\nWantedBy=timers.target\n"
             )
             run("systemctl", "--user", "daemon-reload")
             run("systemctl", "--user", "enable", "--now", timer.name)
@@ -455,7 +455,7 @@ def main():
                 shutil.copyfile(__file__, path)
             save(cfg)
             schedule(True)
-            print("Checking every six hours. Installs wait for an idle host.")
+            print("Checking every three hours. Installs wait for an idle host.")
         else:
             update(json.loads(STATE.read_text()), a.action)
 

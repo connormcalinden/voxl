@@ -201,7 +201,7 @@ On CachyOS with the existing `~/.local/bin/voxl` and `voxl-desktop.service`, run
 
 On Mac, the updater refuses a release that macOS would not recognize as the installed program, before it stops the host. It also rolls back if the restarted host lacks Screen Recording or Accessibility. `--identity FINGERPRINT` still signs each update with a certificate from your own Keychain, for hosts already set up that way.
 
-The per-user launchd job or systemd timer checks [the fork's latest stable release](https://github.com/connormcalinden/voxl/releases/latest) every six hours. It only accepts newer `desktop-X.Y.Z-N` tags with the platform archive and `SHA256SUMS`. It verifies GitHub's asset digests and the checksum list. Both come from the same trusted fork. It never runs downloaded shell scripts or triggers builds.
+The per-user launchd job or systemd timer checks [the fork's latest stable release](https://github.com/connormcalinden/voxl/releases/latest) every three hours. It only accepts newer `desktop-X.Y.Z-N` tags with the platform archive and `SHA256SUMS`. It verifies GitHub's asset digests and the checksum list. Both come from the same trusted fork. It never runs downloaded shell scripts or triggers builds.
 
 The updater waits for an idle host, checks the executable and extension in isolation, retains the previous executable and verifies the new host twice. A failed restart or extension install triggers rollback and blocks retries of that release. The check cannot verify your display, input or a real Meet call. Reload the unpacked browser extension and refresh Meet when the extension changes.
 
