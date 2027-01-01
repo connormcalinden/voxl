@@ -59,12 +59,14 @@ pub fn panel(model: &Rc<AppModel>) -> gtk::Widget {
     let title = gtk::Label::builder()
         .hexpand(true)
         .xalign(0.0)
+        .max_width_chars(26)
         .css_classes(["heading"])
         .ellipsize(gtk::pango::EllipsizeMode::Middle)
         .build();
     let place = gtk::Label::builder()
         .hexpand(true)
         .xalign(0.0)
+        .max_width_chars(26)
         .ellipsize(gtk::pango::EllipsizeMode::Middle)
         .build();
     let close = icon("window-close-symbolic", "Close Files (Escape)");
@@ -422,6 +424,14 @@ impl Panel {
                                 }
                             }
                             Err(why) => {
+                                // Clearing a focused row would move Return to Upload.
+                                if (panel.table.view.has_focus()
+                                    || panel.table.view.focus_child().is_some()
+                                    || panel.download.has_focus())
+                                    && let Some(root) = panel.root.upgrade()
+                                {
+                                    root.grab_focus();
+                                }
                                 panel.table.clear();
                                 panel.download.set_sensitive(false);
                                 panel.cut_short.set_visible(false);

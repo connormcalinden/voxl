@@ -192,6 +192,16 @@ fn label(message: &str, lines: i32) -> gtk::Label {
 }
 
 fn transfer(row: &gtk::Box, transfers: &Rc<Transfers>, job: Notice, compact: bool) {
+    // Keep the side panel at its usual width as progress and messages change.
+    // The label expands into the spare space and wraps there.
+    let label = |text: &str, lines| {
+        let label = label(text, lines);
+        if compact {
+            label.set_max_width_chars(24);
+        }
+        label.set_tooltip_text(Some(text));
+        label
+    };
     let active = job.phase.active();
     let icon = match job.phase {
         Phase::Done(..) | Phase::Staged(_) => "object-select-symbolic",
@@ -202,10 +212,21 @@ fn transfer(row: &gtk::Box, transfers: &Rc<Transfers>, job: Notice, compact: boo
     row.append(&gtk::Image::from_icon_name(icon));
     match job.phase {
         Phase::Waiting | Phase::Running(_) => {
-            row.append(&label(&job.title, 1));
+            let title = label(&job.title, 1);
             if let Phase::Running(meter) = job.phase {
-                progress(row, meter, compact);
+                if compact {
+                    let details = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                    details.append(&title);
+                    let status = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    progress(&status, meter, true);
+                    details.append(&status);
+                    row.append(&details);
+                } else {
+                    row.append(&title);
+                    progress(row, meter, false);
+                }
             } else {
+                row.append(&title);
                 row.append(&gtk::Spinner::builder().spinning(true).build());
             }
         }
@@ -250,7 +271,8 @@ fn transfer(row: &gtk::Box, transfers: &Rc<Transfers>, job: Notice, compact: boo
 /// Sample the shared meter four times a second, however fast the bytes arrive.
 fn progress(row: &gtk::Box, meter: TransferMeter, compact: bool) {
     let bar = gtk::ProgressBar::builder()
-        .width_request(if compact { 60 } else { 110 })
+        .width_request(110)
+        .hexpand(compact)
         .valign(Align::Center)
         .build();
     let spinner = gtk::Spinner::new();
