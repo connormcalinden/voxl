@@ -183,7 +183,7 @@ async fn stream(mut socket: WebSocket, server: &Server) -> Result<()> {
         }
         tokio::select! {
             _ = ping.tick(), if !stalled => {
-                socket.send(Message::text(json!({"t":"ping","s":start.elapsed().as_micros()}).to_string())).await?;
+                socket.send(Message::text(json!({"t":"ping","s":start.elapsed().as_micros(),"rtt":4+frame%7,"encoder":"x264"}).to_string())).await?;
             }
             _ = audio.tick(), if audible && !stalled => {
                 socket.send(Message::Binary(server.audio.clone())).await?;
@@ -271,6 +271,15 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/ws", get(connect))
         .merge(files::routes(files.path())?)
+        .route(
+            "/diagnostics",
+            get(|| async {
+                axum::Json(json!({
+                    "version": "fake-server", "encoder": "x264",
+                    "log": ["connected from 192.168.2.23", "token=private-test-token"]
+                }))
+            }),
+        )
         .route(
             "/peers",
             get(|| async {
