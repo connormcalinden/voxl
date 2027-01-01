@@ -42,11 +42,13 @@ put() {
     if [[ $dest == "$desktop" ]]; then
         # A desktop session needn't have ~/.local/bin on PATH. Quote the executable
         # for Exec, then escape the backslashes for the desktop entry itself.
-        local exe line
+        local exe line launcher=
         exe=$(printf '%s' "$bin" | sed 's/["`$\\]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+        # GIO checks the first word before expanding %% in unusual prefixes.
+        if [[ $bin == *%* ]]; then launcher='env '; fi
         while IFS= read -r line; do
             case $line in
-                Exec=voxl-client*) printf 'Exec="%s"%s\n' "$exe" "${line#Exec=voxl-client}" ;;
+                Exec=voxl-client*) printf 'Exec=%s"%s"%s\n' "$launcher" "$exe" "${line#Exec=voxl-client}" ;;
                 *) printf '%s\n' "$line" ;;
             esac
         done < "$source" > "$tmp"
