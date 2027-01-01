@@ -79,6 +79,7 @@ mod imp {
         pub(super) desktop: Cell<(u32, u32)>,
         pub(super) shown: Cell<bool>,
         pub(super) sharpen: Cell<bool>,
+        pub(super) sharpening_changed: Notifier<bool>,
         pub(super) cursor: RefCell<Option<CursorImage>>,
         pub(super) interactive: Cell<bool>,
         pub(super) presented: Notifier<u64>,
@@ -495,9 +496,19 @@ impl StreamView {
         }
     }
     pub fn set_sharpening(&self, on: bool) {
-        if self.widget.imp().sharpen.replace(on) != on {
+        let imp = self.widget.imp();
+        if imp.sharpen.replace(on) != on {
             self.widget.redraw();
+            if imp.shown.get() && imp.reported.get().is_some() {
+                imp.sharpening_changed.emit(&on);
+            }
         }
+    }
+    pub fn connect_sharpening_changed(&self, f: impl Fn(bool) + 'static) {
+        self.widget
+            .imp()
+            .sharpening_changed
+            .connect(move |on| f(*on));
     }
     pub fn set_interactive(&self, on: bool) {
         if self.widget.imp().interactive.replace(on) != on {

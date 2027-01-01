@@ -46,6 +46,38 @@ pub fn overlay(model: &Rc<AppModel>, session: &Rc<Session>) -> gtk::Widget {
     mic.set_can_target(false);
     microphone(&mic, model);
     layer.append(&mic);
+    let sharpen = capsule(Align::Start);
+    sharpen.set_can_target(false);
+    layer.append(&sharpen);
+    // The microphone owns this spot for the duration of its notice.
+    let row = sharpen.downgrade();
+    mic.connect_visible_notify(move |mic| {
+        if mic.is_visible()
+            && let Some(row) = row.upgrade()
+        {
+            row.set_visible(false);
+        }
+    });
+    let (mic, row) = (mic.downgrade(), sharpen.downgrade());
+    session.view.connect_sharpening_changed(move |on| {
+        let Some(row) = row.upgrade() else { return };
+        if mic.upgrade().is_some_and(|mic| mic.is_visible()) {
+            return;
+        }
+        clear(&row);
+        let icon = gtk::Image::from_icon_name("video-display-symbolic");
+        row.append(&icon);
+        let state = if on { "on" } else { "off" };
+        row.append(&label(&format!("Upscale sharpening {state}"), 1));
+        row.set_visible(true);
+        // A subsequent toggle replaces this icon and owns its own timer.
+        let icon = icon.downgrade();
+        glib::timeout_add_local_once(Duration::from_secs(2), move || {
+            if let Some(row) = icon.upgrade().and_then(|i| i.parent()) {
+                row.set_visible(false);
+            }
+        });
+    });
     let bottom = capsule(Align::End);
     layer.append(&bottom);
     watch(&bottom, &session.transfers, Some(model));
