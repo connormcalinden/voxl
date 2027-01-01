@@ -48,8 +48,9 @@ impl RemotePath {
         }
     }
     pub fn parent(path: &str) -> String {
-        path.rsplit_once('/')
-            .map_or_else(String::new, |(parent, _)| parent.to_owned())
+        let mut parts = path.split('/').filter(|s| !s.is_empty());
+        parts.next_back();
+        parts.collect::<Vec<_>>().join("/")
     }
     pub fn title(path: &str) -> String {
         path.rsplit('/')
@@ -387,4 +388,529 @@ fn natural(mut a: &[u8], mut b: &[u8]) -> Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::{sleep, timeout};
+    use uuid::Uuid;
+
+    type Test = Result<(), Box<dyn std::error::Error>>;
+
+    struct Request {
+        target: String,
+        authorized: bool,
+        batch: bool,
+        length: usize,
+        digest: [u8; 32],
+    }
+
+    struct Server {
+        machine: Machine,
+        requests: Arc<Mutex<Vec<Request>>>,
+        task: tokio::task::JoinHandle<io::Result<()>>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn reply(status: u16, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    impl Server {
+        async fn new(answer: String) -> io::Result<Self> {
+            Self::serve(false, usize::MAX, false, move |_| answer.clone()).await
+        }
+
+        // A fresh loopback port per test. Record a digest, never the body or password.
+        async fn serve(
+            tls: bool,
+            limit: usize,
+            hold: bool,
+            answer: impl Fn(&str) -> String + Send + 'static,
+        ) -> io::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let scheme = if tls { "https" } else { "http" };
+            let identity = tls.then(trust::test_server);
+            let machine = Machine {
+                id: Uuid::new_v4(),
+                name: "test".into(),
+                url: format!("{scheme}://{}", listener.local_addr()?)
+                    .parse()
+                    .map_err(io::Error::other)?,
+                certificate: identity.as_ref().map(|(_, pin)| pin.clone()),
+                os: None,
+            };
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let (tcp, _) = listener.accept().await?;
+                    let stream: trust::Stream = match &identity {
+                        Some((tls, _)) => match tls.accept(tcp).await {
+                            Ok(stream) => Box::new(stream),
+                            Err(_) => continue,
+                        },
+                        None => Box::new(tcp),
+                    };
+                    let mut reader = BufReader::new(stream);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if reader.read_line(&mut head).await? == 0 {
+                            break;
+                        }
+                    }
+                    if head.is_empty() {
+                        continue;
+                    }
+                    let target = head
+                        .split_ascii_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let expected = head
+                        .lines()
+                        .find_map(|s| s.strip_prefix("Content-Length: ")?.parse::<usize>().ok())
+                        .unwrap_or_default();
+                    let authorized = head.matches("synthetic").count() == 1
+                        && head.lines().any(|s| s == "Authorization: Bearer synthetic");
+                    let batch = head.lines().any(|s| s == "X-Voxl-Drop-Batch: b");
+                    let mut length = 0;
+                    let mut hasher = Sha256::new();
+                    let mut buf = vec![0; 64 << 10];
+                    while length < expected.min(limit) {
+                        let n = reader.read(&mut buf).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        length += n;
+                        hasher.update(&buf[..n]);
+                    }
+                    let response = answer(&target);
+                    seen.lock().push(Request {
+                        target,
+                        authorized,
+                        batch,
+                        length,
+                        digest: hasher.finalize().into(),
+                    });
+                    reader.write_all(response.as_bytes()).await?;
+                    reader.flush().await?;
+                    if hold {
+                        let _ = reader.read(&mut buf).await;
+                    }
+                }
+            });
+            Ok(Self {
+                machine,
+                requests,
+                task,
+            })
+        }
+
+        fn client(&self) -> FileClient {
+            FileClient::new(self.machine.clone(), "synthetic".into())
+                .with_patience(Duration::from_secs(3))
+        }
+    }
+
+    fn remote(name: &str) -> RemoteFile {
+        RemoteFile {
+            name: name.into(),
+            is_folder: false,
+            size: 9,
+            modified: 1.0,
+        }
+    }
+
+    async fn item(folder: &Path, data: &[u8]) -> Result<UploadItem, TransferProblem> {
+        let path = folder.join("a");
+        fs::write(&path, data)?;
+        UploadPlan::new(&[path], Some("linux"))
+            .await?
+            .items
+            .pop()
+            .ok_or(TransferProblem::Vanished)
+    }
+
+    #[test]
+    fn listing_and_paths() -> Test {
+        let folder: RemoteFolder = decode(br#"{"path":"","entries":[{"name":"b","dir":false,"size":1,"mtime":1},{"name":"../x","dir":false,"size":1,"mtime":9},{"name":"..","dir":true,"size":1,"mtime":9},{"name":"new","dir":false,"size":1,"mtime":5},{"name":"z10","dir":true,"size":0,"mtime":0},{"name":"Z2","dir":true,"size":0,"mtime":0}]}"#)?;
+        assert_eq!(
+            folder
+                .files
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Z2", "z10", "new", "b"]
+        );
+        assert_eq!(RemotePath::parent("a/b/c"), "a/b");
+        assert_eq!(RemotePath::parent("a"), "");
+        assert_eq!(RemotePath::parent("/a//b/c/"), "a/b");
+        assert_eq!(RemotePath::join("", "a"), "a");
+        assert_eq!(RemotePath::title("a/.b"), "_b");
+        assert_eq!(RemotePath::title(""), "Home");
+        let truncated = RemoteFolder::from(Listing {
+            entries: vec![remote(".."); RemoteFolder::LIMIT],
+        });
+        assert!(truncated.is_cut_short && truncated.files.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn credentials_belong_to_one_header() -> Test {
+        let server = Server::new(reply(
+            200,
+            r#"{"path":"a","entries":[],"batch":"b","dropped":true,"dropReceipt":"r"}"#,
+        ))
+        .await?;
+        let home = tempfile::tempdir()?;
+        let client = server.client();
+        let meter = TransferMeter::default();
+        client.list("Down loads").await?;
+        let batch = client.start_drop(1, 2).await;
+        assert_eq!(batch.as_deref(), Some("b"));
+        let upload = item(home.path(), b"hello").await?;
+        let saved = client.upload(&upload, batch.as_deref(), &meter).await?;
+        assert!(client.finish_drop("b", &[saved]).await);
+        assert!(!client.finish_drop("b", &[]).await);
+        assert!(
+            !client
+                .finish_drop(
+                    "b",
+                    &[Saved {
+                        path: "a".into(),
+                        receipt: None
+                    }]
+                )
+                .await
+        );
+        client
+            .download(
+                &remote("a"),
+                "",
+                Destination::new(home.path(), "b", Conflict::Stop),
+                &TransferMeter::default(),
+            )
+            .await?;
+        let requests = server.requests.lock();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.authorized && !r.target.contains("synthetic"))
+        );
+        assert_eq!(requests[0].target, "/files/list?path=Down%20loads");
+        assert!(requests[2].batch);
+        assert!(
+            requests[3].digest
+                == <[u8; 32]>::from(Sha256::digest(br#"{"batch":"b","receipts":["r"]}"#))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn header_injection_is_refused() -> Test {
+        let server = Server::new(reply(200, "{}")).await?;
+        let invalid = FileClient::new(server.machine.clone(), "a\r\nX: y".into());
+        assert_eq!(invalid.list("").await, Err(TransferProblem::SignInRefused));
+        assert!(server.requests.lock().is_empty());
+        let mut ipv6 = FileClient::new(server.machine.clone(), String::new());
+        ipv6.access.machine.url = "http://[::1]:8080/".parse()?;
+        let plain = String::from_utf8(ipv6.access.head(&FileRequest::list(""))?)
+            .ok()
+            .ok_or("invalid header")?;
+        assert!(plain.contains("Host: [::1]:8080\r\n") && !plain.contains("Authorization:"));
+        let access = server.client().access;
+        assert!(format!("{access:?}") == "MachineAccess");
+        let request = FileRequest::upload(
+            "a&path=/etc b\r\nX: y#%é",
+            "x/y&z",
+            3,
+            Some("ab\r\nEvil: 1"),
+        );
+        assert_eq!(
+            request.target,
+            "/files/upload?name=a%26path%3D%2Fetc%20b%0D%0AX%3A%20y%23%25%C3%A9&sub=x%2Fy%26z"
+        );
+        let head = String::from_utf8(access.head(&request)?)
+            .ok()
+            .ok_or("invalid header")?;
+        assert!(!head.contains("Evil") && head.ends_with("Content-Length: 3\r\n\r\n"));
+        assert!(head.contains("\r\nX-Voxl-Upload: 1\r\n"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_accepted_certificate_gets_a_request() -> Test {
+        let server =
+            Server::serve(true, usize::MAX, false, |_| reply(200, r#"{"entries":[]}"#)).await?;
+        let home = tempfile::tempdir()?;
+        let upload = item(home.path(), b"private").await?;
+        for pin in [Some(trust::test_server().1), None] {
+            let mut client = server.client();
+            client.access.machine.certificate = pin;
+            let meter = TransferMeter::default();
+            let dest = Destination::new(home.path(), "b", Conflict::Stop);
+            assert_eq!(
+                client.list("").await,
+                Err(TransferProblem::CertificateChanged)
+            );
+            assert_eq!(
+                client.upload(&upload, None, &meter).await,
+                Err(TransferProblem::CertificateChanged)
+            );
+            assert_eq!(
+                client.download(&remote("a"), "", dest, &meter).await,
+                Err(TransferProblem::CertificateChanged)
+            );
+            assert!(client.start_drop(0, 0).await.is_none());
+        }
+        assert!(server.requests.lock().is_empty());
+        assert_eq!(home.path().read_dir()?.count(), 1);
+        assert!(server.client().list("").await?.files.is_empty());
+        assert_eq!(server.requests.lock().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_redirects() -> Test {
+        let other = Server::new(reply(200, "{}")).await?;
+        let home = tempfile::tempdir()?;
+        let upload = item(home.path(), b"x").await?;
+        for status in [301, 302, 307, 308] {
+            let server = Server::new(format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nLocation: {}files/list\r\n\r\n",
+                other.machine.url
+            ))
+            .await?;
+            let client = server.client();
+            let meter = TransferMeter::default();
+            assert!(client.list("").await.is_err());
+            assert!(client.upload(&upload, None, &meter).await.is_err());
+            assert!(
+                client
+                    .download(
+                        &remote("a"),
+                        "",
+                        Destination::new(home.path(), "b", Conflict::Stop),
+                        &meter
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(server.requests.lock().len(), 3);
+            assert!(other.requests.lock().is_empty());
+            assert_eq!(home.path().read_dir()?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whole_download_has_one_safe_name_and_no_execute_bits() -> Test {
+        let home = tempfile::tempdir()?;
+        let raw = "../../.\u{202e}evil\n.sh";
+        for (answer, total) in [
+            (reply(200, "hello"), Some(5)),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n".into(), None),
+            (reply(200, ""), Some(0)),
+        ] {
+            let server = Server::new(answer).await?;
+            let meter = TransferMeter::default();
+            let dest = Destination::new(home.path(), raw, Conflict::Replace);
+            let saved = server.client().download(&remote(raw), "Downloads", dest, &meter).await?;
+            assert_eq!(saved, home.path().join("_._.._.evil_.sh"));
+            assert_eq!(home.path().read_dir()?.count(), 1);
+            assert_eq!(saved.metadata()?.permissions().mode() & 0o111, 0);
+            let bytes = fs::read(&saved)?;
+            assert!(if total == Some(0) { bytes.is_empty() } else { bytes == b"hello" });
+            assert_eq!(meter.total(), total);
+            assert_eq!(meter.done(), bytes.len() as u64);
+            assert_eq!(meter.fraction(), total.map(|_| 1.0));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_unapproved_replacement_even_for_broken_symlinks() -> Test {
+        let server = Server::new(reply(200, "new")).await?;
+        let client = server.client();
+        let home = tempfile::tempdir()?;
+        let old = home.path().join("a.txt");
+        fs::write(&old, b"old")?;
+        symlink(home.path().join("elsewhere"), home.path().join("a 2.txt"))?;
+        assert!(Destination::new(home.path(), "a 2.txt", Conflict::Stop).is_taken());
+        let save = async |conflict| {
+            let dest = Destination::new(home.path(), "a.txt", conflict);
+            client
+                .download(&remote("a.txt"), "", dest, &TransferMeter::default())
+                .await
+        };
+        assert!(save(Conflict::Stop).await.is_err());
+        assert_eq!(save(Conflict::KeepBoth).await?, home.path().join("a 3.txt"));
+        assert!(fs::read(&old)? == b"old");
+        assert_eq!(save(Conflict::Replace).await?, old);
+        assert!(fs::read(&old)? == b"new");
+        assert_eq!(home.path().read_dir()?.count(), 3);
+        Ok(())
+    }
+
+    const CUT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello";
+
+    #[tokio::test]
+    async fn failed_downloads_leave_nothing() -> Test {
+        let home = tempfile::tempdir()?;
+        for answer in [
+            CUT,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nhello",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999\r\n\r\nhello",
+        ] {
+            let server = Server::new(answer.into()).await?;
+            let dest = Destination::new(home.path(), "a", Conflict::Replace);
+            assert!(
+                server
+                    .client()
+                    .download(&remote("a"), "", dest, &TransferMeter::default())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(home.path().read_dir()?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cut_off_download_checks_the_listing() -> Test {
+        let home = tempfile::tempdir()?;
+        for (listing, expected) in [
+            (r#"{"entries":[]}"#, TransferProblem::Vanished),
+            (
+                r#"{"entries":[{"name":"a","dir":false,"size":2,"mtime":2}]}"#,
+                TransferProblem::Changed,
+            ),
+            (
+                r#"{"entries":[{"name":"a","dir":false,"size":9,"mtime":1}]}"#,
+                TransferProblem::LostConnection,
+            ),
+        ] {
+            let server = Server::serve(false, usize::MAX, false, move |path| {
+                if path.starts_with("/files/list") {
+                    reply(200, listing)
+                } else {
+                    CUT.into()
+                }
+            })
+            .await?;
+            let dest = Destination::new(home.path(), "a", Conflict::Stop);
+            assert_eq!(
+                server
+                    .client()
+                    .download(&remote("a"), "", dest, &TransferMeter::default())
+                    .await,
+                Err(expected)
+            );
+            assert_eq!(home.path().read_dir()?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_unlinks_the_partial_and_timeout_ends_a_stalled_request() -> Test {
+        let home = tempfile::tempdir()?;
+        let server = Server::serve(false, usize::MAX, true, |_| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello".into()
+        })
+        .await?;
+        let client = server.client();
+        let meter = TransferMeter::default();
+        let progress = meter.clone();
+        let dest = Destination::new(home.path(), "a", Conflict::Stop);
+        let task =
+            tokio::spawn(async move { client.download(&remote("a"), "", dest, &progress).await });
+        timeout(Duration::from_secs(3), async {
+            while meter.done() != 5 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(meter.fraction(), Some(0.5));
+        assert!(!home.path().join("a").exists());
+        let mut entries = home.path().read_dir()?;
+        let scratch = entries.next().ok_or("missing scratch folder")??;
+        assert!(entries.next().is_none() && scratch.file_type()?.is_dir());
+        assert_eq!(scratch.metadata()?.permissions().mode() & 0o077, 0);
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(home.path().read_dir()?.count(), 0);
+        let quick = server.client().with_patience(Duration::from_millis(300));
+        assert_eq!(quick.list("").await, Err(TransferProblem::LostConnection));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uploads_arrive_unchanged() -> Test {
+        let home = tempfile::tempdir()?;
+        for size in [0, 1, 20_000_000] {
+            let server =
+                Server::new(reply(200, r#"{"path":"Downloads/a","dropReceipt":"r"}"#)).await?;
+            let mut data = vec![0; size];
+            for i in (0..size).step_by(4099) {
+                data[i] = i as u8;
+            }
+            let upload = item(home.path(), &data).await?;
+            let meter = TransferMeter::new(Some(size as u64));
+            let saved = server.client().upload(&upload, None, &meter).await?;
+            assert_eq!(saved.path, "Downloads/a");
+            assert_eq!(meter.done(), size as u64);
+            assert_eq!(meter.fraction(), Some(1.0));
+            let requests = server.requests.lock();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].length, size);
+            assert!(requests[0].digest == <[u8; 32]>::from(Sha256::digest(&data)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hears_an_early_refusal_and_never_opens_a_connection_for_missing_files() -> Test {
+        let home = tempfile::tempdir()?;
+        let server = Server::serve(false, 1 << 20, false, |_| {
+            reply(413, r#"{"error":"file is too large"}"#)
+        })
+        .await?;
+        let upload = item(home.path(), b"").await?;
+        fs::File::create(&upload.path)?.set_len(40_000_000)?;
+        let meter = TransferMeter::default();
+        assert_eq!(
+            server.client().upload(&upload, None, &meter).await,
+            Err(TransferProblem::TooLarge)
+        );
+        assert!(server.requests.lock()[0].length < 40_000_000);
+        fs::remove_file(&upload.path)?;
+        assert_eq!(
+            server.client().upload(&upload, None, &meter).await,
+            Err(TransferProblem::Vanished)
+        );
+        assert_eq!(server.requests.lock().len(), 1);
+        Ok(())
+    }
 }

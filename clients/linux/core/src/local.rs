@@ -73,13 +73,15 @@ impl ScratchFolder {
         })
     }
 
+    fn link(&self, name: &str) -> Result<(), Errno> {
+        fs::linkat(&self.dir, PART, &self.parent, name, AtFlags::empty())
+    }
+
     fn publish(&self, name: &str) -> Result<(), Errno> {
         match fs::renameat_with(&self.dir, PART, &self.parent, name, RenameFlags::NOREPLACE) {
             // A hard link also claims the name atomically. Drop removes the old link.
             // If neither operation works, leave the destination alone.
-            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
-                fs::linkat(&self.dir, PART, &self.parent, name, AtFlags::empty())
-            }
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => self.link(name),
             result => result,
         }
     }
@@ -160,5 +162,43 @@ impl PartialFile {
         Err(TransferProblem::Local(
             "There’s already a file with that name.".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn link_fallback_claims_a_name_without_overwriting() -> Result<(), TransferProblem> {
+        let home = tempfile::tempdir()?;
+        let scratch = ScratchFolder::new(home.path())?;
+        fs::write(scratch.path.join(PART), b"complete")?;
+        fs::write(home.path().join("taken"), b"earlier")?;
+        assert_eq!(scratch.link("taken"), Err(Errno::EXIST));
+        scratch.link("free")?;
+        drop(scratch);
+        assert!(fs::read(home.path().join("taken"))? == b"earlier");
+        assert!(fs::read(home.path().join("free"))? == b"complete");
+        assert_eq!(home.path().read_dir()?.count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_publication_keeps_both_complete_files() -> Result<(), TransferProblem> {
+        let home = tempfile::tempdir()?;
+        let dest = Destination::new(home.path(), "a.txt", Conflict::KeepBoth);
+        let mut first = PartialFile::new(dest.clone()).await?;
+        let mut second = PartialFile::new(dest).await?;
+        first.write(b"one").await?;
+        second.write(b"two").await?;
+        let (one, two) = tokio::join!(first.finish(), second.finish());
+        let (one, two) = (one?, two?);
+        assert_ne!(one, two);
+        assert!(fs::read(one)? == b"one" && fs::read(two)? == b"two");
+        assert!(home.path().join("a.txt").is_file() && home.path().join("a 2.txt").is_file());
+        assert_eq!(home.path().read_dir()?.count(), 2);
+        Ok(())
     }
 }
