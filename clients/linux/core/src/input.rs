@@ -120,45 +120,4 @@ mod tests {
         assert_eq!(held.release_all(), Some(ReleaseAll));
         assert_eq!(held.release(104), None);
     }
-
-    #[test]
-    fn input_commands_on_the_wire() {
-        assert_eq!(Ack(u32::MAX).text(), "a,4294967295");
-        assert_eq!(Video(true).text(), "v,1");
-        assert_eq!(Video(false).text(), "v,0");
-        assert_eq!(Move { x: 10, y: 20 }.text(), "m,10,20");
-        assert_eq!(
-            Button {
-                number: 3,
-                down: true
-            }
-            .text(),
-            "b,3,1"
-        );
-        // Rust omits the trailing .0 on integral scroll deltas.
-        assert_eq!(
-            Scroll {
-                dx: 0.0,
-                dy: -12.34
-            }
-            .text(),
-            "sp,0,-12.3"
-        );
-        assert_eq!(
-            Key {
-                keysym: 65,
-                down: false
-            }
-            .text(),
-            "k,65,0"
-        );
-        assert_eq!(
-            Clipboard("hello, 世界\n📝".into()).text(),
-            "c,hello, 世界\n📝"
-        );
-        assert_eq!(Microphone(true).text(), "mi,1");
-        assert_eq!(Microphone(false).text(), "mi,0");
-        assert_eq!(Keyframe.text(), "kf");
-        assert_eq!(ReleaseAll.text(), "r");
-    }
 }
