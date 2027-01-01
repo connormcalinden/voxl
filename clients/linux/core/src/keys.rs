@@ -110,7 +110,7 @@ fn shortcut_key(keyval: u32, latin: Option<u32>) -> u32 {
         // Legacy X keysyms for Kana, Arabic, Cyrillic, Greek, Hebrew, Thai and Hangul.
         0x04a1..=0x07ff | 0x0ce0..=0x0dff | 0x0ea1..=0x0eff => true,
         0x0100_0250..=0x0110_ffff => {
-            char::from_u32(keyval & 0x00ff_ffff).is_some_and(char::is_alphabetic)
+            char::from_u32(keyval & 0x00ff_ffff).is_some_and(char::is_alphanumeric)
         }
         _ => false,
     };
@@ -201,6 +201,12 @@ mod tests {
             app_shortcut(character('ц'), Some(0x57), APP),
             Some(AppShortcut::CloseTab)
         );
+        // Persian number row. The same key in a Latin group selects tab 3.
+        assert_eq!(
+            app_shortcut(character('۳'), Some(character('3')), APP),
+            Some(AppShortcut::Tab(3))
+        );
+        assert_eq!(app_shortcut(character('۳'), None, APP), None);
         assert_eq!(app_shortcut(0x61, Some(0x71), APP), None);
         assert_eq!(app_shortcut(0xff52, Some(0x74), APP), None);
     }
