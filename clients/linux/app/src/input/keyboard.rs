@@ -183,6 +183,11 @@ impl Keyboard {
             self.local.borrow_mut().insert(code);
             return;
         }
+        let sym = if (0xff80..=0xffbd).contains(&sym) && s.os().as_deref() == Some("macos") {
+            mac_keypad(key)
+        } else {
+            sym
+        };
         if let Some(keysym) = keys::key(sym, latin, mods)
             && let Some(command) = held.borrow_mut().press(code, keysym)
         {
@@ -215,6 +220,30 @@ fn keyval(key: Key) -> u32 {
         return raw;
     }
     key.to_unicode().map_or(raw, character)
+}
+
+// The Mac server recognises KP_Enter, but not the other keypad symbols.
+// As in the Mac viewer, send the character or navigation key Num Lock chose.
+fn mac_keypad(key: Key) -> u32 {
+    match key {
+        Key::KP_Tab => Key::Tab,
+        Key::KP_Home => Key::Home,
+        Key::KP_Left => Key::Left,
+        Key::KP_Up => Key::Up,
+        Key::KP_Right => Key::Right,
+        Key::KP_Down => Key::Down,
+        Key::KP_Page_Up => Key::Page_Up,
+        Key::KP_Page_Down => Key::Page_Down,
+        Key::KP_End => Key::End,
+        Key::KP_Insert => Key::Insert,
+        Key::KP_Delete => Key::Delete,
+        Key::KP_F1 => Key::F1,
+        Key::KP_F2 => Key::F2,
+        Key::KP_F3 => Key::F3,
+        Key::KP_F4 => Key::F4,
+        _ => return key.to_unicode().map_or(key.into_glib(), character),
+    }
+    .into_glib()
 }
 
 fn translated(s: &Session, event: &gdk::KeyEvent, mods: Modifiers) -> (u32, Option<u32>, bool) {
@@ -318,6 +347,15 @@ mod tests {
         assert_eq!(keyval(Key::KP_6), 0xffb6);
         assert_eq!(keyval(Key::ISO_Left_Tab), 0xfe20);
         assert_eq!(keyval(Key::BackSpace), 0xff08);
+    }
+
+    #[test]
+    fn keypad_works_with_the_mac_servers_named_keys() {
+        assert_eq!(mac_keypad(Key::KP_6), character('6'));
+        assert_eq!(mac_keypad(Key::KP_Right), Key::Right.into_glib());
+        assert_eq!(mac_keypad(Key::KP_Decimal), character('.'));
+        assert_eq!(mac_keypad(Key::KP_Delete), Key::Delete.into_glib());
+        assert_eq!(mac_keypad(Key::KP_Add), character('+'));
     }
 
     #[test]
