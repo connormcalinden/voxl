@@ -33,7 +33,8 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
 
     let strip = Rc::new(Strip {
         model: model.clone(),
-        row: row.downgrade(),
+        scroll,
+        add,
         track,
         viewport,
         tabs: RefCell::default(),
@@ -70,7 +71,8 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
 
 struct Strip {
     model: Rc<AppModel>,
-    row: glib::WeakRef<gtk::Box>,
+    scroll: gtk::ScrolledWindow,
+    add: gtk::Button,
     track: Track,
     viewport: gtk::Viewport,
     tabs: RefCell<HashMap<Uuid, Tab>>,
@@ -79,9 +81,9 @@ struct Strip {
 impl Strip {
     fn sync(&self) {
         let sessions = self.model.tabs();
-        if let Some(row) = self.row.upgrade() {
-            row.set_visible(!sessions.is_empty());
-        }
+        // Leave the expanding space between the switcher and window controls.
+        self.scroll.set_visible(!sessions.is_empty());
+        self.add.set_visible(!sessions.is_empty());
         let selected = self.model.selected().map(|s| s.id);
         let mut tabs = self.tabs.borrow_mut();
         tabs.retain(|id, tab| {

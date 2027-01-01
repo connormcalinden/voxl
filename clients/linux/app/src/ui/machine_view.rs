@@ -57,6 +57,8 @@ fn sync(stack: &gtk::Stack, model: &Rc<AppModel>) {
         stack.set_visible_child(&page);
     } else {
         let page = empty(model);
+        // The surrounding video frame is black even in the light theme.
+        page.add_css_class("background");
         stack.add_child(&page);
         stack.set_visible_child(&page);
     }
@@ -94,7 +96,7 @@ fn empty(model: &Rc<AppModel>) -> adw::StatusPage {
         actions.append(&show);
     }
     adw::StatusPage::builder()
-        .icon_name("window-restore-symbolic")
+        .icon_name("focus-windows-symbolic")
         .title("Open in Another Window")
         .description("Close a machine’s own window to have it here as a tab again.")
         .child(&actions)
