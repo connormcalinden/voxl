@@ -1,9 +1,9 @@
 //! Mirrors VoxlProtocol/{VideoStream,FrameAssembler,AnnexB}.swift.
 
 use crate::protocol::{Hello, Stripe};
-use std::collections::{hash_map::Entry, HashMap, VecDeque};
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// One start of a machine's video: after a hello, or when a hidden tab is shown again.
 /// Whatever belongs to an earlier one is out of date.
@@ -126,7 +126,10 @@ impl<P> StreamCanvas<P> {
     }
 
     /// A snapshot from the top down, only once every stripe has arrived.
-    pub fn picture(&self) -> Option<Vec<P>> where P: Clone {
+    pub fn picture(&self) -> Option<Vec<P>>
+    where
+        P: Clone,
+    {
         self.stream()?;
         self.pictures.iter().cloned().collect()
     }
@@ -181,7 +184,10 @@ pub struct FrameAssembler<P> {
 
 impl<P> Default for FrameAssembler<P> {
     fn default() -> Self {
-        Self { pending: HashMap::new(), order: VecDeque::new() }
+        Self {
+            pending: HashMap::new(),
+            order: VecDeque::new(),
+        }
     }
 }
 
@@ -195,16 +201,26 @@ impl<P> FrameAssembler<P> {
         if parts == 0 {
             return;
         }
+        // The server caps its pipeline at 80 frames (rate.rs). A bogus part count
+        // mustn't keep decoded pictures behind an incomplete frame forever.
+        if self.order.len() >= 128 && !self.pending.contains_key(&frame) {
+            self.reset();
+        }
         self.pending.entry(frame).or_insert_with(|| {
             self.order.push_back(frame);
-            Pending { missing: parts, parts: Vec::new() }
+            Pending {
+                missing: parts,
+                parts: Vec::new(),
+            }
         });
     }
 
     /// A dropped part counts too. Even an empty frame needs its acknowledgement.
     pub fn finish(&mut self, frame: u32, part: Option<P>) -> Vec<Frame<P>> {
         let mut done = Vec::new();
-        let Some(f) = self.pending.get_mut(&frame) else { return done };
+        let Some(f) = self.pending.get_mut(&frame) else {
+            return done;
+        };
         if f.missing == 0 {
             return done;
         }
@@ -213,12 +229,17 @@ impl<P> FrameAssembler<P> {
             f.parts.push(part);
         }
         while let Some(&id) = self.order.front() {
-            let Entry::Occupied(entry) = self.pending.entry(id) else { break };
-            if entry.get().missing != 0 {
+            let Entry::Occupied(entry) = self.pending.entry(id) else {
                 break;
             };
+            if entry.get().missing != 0 {
+                break;
+            }
             self.order.pop_front();
-            done.push(Frame { id, parts: entry.remove().parts });
+            done.push(Frame {
+                id,
+                parts: entry.remove().parts,
+            });
         }
         done
     }
@@ -237,7 +258,7 @@ pub fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         while i + 2 < data.len() {
             if data[i + 2] > 1 {
                 i += 3;
-            } else if data[i..i+3] == [0, 0, 1] {
+            } else if data[i..i + 3] == [0, 0, 1] {
                 return i;
             } else {
                 i += 1;
@@ -280,7 +301,9 @@ mod tests {
 
     fn stream(stripes: &str) -> VideoStream {
         let json = format!(r#"{{"t":"hello","w":640,"h":480,"stripes":{stripes}}}"#);
-        let Some(ServerMessage::Hello(h)) = ServerMessage::parse_text(&json) else { panic!("not a hello") };
+        let Some(ServerMessage::Hello(h)) = ServerMessage::parse_text(&json) else {
+            panic!("not a hello")
+        };
         VideoStream::new(&h)
     }
 
@@ -329,10 +352,10 @@ mod tests {
         assert!(a.finish(1, Some("1a")).is_empty());
         assert!(a.finish(2, Some("2a")).is_empty());
         assert!(a.finish(2, Some("duplicate")).is_empty());
-        assert_eq!(a.finish(1, Some("1b")), [
-            Frame { id: 1, parts: vec!["1a", "1b"] },
-            Frame { id: 2, parts: vec!["2a"] },
-        ]);
+        let done = a.finish(1, Some("1b"));
+        assert_eq!(done.len(), 2);
+        assert_eq!((done[0].id, &done[0].parts[..]), (1, &["1a", "1b"][..]));
+        assert_eq!((done[1].id, &done[1].parts[..]), (2, &["2a"][..]));
     }
 
     #[test]
@@ -364,6 +387,21 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_frames_cannot_hold_all_later_pictures_forever() {
+        let mut a = FrameAssembler::new();
+        a.expect(0, 0);
+        assert!(a.finish(0, None).is_empty());
+        a.expect(1, 2);
+        assert!(a.finish(1, Some(1)).is_empty());
+        for id in 2..=256 {
+            a.expect(id, 1);
+            a.finish(id, Some(id));
+        }
+        a.expect(257, 1);
+        assert_eq!(a.finish(257, Some(257))[0].id, 257);
+    }
+
+    #[test]
     fn annex_b_units_and_parameter_sets() {
         let sps: &[u8] = &[0x67, 100, 0, 52];
         let pps: &[u8] = &[0x68, 0xee, 0x3c];
@@ -384,7 +422,7 @@ mod tests {
             }
             assert_eq!(avcc, [&[0, 0, 0, 6], slice1, &[0, 0, 0, 2], slice2].concat());
         }
-        for empty in [&[][..], short, long, &[0,0,1,0,0,1,0,0]] {
+        for empty in [&[][..], short, long, &[0, 0, 1, 0, 0, 1, 0, 0]] {
             assert_eq!(nal_units(empty).next(), None);
         }
         let repeated = [long, sps, short, &[0x27, 1], &[0, 0, 0]].concat();
