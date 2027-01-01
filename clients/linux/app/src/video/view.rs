@@ -494,6 +494,22 @@ impl StreamView {
     pub fn widget(&self) -> &gtk::Widget {
         self.widget.upcast_ref()
     }
+    /// The actual decoder output, including any fallback from VAAPI.
+    pub fn decoding(&self) -> &'static str {
+        let Some(pictures) = self.inbox.pending.lock().canvas.picture() else {
+            return "unknown";
+        };
+        let hardware = pictures
+            .iter()
+            .filter(|p| matches!(p.pixels, Pixels::Dmabuf { .. }))
+            .count();
+        match hardware {
+            0 => "software",
+            n if n == pictures.len() => "hardware (VAAPI)",
+            _ => "hardware (VAAPI) and software",
+        }
+    }
+
     pub fn frames(&self) -> SharedFrames {
         self.inbox.clone()
     }
