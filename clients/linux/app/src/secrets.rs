@@ -88,6 +88,12 @@ impl SecretStore for Wallet {
     }
 
     fn set_password(&self, password: &str, id: Uuid) -> Result<(), SecretError> {
+        // Don't overwrite a working secret with text we cannot send or read back.
+        if password.chars().any(char::is_control) {
+            return Err(SecretError(
+                "Couldn’t save the password. Remove control characters and try again.".into(),
+            ));
+        }
         let delete = password.is_empty();
         self.run(if delete { "delete" } else { "save" }, async {
             let wallet = Self::collection().await?;
@@ -146,6 +152,8 @@ mod tests {
             assert!(wallet.password(id)?.as_deref() == Some(password));
             assert!(wallet.password(Uuid::new_v4())?.is_none());
         }
+        assert!(wallet.set_password("invalid\ttext", id).is_err());
+        assert!(wallet.password(id)?.as_deref() == Some("sëcond"));
         wallet.set_password("", id)?;
         assert!(wallet.password(id)?.is_none());
         wallet.set_password("", id)

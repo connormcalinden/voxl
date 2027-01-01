@@ -288,10 +288,19 @@ impl Editor {
         self.model.save(machine, password, move |result| {
             let saved = editor.form.borrow_mut().saved(result);
             if let Some(id) = saved {
-                if let Some(dialog) = editor.dialog.upgrade() {
-                    dialog.force_close();
+                let Some(dialog) = editor.dialog.upgrade() else {
+                    return;
+                };
+                // The editor may be in a different window from the saved machine.
+                let window = dialog.root().and_downcast::<gtk::Window>();
+                dialog.force_close();
+                if let Some(window) = window {
+                    let _ = WidgetExt::activate_action(
+                        &window,
+                        "app.show-machine",
+                        Some(&id.to_string().to_variant()),
+                    );
                 }
-                editor.model.select(id);
             } else {
                 editor.fields.set_sensitive(true);
                 editor.cancel.set_sensitive(true);
