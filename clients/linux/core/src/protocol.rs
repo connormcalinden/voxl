@@ -156,6 +156,14 @@ impl Hello {
         if stripes.is_empty() {
             stripes.push(Stripe { y: 0, height: r.h });
         }
+        // The video header has a one-byte stripe count and a two-byte offset.
+        if stripes.len() > u8::MAX as usize
+            || stripes.iter().any(|s| {
+                s.y > u16::MAX as u32 || s.y.checked_add(s.height).is_none_or(|end| end > r.h)
+            })
+        {
+            return None;
+        }
         let read_only = r.read_only.unwrap_or_default();
         let mut files = r.files.and_then(FileAccess::parse);
         if read_only && let Some(f) = &mut files {
@@ -341,20 +349,29 @@ mod tests {
 
     #[test]
     fn file_permissions_and_folder() {
-        let linux = hello(r#","files":{"upload":true,"download":false,"dir":"Downloads","drop":true}"#);
-        assert_eq!(linux.files, Some(FileAccess {
-            upload: true,
-            download: false,
-            folder: "Downloads".into(),
-            drops_into_apps: true,
-        }));
+        let linux =
+            hello(r#","files":{"upload":true,"download":false,"dir":"Downloads","drop":true}"#);
+        assert_eq!(
+            linux.files,
+            Some(FileAccess {
+                upload: true,
+                download: false,
+                folder: "Downloads".into(),
+                drops_into_apps: true,
+            })
+        );
         assert_eq!(hello(r#","files":{}"#).files, Some(FileAccess::default()));
-        let watched = hello(r#","readOnly":true,"files":{"upload":true,"download":true,"dir":"Home","drop":true}"#);
-        assert_eq!(watched.files, Some(FileAccess {
-            download: true,
-            folder: "Home".into(),
-            ..FileAccess::default()
-        }));
+        let watched = hello(
+            r#","readOnly":true,"files":{"upload":true,"download":true,"dir":"Home","drop":true}"#,
+        );
+        assert_eq!(
+            watched.files,
+            Some(FileAccess {
+                download: true,
+                folder: "Home".into(),
+                ..FileAccess::default()
+            })
+        );
         for bad in ["7", "[]", "null", r#"{"upload":"yes"}"#, r#"{"dir":false}"#] {
             assert_eq!(hello(&format!(r#","files":{bad}"#)).files, None);
         }
@@ -392,12 +409,24 @@ mod tests {
     #[test]
     fn unknown_and_broken_text_is_ignored() {
         for bad in [
-            "", "{", "[]", r#"["close"]"#, r#"{"t":"later"}"#,
-            r#"{"t":"hello"}"#, r#"{"t":"hello","w":-1,"h":1}"#,
+            "",
+            "{",
+            "[]",
+            r#"["close"]"#,
+            r#"{"t":"later"}"#,
+            r#"{"t":"hello"}"#,
+            r#"{"t":"hello","w":-1,"h":1}"#,
             r#"{"t":"hello","w":1,"h":1,"stripes":[[0]]}"#,
-            r#"{"t":"ping"}"#, r#"{"t":"ping","s":-1}"#, r#"{"t":"ping","s":[]}"#,
-            r#"{"t":"ping","s":18446744073709551616}"#, r#"{"t":"ping","s":1.5}"#,
-            r#"{"t":"clip"}"#, r#"{"t":"clip","d":false}"#, r#"{"t":"mic","on":"yes"}"#,
+            r#"{"t":"hello","w":1,"h":1,"stripes":[[1,4294967295]]}"#,
+            r#"{"t":"hello","w":1,"h":1,"stripes":[[0,2]]}"#,
+            r#"{"t":"ping"}"#,
+            r#"{"t":"ping","s":-1}"#,
+            r#"{"t":"ping","s":[]}"#,
+            r#"{"t":"ping","s":18446744073709551616}"#,
+            r#"{"t":"ping","s":1.5}"#,
+            r#"{"t":"clip"}"#,
+            r#"{"t":"clip","d":false}"#,
+            r#"{"t":"mic","on":"yes"}"#,
         ] {
             assert_eq!(ServerMessage::parse_text(bad), None);
         }
