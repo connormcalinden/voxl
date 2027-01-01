@@ -68,6 +68,8 @@ pub struct Picture {
 /// Where the decoder puts its results, from its own thread. The view wakes up on `frame`
 /// and draws the latest of every stripe; pictures it never got to are dropped there.
 pub trait Frames: Send + Sync + 'static {
+    /// Ask the decoder to switch to memory pictures if the display cannot import a stream.
+    fn on_dmabuf_failure(&self, _notify: Arc<dyn Fn(u64) + Send + Sync>) {}
     fn began(&self, stream: VideoStream);
     /// The stripes of one whole frame that changed: (stripe index, picture).
     fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>);
