@@ -1,18 +1,203 @@
 //! Text and PNG images between this desktop and the machine in front. Mirrors the clipboard
 //! side of StreamView.swift; the policy is core's `clipboard`.
 
+mod selection;
+
 use crate::session::Session;
-use std::rc::Rc;
+use gtk::{glib, prelude::*};
+use selection::Selection;
+use std::cell::{OnceCell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+use voxl_client_core::clipboard::{ClipboardItem as Item, RemoteClipboardGate};
+use voxl_client_core::keys::*;
+use voxl_client_core::protocol::Command;
 
 #[derive(Default)]
-pub struct ClipboardBridge {}
+pub struct ClipboardBridge {
+    session: OnceCell<Weak<Session>>,
+    selection: OnceCell<Selection>,
+    gate: RefCell<RemoteClipboardGate>,
+    pastes: Pastes,
+}
 
 impl ClipboardBridge {
-    /// Keep only a `Weak` of the session.
-    pub fn attach(&self, _session: &Rc<Session>) {}
-    pub fn receive_text(&self, _text: String) {}
-    pub fn receive_image(&self, _png: bytes::Bytes) {}
-    /// Sends the local clipboard, then presses the remote's paste shortcut. For `input`.
-    pub fn paste(&self, _shift: bool) {}
-    pub fn reset(&self) {}
+    pub fn attach(&self, session: &Rc<Session>) {
+        let widget = session.view.widget();
+        let _ = self.session.set(Rc::downgrade(session));
+        let _ = self.selection.set(Selection::new(widget.clipboard()));
+    }
+
+    /// Called by Input on focus, visibility, keyboard and overview changes.
+    pub fn update_focus(&self, s: &Session) -> bool {
+        let Some(selection) = self.selection.get() else {
+            return false;
+        };
+        let widget = s.view.widget();
+        let ready = s.takes_input()
+            && s.is_visible()
+            && s.input.is_enabled()
+            && s.input.keyboard_enabled()
+            && widget.is_mapped()
+            && widget.is_sensitive();
+        let focused = ready && widget.has_focus();
+        if !focused {
+            self.pastes.cancel();
+        }
+        // A switch to another app leaves the widget as its window's focus.
+        // Switching tabs, opening the overview or another voxl window doesn't count.
+        let grace = ready
+            && !focused
+            && widget.is_focus()
+            && !gtk::Window::list_toplevels().iter().any(|w| {
+                w.downcast_ref::<gtk::Window>()
+                    .is_some_and(|w| w.is_active())
+            });
+        self.gate
+            .borrow_mut()
+            .set_focused(focused, grace, selection.count(), Instant::now());
+        focused
+    }
+
+    pub fn receive_text(&self, text: String) {
+        self.receive(Item::Text(text));
+    }
+
+    pub fn receive_image(&self, png: bytes::Bytes) {
+        self.receive(Item::Png(png));
+    }
+
+    fn receive(&self, item: Item) {
+        let Some(session) = self.session.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let Some(selection) = self.selection.get() else {
+            return;
+        };
+        let focused = self.update_focus(&session);
+        let mut gate = self.gate.borrow_mut();
+        if gate.should_apply(&item, focused, false, selection.count(), Instant::now()) {
+            selection.write(&item, &mut gate);
+        }
+    }
+
+    /// Only an explicit paste into the focused machine may read this computer's clipboard.
+    pub fn paste(&self, shift: bool) {
+        let Some(weak) = self.session.get().cloned() else {
+            return;
+        };
+        let Some(session) = weak.upgrade() else {
+            return;
+        };
+        let Some(selection) = self.selection.get() else {
+            return;
+        };
+        if !self.update_focus(&session) {
+            return;
+        }
+        let count = selection.count();
+        self.pastes.push(selection.read(), move |item| {
+            let Some(s) = weak.upgrade() else { return };
+            if !s.clipboard.update_focus(&s) {
+                return;
+            }
+            let Some(item) = item.filter(Item::is_valid) else {
+                // Never press paste with stale contents on the machine.
+                s.view.widget().error_bell();
+                return;
+            };
+            let Some(connection) = s.connection() else {
+                return;
+            };
+            s.clipboard.gate.borrow_mut().note_sent(&item, count);
+            match item {
+                Item::Text(text) => connection.send(Command::Clipboard(text)),
+                Item::Png(png) => connection.send_clipboard_image(png),
+            }
+            let held = s.input.held_modifiers();
+            paste_keys(&held, s.os().as_deref(), shift, |key| connection.send(key));
+        });
+    }
+
+    pub fn reset(&self) {
+        self.pastes.cancel();
+        self.gate.borrow_mut().reset();
+    }
 }
+
+// Start each read immediately, but wait for the previous paste before sending.
+// Losing focus drops the whole chain, including reads that haven't finished yet.
+#[derive(Default)]
+struct Pastes(RefCell<Option<Pending>>);
+
+struct Pending(glib::JoinHandle<()>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Pastes {
+    fn push(
+        &self,
+        read: impl Future<Output = Option<Item>> + 'static,
+        send: impl FnOnce(Option<Item>) + 'static,
+    ) {
+        let previous = self.0.take();
+        let task = glib::spawn_future_local(async move {
+            let item = glib::future_with_timeout(Duration::from_secs(10), read)
+                .await
+                .ok()
+                .flatten();
+            if let Some(mut previous) = previous {
+                let _ = (&mut previous.0).await;
+            }
+            send(item);
+        });
+        self.0.replace(Some(Pending(task)));
+    }
+
+    fn cancel(&self) {
+        self.0.take();
+    }
+}
+
+/// Modifiers may have changed while GDK fetched the selection. Temporarily release
+/// conflicting ones and undo only our own changes, keeping left and right distinct.
+fn paste_keys(held: &[u32], os: Option<&str>, shift: bool, mut send: impl FnMut(Command)) {
+    let modifier = paste_modifier(os);
+    let mut wanted = vec![modifier];
+    if shift {
+        wanted.push(SHIFT_L);
+    }
+    let mut changes = Vec::new();
+    for &sym in held {
+        if !wanted.iter().any(|&left| sym == left || sym == left + 1) {
+            changes.push((sym, false));
+        }
+    }
+    for sym in wanted {
+        if !held.contains(&sym) && !held.contains(&(sym + 1)) {
+            changes.push((sym, true));
+        }
+    }
+    for &(keysym, down) in &changes {
+        send(Command::Key { keysym, down });
+    }
+    let keysym = character(if shift { 'V' } else { 'v' });
+    send(Command::Key { keysym, down: true });
+    send(Command::Key {
+        keysym,
+        down: false,
+    });
+    for (keysym, down) in changes.into_iter().rev() {
+        send(Command::Key {
+            keysym,
+            down: !down,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

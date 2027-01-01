@@ -43,6 +43,7 @@ impl Input {
         let unmap = weak.clone();
         widget.connect_unmap(move |_| {
             if let Some(s) = unmap.upgrade() {
+                s.clipboard.update_focus(&s);
                 s.input.release_all();
             }
         });
@@ -91,6 +92,7 @@ impl Input {
     }
 
     fn update(&self, s: &Session) {
+        s.clipboard.update_focus(s);
         let widget = s.view.widget();
         if !self.has_keyboard(s) {
             self.release_all();

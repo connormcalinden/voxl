@@ -18,6 +18,19 @@ pub(super) struct Keyboard {
     local: RefCell<HashSet<u32>>,
 }
 
+impl Input {
+    /// The modifiers down on the machine when an asynchronous paste is ready.
+    pub fn held_modifiers(&self) -> Vec<u32> {
+        let held = self.held.borrow();
+        [
+            CONTROL_L, CONTROL_R, SHIFT_L, SHIFT_R, ALT_L, ALT_R, ALT_GR, SUPER_L, SUPER_R,
+        ]
+        .into_iter()
+        .filter_map(|sym| held.keysym(slot(sym)))
+        .collect()
+    }
+}
+
 impl Keyboard {
     pub(super) fn attach(&self, session: &Rc<Session>) {
         let weak = Rc::downgrade(session);
