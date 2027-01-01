@@ -286,6 +286,7 @@ impl Windows {
             window.win.destroy();
         }
         self.model.finish_saving();
+        geometry::flush();
     }
 }
 

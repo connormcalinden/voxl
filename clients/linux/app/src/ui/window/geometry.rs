@@ -1,8 +1,9 @@
 //! Request a new size only when the desktop or monitor changes. The compositor
 //! owns interactive resizing, tiling, placement and full screen.
 use super::*;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::{fs, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
 const DEFAULT: (i32, i32) = (1200, 748);
 const MARGIN: i32 = 8;
@@ -40,14 +41,29 @@ pub(super) fn style(win: &adw::ApplicationWindow) {
     });
 }
 
+fn read(path: &Path) -> Option<Size> {
+    // This tiny file is read before the first window can be shown. A pipe
+    // or an unexpectedly large file must not hold up startup.
+    const LIMIT: u64 = 4096;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.len() > LIMIT {
+        return None;
+    }
+    serde_json::from_reader::<_, Size>(std::io::BufReader::new(file.take(LIMIT)))
+        .ok()
+        .filter(|s| (640..=32768).contains(&s.width) && (400..=32768).contains(&s.height))
+}
+
 pub(super) fn restore(win: &adw::ApplicationWindow, own: bool) -> Option<Fit> {
     let saved = if own {
         None
     } else {
-        fs::read(settings::directory().join("window.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Size>(&data).ok())
-            .filter(|s| (640..=32768).contains(&s.width) && (400..=32768).contains(&s.height))
+        read(&settings::directory().join("window.json"))
     };
     if let Some(size) = saved {
         win.set_default_size(size.width, size.height);
@@ -131,6 +147,8 @@ impl Window {
     }
 }
 
+static PENDING: Mutex<Option<Size>> = Mutex::new(None);
+
 pub(super) fn save(window: &Window) {
     let win = &window.win;
     let (width, height) = win.default_size();
@@ -139,6 +157,19 @@ pub(super) fn save(window: &Window) {
         height,
         maximized: win.is_maximized(),
         fitted: window.fitted.get(),
+    };
+    if PENDING.lock().replace(size).is_none() {
+        gio::spawn_blocking(flush);
+    }
+}
+
+// A close to tray needn't wait for the disk. At shutdown wait for the
+// current write and commit the latest size even if its worker hasn't run.
+pub(super) fn flush() {
+    static DISK: Mutex<()> = Mutex::new(());
+    let _disk = DISK.lock();
+    let Some(size) = PENDING.lock().take() else {
+        return;
     };
     let dir = settings::directory();
     let write = || -> Result<(), Box<dyn std::error::Error>> {
@@ -158,7 +189,29 @@ pub(super) fn save(window: &Window) {
 
 #[cfg(test)]
 mod tests {
-    use super::size;
+    use super::*;
+
+    #[test]
+    fn reject_unbounded_or_special_geometry_files() -> std::io::Result<()> {
+        let directory = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&directory)?;
+        let file = directory.join("window.json");
+        let valid = r#"{"width":900,"height":600,"maximized":false}"#;
+        fs::write(&file, valid)?;
+        assert_eq!(read(&file).unwrap().width, 900);
+        fs::write(&file, format!("{valid:5000}"))?;
+        assert!(read(&file).is_none());
+        fs::remove_file(&file)?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&file)
+                .status()?
+                .success()
+        );
+        assert!(read(&file).is_none());
+        fs::remove_file(&file)?;
+        fs::remove_dir(directory)
+    }
 
     #[test]
     fn fit_accounts_for_both_margins_and_the_actual_title_row() {

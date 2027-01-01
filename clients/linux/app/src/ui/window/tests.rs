@@ -81,6 +81,7 @@ fn selection_visibility_and_window_moves() {
     });
     assert!(windows.main.row.has_css_class("voxl-frame"));
     geometry::save(&windows.main);
+    geometry::flush();
     let restored = adw::ApplicationWindow::new(&app);
     geometry::restore(&restored, false);
     assert_eq!(restored.default_size(), (960, 610));
