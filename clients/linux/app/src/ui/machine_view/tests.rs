@@ -54,7 +54,11 @@ fn tabs_password_and_window_moves() {
     for id in [a, b] {
         library.machines.push(Machine {
             id,
-            name: "A & B".into(),
+            name: if id == b {
+                "Workshop".repeat(30)
+            } else {
+                "A & B".into()
+            },
             url: "http://127.0.0.1:1".parse().unwrap(),
             certificate: None,
             os: None,
@@ -113,6 +117,10 @@ fn tabs_password_and_window_moves() {
     model.put_back(a);
     assert!(view.is_ancestor(&pages));
     model.close(a);
+    model.expand(b);
+    let empty = find::<adw::StatusPage>(&pages).unwrap();
+    assert_eq!(empty.title(), "Open in Another Window");
+    assert!(empty.measure(gtk::Orientation::Horizontal, -1).0 <= 640);
     model.close(b);
     assert_eq!(
         find::<adw::StatusPage>(&pages).unwrap().title(),

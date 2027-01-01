@@ -90,7 +90,18 @@ fn empty(model: &Rc<AppModel>) -> adw::StatusPage {
     let actions = gtk::Box::new(gtk::Orientation::Vertical, 8);
     actions.set_halign(gtk::Align::Center);
     for session in expanded {
-        let show = gtk::Button::with_label(&format!("Show “{}”", session.machine().name));
+        let title = format!("Show “{}”", session.machine().name);
+        let label = gtk::Label::builder()
+            .label(&title)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .max_width_chars(40)
+            .build();
+        let show = gtk::Button::builder()
+            .child(&label)
+            .tooltip_text(&title)
+            .build();
+        show.update_property(&[gtk::accessible::Property::Label(&title)]);
         show.set_action_target_value(Some(&session.id.to_string().to_variant()));
         show.set_action_name(Some("app.show-machine"));
         actions.append(&show);
