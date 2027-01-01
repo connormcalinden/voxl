@@ -1,49 +1,454 @@
-//! The widget with a machine's desktop. Mirrors Stream/StreamRenderer.swift and the drawing
-//! side of StreamView.swift.
+//! A machine's desktop. Like StreamRenderer.swift, wake the UI once, then take the newest
+//! whole picture as late as possible, when GTK snapshots the widget or an overview tile.
 
-use super::{Discard, SharedFrames};
-use gtk::prelude::*;
+mod dmabuf;
+mod gpu;
+#[cfg(test)]
+mod tests;
+
+use super::{Frames, Picture, Pixels, SharedFrames};
+use crate::notify::Notifier;
+use gtk::{gdk, glib, graphene, prelude::*, subclass::prelude::*};
+use parking_lot::Mutex;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
+use voxl_client_core::fit::DesktopFit;
 use voxl_client_core::protocol::CursorImage;
+use voxl_client_core::stream::{AfterDrawing, StreamCanvas, VideoStream};
+
+type Failure = Arc<dyn Fn(u64) + Send + Sync>;
+
+#[derive(Default)]
+struct Pending {
+    canvas: StreamCanvas<Arc<Picture>>,
+    revision: u64,
+    failure: Option<Failure>,
+}
+
+struct Inbox {
+    pending: Mutex<Pending>,
+    wake: async_channel::Sender<()>,
+}
+
+impl Frames for Inbox {
+    fn on_dmabuf_failure(&self, notify: Failure) {
+        self.pending.lock().failure = Some(notify);
+    }
+
+    fn began(&self, stream: VideoStream) {
+        self.pending.lock().canvas.begin(stream);
+    }
+
+    fn ended(&self, stream: u64) {
+        self.pending.lock().canvas.end(stream);
+    }
+
+    fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>) {
+        let mut pending = self.pending.lock();
+        let mut changed = false;
+        for (i, picture) in stripes {
+            changed |= pending.canvas.add(Arc::new(picture), i, stream);
+        }
+        if changed {
+            pending.revision += 1;
+            let _ = self.wake.try_send(());
+        }
+    }
+}
+
+struct Image {
+    revision: u64,
+    stream: VideoStream,
+    sharpen: bool,
+    texture: gdk::Texture,
+}
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Screen {
+        pub(super) inbox: OnceCell<Arc<Inbox>>,
+        pub(super) tile: OnceCell<TilePaintable>,
+        pub(super) gpu: RefCell<Option<gpu::Renderer>>,
+        pub(super) image: RefCell<Option<Image>>,
+        pub(super) desktop: Cell<(u32, u32)>,
+        pub(super) shown: Cell<bool>,
+        pub(super) sharpen: Cell<bool>,
+        pub(super) cursor: RefCell<Option<CursorImage>>,
+        pub(super) presented: Notifier<u64>,
+        pub(super) reported: Cell<Option<u64>>,
+        pub(super) scale_handler: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Screen {
+        const NAME: &'static str = "VoxlScreen";
+        type Type = super::ScreenWidget;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Screen {}
+    impl WidgetImpl for Screen {
+        fn realize(&self) {
+            self.parent_realize();
+            if let Some(surface) = self.obj().native().and_then(|n| n.surface()) {
+                let weak = self.obj().downgrade();
+                let id = surface.connect_scale_notify(move |_| {
+                    if let Some(view) = weak.upgrade() {
+                        view.apply_cursor();
+                        view.queue_draw();
+                    }
+                });
+                self.scale_handler.replace(Some((surface, id)));
+            }
+        }
+
+        fn unrealize(&self) {
+            if let Some((surface, id)) = self.scale_handler.take() {
+                surface.disconnect(id);
+            }
+            self.parent_unrealize();
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            self.obj().apply_cursor();
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let view = self.obj();
+            let (w, h) = (view.width() as f32, view.height() as f32);
+            snapshot.append_color(&gdk::RGBA::BLACK, &graphene::Rect::new(0., 0., w, h));
+            view.draw(snapshot, None);
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Tile {
+        pub(super) view: glib::WeakRef<ScreenWidget>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Tile {
+        const NAME: &'static str = "VoxlDesktopPaintable";
+        type Type = super::TilePaintable;
+        type Interfaces = (gdk::Paintable,);
+    }
+
+    impl ObjectImpl for Tile {}
+    impl PaintableImpl for Tile {
+        fn intrinsic_width(&self) -> i32 {
+            self.view
+                .upgrade()
+                .map_or(0, |v| v.imp().desktop.get().0 as i32)
+        }
+        fn intrinsic_height(&self) -> i32 {
+            self.view
+                .upgrade()
+                .map_or(0, |v| v.imp().desktop.get().1 as i32)
+        }
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            if let (Some(view), Some(snapshot)) = (self.view.upgrade(), snapshot.downcast_ref()) {
+                view.draw(snapshot, Some((width, height)));
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct ScreenWidget(ObjectSubclass<imp::Screen>)
+        @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+glib::wrapper! {
+    pub struct TilePaintable(ObjectSubclass<imp::Tile>) @implements gdk::Paintable;
+}
+
+impl ScreenWidget {
+    fn scale(&self) -> f64 {
+        self.native()
+            .and_then(|n| n.surface())
+            .map_or(1., |s| s.scale())
+    }
+
+    fn fit(&self, (width, height): (u32, u32)) -> Option<DesktopFit> {
+        let scale = self.scale();
+        DesktopFit::new(
+            width,
+            height,
+            (self.width() as f64 * scale).round(),
+            (self.height() as f64 * scale).round(),
+        )
+    }
+
+    fn apply_cursor(&self) {
+        let imp = self.imp();
+        let cursor = imp.cursor.borrow();
+        let Some(c) = cursor.as_ref() else {
+            return self.set_cursor(None);
+        };
+        if c.rgba.is_empty() {
+            return self.set_cursor_from_name(Some("none"));
+        }
+        let Some(fit) = self.fit(imp.desktop.get()) else {
+            return;
+        };
+        let longest = c.width.max(c.height) as f64;
+        let k = (1. / (fit.desktop_per_view() * self.scale())).clamp(24. / longest, 128. / longest);
+        let dimension = |v| (v as f64 * k).round().max(1.) as i32;
+        let (w, h) = (dimension(c.width), dimension(c.height));
+        let src = gtk::gdk_pixbuf::Pixbuf::from_bytes(
+            &glib::Bytes::from_owned(c.rgba.clone()),
+            gtk::gdk_pixbuf::Colorspace::Rgb,
+            true,
+            8,
+            c.width as i32,
+            c.height as i32,
+            c.width as i32 * 4,
+        );
+        if let Some(scaled) = src.scale_simple(w, h, gtk::gdk_pixbuf::InterpType::Bilinear) {
+            let hot = |v, limit| ((v as f64 * k).round() as i32).min(limit - 1);
+            self.set_cursor(Some(&gdk::Cursor::from_texture(
+                &gdk::Texture::for_pixbuf(&scaled),
+                hot(c.hot_x, w),
+                hot(c.hot_y, h),
+                None,
+            )));
+        }
+    }
+
+    fn redraw(&self) {
+        let imp = self.imp();
+        if imp.shown.get() {
+            self.queue_draw();
+        }
+        if let Some(tile) = imp.tile.get() {
+            tile.invalidate_contents();
+        }
+    }
+
+    fn update_texture(&self, tile: Option<(f64, f64)>) {
+        let imp = self.imp();
+        let Some(inbox) = imp.inbox.get() else { return };
+        let pending = inbox.pending.lock();
+        let Some(stream) = pending.canvas.stream() else {
+            return;
+        };
+        // If both are visible, the tile uses exactly the desktop's texture.
+        let fit = if let Some((w, h)) = tile.filter(|_| !imp.shown.get()) {
+            DesktopFit::new(stream.width, stream.height, w.ceil(), h.ceil())
+        } else {
+            self.fit((stream.width, stream.height))
+        };
+        let Some(fit) = fit else { return };
+        let size = (fit.width as i32, fit.height as i32);
+        let sharpen = imp.sharpen.get() && fit.height > stream.height as f64;
+        if imp.image.borrow().as_ref().is_some_and(|last| {
+            last.revision == pending.revision
+                && last.sharpen == sharpen
+                && (last.texture.width(), last.texture.height()) == size
+        }) {
+            return;
+        }
+        let Some(pictures) = pending.canvas.picture() else {
+            return;
+        };
+        let stream = stream.clone();
+        let revision = pending.revision;
+        let failure = pending.failure.clone();
+        drop(pending);
+
+        let render = || {
+            let mut gpu = imp.gpu.borrow_mut();
+            if gpu.is_none() {
+                *gpu = Some(gpu::Renderer::new(&self.display())?);
+            }
+            gpu.as_mut()
+                .expect("initialized")
+                .render(&stream, &pictures, size, sharpen)
+        };
+        match render() {
+            Ok(texture) => {
+                imp.image.replace(Some(Image {
+                    texture,
+                    stream,
+                    revision,
+                    sharpen,
+                }));
+            }
+            Err(error) => {
+                log::debug!("Desktop rendering failed: {error}");
+                if let Some(notify) = failure
+                    && pictures
+                        .iter()
+                        .any(|p| matches!(p.pixels, Pixels::Dmabuf { .. }))
+                {
+                    notify(stream.id);
+                }
+                self.finished(stream.id, 0, false);
+            }
+        }
+    }
+
+    fn draw(&self, snapshot: &gtk::Snapshot, tile: Option<(f64, f64)>) {
+        self.update_texture(tile);
+        let imp = self.imp();
+        let image = imp.image.borrow();
+        let Some(image) = image.as_ref() else { return };
+        if let Some((width, height)) = tile {
+            image.texture.snapshot(snapshot, width, height);
+            return;
+        }
+        let Some(fit) = self.fit((image.stream.width, image.stream.height)) else {
+            return;
+        };
+        let logical = |x| (x / self.scale()) as f32;
+        let rect = graphene::Rect::new(
+            logical(fit.x),
+            logical(fit.y),
+            logical(fit.width),
+            logical(fit.height),
+        );
+        snapshot.append_texture(&image.texture, &rect);
+        let stream = image.stream.id;
+        if !imp.shown.get() || imp.reported.get() == Some(stream) {
+            return;
+        }
+        let Some(clock) = self.frame_clock() else {
+            return self.finished(stream, 0, false);
+        };
+        let count = image.stream.stripes.len();
+        let weak = self.downgrade();
+        let handler = std::rc::Rc::new(Cell::new(None));
+        let once = handler.clone();
+        handler.set(Some(clock.connect_after_paint(move |clock| {
+            if let Some(id) = once.take() {
+                clock.disconnect(id);
+            }
+            if let Some(view) = weak.upgrade() {
+                view.finished(stream, count, view.is_mapped() && view.imp().shown.get());
+            }
+        })));
+    }
+
+    fn finished(&self, stream: u64, count: usize, completed: bool) {
+        let imp = self.imp();
+        let Some(inbox) = imp.inbox.get() else { return };
+        let next = inbox.pending.lock().canvas.drew(stream, count, completed);
+        match next {
+            AfterDrawing::Presented => {
+                imp.reported.set(Some(stream));
+                imp.presented.emit(&stream);
+            }
+            AfterDrawing::Retry(delay) => {
+                let weak = self.downgrade();
+                glib::timeout_add_local_once(delay, move || {
+                    if let Some(view) = weak.upgrade()
+                        && let Some(inbox) = view.imp().inbox.get()
+                        && inbox.pending.lock().canvas.retry(stream)
+                    {
+                        view.redraw();
+                    }
+                });
+            }
+            AfterDrawing::Nothing => {}
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct StreamView {
-    widget: gtk::Widget,
+    widget: ScreenWidget,
+    inbox: Arc<Inbox>,
 }
 
 impl StreamView {
     pub fn new() -> Self {
-        let widget = gtk::Box::builder()
-            .hexpand(true)
-            .vexpand(true)
-            .focusable(true)
-            .build()
-            .upcast();
-        Self { widget }
+        let widget: ScreenWidget = glib::Object::builder()
+            .property("hexpand", true)
+            .property("vexpand", true)
+            .property("focusable", true)
+            .build();
+        let (wake, rx) = async_channel::bounded(1);
+        let inbox = Arc::new(Inbox {
+            pending: Mutex::default(),
+            wake,
+        });
+        let _ = widget.imp().inbox.set(inbox.clone());
+        let weak = widget.downgrade();
+        glib::spawn_future_local(async move {
+            while rx.recv().await.is_ok() {
+                let Some(view) = weak.upgrade() else { break };
+                view.redraw();
+            }
+        });
+        Self { widget, inbox }
     }
-    /// The focusable widget that gets the mouse and keyboard.
+
     pub fn widget(&self) -> &gtk::Widget {
-        &self.widget
+        self.widget.upcast_ref()
     }
     pub fn frames(&self) -> SharedFrames {
-        Arc::new(Discard::default())
+        self.inbox.clone()
     }
-    /// Called with a stream's id once its first whole picture is on screen.
-    pub fn connect_presented(&self, _f: impl Fn(u64) + 'static) {}
-    pub fn set_desktop(&self, _width: u32, _height: u32) {}
-    pub fn set_shown(&self, _on: bool) {}
-    pub fn set_sharpening(&self, _on: bool) {}
-    pub fn set_cursor(&self, _cursor: &CursorImage) {}
+    pub fn connect_presented(&self, f: impl Fn(u64) + 'static) {
+        self.widget.imp().presented.connect(move |id| f(*id));
+    }
+    pub fn set_desktop(&self, width: u32, height: u32) {
+        let imp = self.widget.imp();
+        imp.desktop.set((width, height));
+        imp.cursor.take();
+        self.widget.apply_cursor();
+        if let Some(tile) = imp.tile.get() {
+            tile.invalidate_size();
+        }
+        self.widget.redraw();
+    }
+    pub fn set_shown(&self, on: bool) {
+        if self.widget.imp().shown.replace(on) != on {
+            self.widget.redraw();
+        }
+    }
+    pub fn set_sharpening(&self, on: bool) {
+        if self.widget.imp().sharpen.replace(on) != on {
+            self.widget.redraw();
+        }
+    }
+    pub fn set_cursor(&self, cursor: &CursorImage) {
+        if !cursor.rgba.is_empty()
+            && (cursor.width == 0
+                || cursor.height == 0
+                || cursor.width > i32::MAX as u32 / 4
+                || cursor.height > i32::MAX as u32
+                || cursor.width as usize * cursor.height as usize * 4 != cursor.rgba.len())
+        {
+            return;
+        }
+        self.widget.imp().cursor.replace(Some(cursor.clone()));
+        self.widget.apply_cursor();
+    }
     /// Widget coordinates to desktop pixels, clamped to the desktop.
-    pub fn desktop_point(&self, _x: f64, _y: f64) -> Option<(i32, i32)> {
-        None
+    pub fn desktop_point(&self, x: f64, y: f64) -> Option<(i32, i32)> {
+        let scale = self.widget.scale();
+        Some(
+            self.widget
+                .fit(self.widget.imp().desktop.get())?
+                .desktop_point(x * scale, y * scale),
+        )
     }
     /// Desktop pixels per widget unit.
     pub fn desktop_per_view(&self) -> f64 {
-        1.0
+        self.widget
+            .fit(self.widget.imp().desktop.get())
+            .map_or(1., |fit| fit.desktop_per_view() * self.widget.scale())
     }
     /// The latest picture, live, for the overview. Shares the textures; no copy.
-    pub fn paintable(&self) -> Option<gtk::gdk::Paintable> {
-        None
+    pub fn paintable(&self) -> Option<gdk::Paintable> {
+        let tile = self.widget.imp().tile.get_or_init(|| {
+            let tile: TilePaintable = glib::Object::new();
+            tile.imp().view.set(Some(&self.widget));
+            tile
+        });
+        Some(tile.clone().upcast())
     }
 }

@@ -1,0 +1,200 @@
+use super::*;
+use crate::video::{Colour, Matrix, Plane};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+fn stream(id: u64) -> VideoStream {
+    VideoStream {
+        id,
+        width: 8,
+        height: 8,
+        stripes: vec![(0, 4).into(), (4, 4).into()],
+    }
+}
+
+fn stripe(y: u8, u: u8, v: u8, matrix: Matrix, full_range: bool, nv12: bool) -> Picture {
+    // Padded rows with poison bytes outside the visible rectangle.
+    let plane = |samples: &[u8], width: usize, height| {
+        let stride = width * samples.len() + 8;
+        let mut data = vec![255; height * stride];
+        for row in data.chunks_exact_mut(stride) {
+            row[..width * samples.len()].copy_from_slice(&samples.repeat(width));
+        }
+        Plane {
+            data: data.into(),
+            stride,
+        }
+    };
+    let y = plane(&[y], 8, 4);
+    let pixels = if nv12 {
+        Pixels::Nv12([y, plane(&[u, v], 4, 2)])
+    } else {
+        Pixels::Planar {
+            planes: [y, plane(&[u], 8, 4), plane(&[v], 8, 4)],
+            chroma_444: true,
+        }
+    };
+    Picture {
+        width: 8,
+        height: 4,
+        colour: Colour { matrix, full_range },
+        pixels,
+    }
+}
+
+#[test]
+fn only_one_wakeup_and_latest_of_each_stripe() {
+    let (wake, rx) = async_channel::bounded(1);
+    let inbox = Inbox {
+        pending: Mutex::default(),
+        wake,
+    };
+    inbox.began(stream(2));
+    let gray = |y| stripe(y, 128, 128, Matrix::Bt601, true, true);
+    inbox.frame(1, vec![(0, gray(1))]);
+    assert!(rx.is_empty());
+    inbox.frame(2, vec![(0, gray(2))]);
+    assert!(inbox.pending.lock().canvas.picture().is_none());
+    for value in 0..=255 {
+        inbox.frame(2, vec![(1, gray(value))]);
+    }
+    let pictures = inbox.pending.lock().canvas.picture().unwrap();
+    let luma = |p: &Picture| match &p.pixels {
+        Pixels::Nv12(planes) => planes[0].data[0],
+        _ => unreachable!(),
+    };
+    assert_eq!([luma(&pictures[0]), luma(&pictures[1])], [2, 255]);
+    assert_eq!(rx.len(), 1);
+}
+
+fn pump(until: impl Fn() -> bool) {
+    let context = glib::MainContext::default();
+    let start = Instant::now();
+    while !until() {
+        assert!(start.elapsed() < Duration::from_secs(5), "no redraw");
+        context.iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn check_rows(texture: &gdk::Texture, top: [u8; 3], bottom: [u8; 3]) {
+    let mut download = gdk::TextureDownloader::new(texture);
+    download.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (data, stride) = download.download_bytes();
+    for y in 0..texture.height() as usize {
+        let expected = if y < texture.height() as usize / 2 {
+            top
+        } else {
+            bottom
+        };
+        for pixel in data[y * stride..y * stride + texture.width() as usize * 4]
+            .as_chunks::<4>()
+            .0
+        {
+            assert!(
+                pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2) && pixel[3] == 255,
+                "row {y}: {pixel:?} expected {expected:?}"
+            );
+        }
+    }
+}
+
+/// Run the test binary under ./test-desktop.sh, never on the login desktop.
+#[test]
+#[ignore = "private Wayland desktop"]
+fn synthetic_desktop() {
+    assert!(std::env::var_os("VOXL_TEST_ROOT").is_some());
+    gtk::init().unwrap();
+    let _ = env_logger::try_init();
+    let view = StreamView::new();
+    let w = gtk::Window::builder()
+        .default_width(640)
+        .default_height(480)
+        .decorated(false)
+        .child(view.widget())
+        .build();
+    view.set_desktop(8, 8);
+    view.set_shown(true);
+    view.set_sharpening(true);
+    let presented = Rc::new(RefCell::new(Vec::new()));
+    let events = presented.clone();
+    view.connect_presented(move |id| events.borrow_mut().push(id));
+    let frames = view.frames();
+    frames.began(stream(1));
+    frames.frame(
+        1,
+        vec![(0, stripe(81, 90, 240, Matrix::Bt601, false, true))],
+    );
+    w.present();
+    pump(|| w.is_mapped() && view.widget().width() > 0);
+    assert!(presented.borrow().is_empty());
+    assert_eq!(view.desktop_point(320., 240.), Some((4, 4)));
+    assert_eq!(view.desktop_point(1., 500.), Some((0, 7)));
+    frames.frame(
+        1,
+        vec![(1, stripe(18, 255, 116, Matrix::Bt709, true, false))],
+    );
+    assert!(presented.borrow().is_empty());
+    pump(|| presented.borrow().len() == 1);
+    let image = || {
+        view.widget
+            .imp()
+            .image
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .texture
+            .clone()
+    };
+    let first = image();
+    check_rows(&first, [255, 0, 0], [0, 0, 254]);
+    let tile = view.paintable().unwrap();
+    let snapshot = gtk::Snapshot::new();
+    tile.snapshot(&snapshot, 100., 100.);
+    assert_eq!(image(), first);
+    frames.frame(
+        1,
+        vec![(0, stripe(173, 42, 26, Matrix::Bt709, false, true))],
+    );
+    pump(|| image() != first);
+    check_rows(&image(), [0, 255, 0], [0, 0, 254]);
+    assert_eq!(&*presented.borrow(), &[1]);
+
+    let failures = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count = failures.clone();
+    frames.on_dmabuf_failure(Arc::new(move |id| {
+        if id == 2 {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
+    frames.began(stream(2));
+    let mut bad = stripe(0, 0, 0, Matrix::Bt601, true, true);
+    bad.pixels = Pixels::Dmabuf {
+        fourcc: 0,
+        modifier: 0,
+        planes: Arc::new(vec![]),
+        keep: Arc::new(()),
+    };
+    frames.frame(
+        2,
+        vec![
+            (0, bad),
+            (1, stripe(76, 85, 255, Matrix::Bt601, true, false)),
+        ],
+    );
+    pump(|| failures.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+    assert_eq!(&*presented.borrow(), &[1]);
+    check_rows(&image(), [0, 255, 0], [0, 0, 254]);
+    frames.frame(
+        2,
+        vec![(0, stripe(235, 128, 128, Matrix::Bt709, false, true))],
+    );
+    pump(|| presented.borrow().len() == 2);
+    assert_eq!(&*presented.borrow(), &[1, 2]);
+    check_rows(&image(), [255, 255, 255], [255, 0, 0]);
+    if std::env::var_os("SHOT").is_some() {
+        let start = Instant::now();
+        pump(|| start.elapsed() >= Duration::from_secs(3));
+    }
+    w.close();
+}
