@@ -26,6 +26,7 @@ impl SecretStore for Secrets {
     }
 }
 
+#[track_caller]
 fn until(condition: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
     while !condition() {
@@ -49,6 +50,7 @@ fn input(args: &str) {
 #[ignore = "needs a private Wayland desktop and voxl-input"]
 fn choose_and_cancel() {
     let dir = std::env::var("VOXL_TEST_ROOT").expect("run with test-desktop.sh");
+    assert_eq!(std::env::var("HOME").as_deref(), Ok(dir.as_str()));
     adw::init().unwrap();
     let store = MachineStore::new(std::path::Path::new(&dir).join("overview"));
     let mut library = Library::default();
@@ -109,6 +111,28 @@ fn choose_and_cancel() {
     until(|| !model.is_showing_all());
     assert_eq!(model.selected().unwrap().id, a);
     assert!(desktop.is_focus());
+
+    // Escape returns to a machine in a window of its own.
+    model.expand(b);
+    let own = gtk::Window::builder()
+        .child(model.session(b).unwrap().view.widget())
+        .build();
+    own.present();
+    until(|| own.is_active());
+    window.present();
+    model.set_showing_all(true);
+    until(|| window.is_active());
+    assert!(
+        grid.first_child()
+            .unwrap()
+            .next_sibling()
+            .unwrap()
+            .is_focus()
+    );
+    input("key 1");
+    until(|| !model.is_showing_all() && own.is_active());
+    own.close();
+    until(|| window.is_active());
 
     // Reopen while the fade is still running. Closing a tab keeps its tile.
     model.set_showing_all(true);

@@ -197,7 +197,7 @@ fn keyboard(model: &Rc<AppModel>, tiles: &Tiles) -> gtk::EventControllerLegacy {
                 consumed.borrow_mut().insert(code);
                 if !repeat {
                     if key == Key::Escape {
-                        model.set_showing_all(false);
+                        tiles.cancel(&model);
                     } else if let Some(button) = tiles.focus_child().and_downcast::<gtk::Button>() {
                         button.emit_clicked();
                     }

@@ -13,6 +13,7 @@ mod imp {
     #[derive(Default)]
     pub struct Tiles {
         pub(super) items: RefCell<Vec<Tile>>,
+        pub(super) origin: glib::WeakRef<gtk::Window>,
     }
 
     #[glib::object_subclass]
@@ -74,6 +75,14 @@ impl Tiles {
         self.imp().items.borrow_mut().clear();
     }
 
+    pub fn cancel(&self, model: &AppModel) {
+        let origin = self.imp().origin.upgrade();
+        model.set_showing_all(false);
+        if let Some(window) = origin.filter(|w| w.is_visible()) {
+            window.present();
+        }
+    }
+
     pub fn refresh(&self, model: &Rc<AppModel>, opening: bool) {
         let expanded: HashSet<_> = model.expanded().iter().map(|s| s.id).collect();
         let open: HashMap<_, _> = model
@@ -93,7 +102,17 @@ impl Tiles {
             .map(|t| (t.id, t))
             .collect();
         let selected = if opening {
-            model.selected().map(|s| Some(s.id))
+            // The main window was just presented. The machine that invoked the
+            // overview may still have focus in a window of its own.
+            let origin = model.expanded().into_iter().find_map(|s| {
+                let window = s.view.widget().root().and_downcast::<gtk::Window>()?;
+                window.is_active().then_some((s.id, window))
+            });
+            self.imp().origin.set(origin.as_ref().map(|(_, w)| w));
+            origin
+                .map(|(id, _)| id)
+                .or_else(|| model.selected().map(|s| s.id))
+                .map(Some)
         } else {
             old.values().find(|t| t.button.is_focus()).map(|t| t.id)
         };

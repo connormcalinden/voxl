@@ -128,7 +128,10 @@ impl Tile {
             .update_property(&[gtk::accessible::Property::Label(&label)]);
         self.button.set_tooltip_text(Some(&label));
 
-        let paintable = session.and_then(|s| s.view.paintable());
+        let paintable = session.and_then(|s| {
+            s.view.set_preview_target(&self.picture);
+            s.view.paintable()
+        });
         self.picture.set_paintable(paintable.as_ref());
         self.picture.set_opacity(if connected { 1.0 } else { 0.35 });
     }
