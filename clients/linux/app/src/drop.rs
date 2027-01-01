@@ -98,12 +98,14 @@ pub fn host(session: &Rc<Session>) -> gtk::Widget {
         false,
         move |_, drop, x, y| {
             session.transfers.set_hint(None);
-            let Some(access) = access(&session, drop) else {
-                return false;
-            };
-            let at = destination(&session, &access, x, y);
-            let Some(upload) = session.transfers.prepare_drop(at) else {
-                return false;
+            // GTK has already accepted this drag. If access changed during
+            // hover, finish the drop as failed so the source can release it.
+            let Some((access, upload)) = access(&session, drop).and_then(|access| {
+                let at = destination(&session, &access, x, y);
+                Some((access, session.transfers.prepare_drop(at)?))
+            }) else {
+                drop.finish(gdk::DragAction::empty());
+                return true;
             };
             let drop = drop.clone();
             let session = Rc::downgrade(&session);
