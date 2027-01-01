@@ -52,10 +52,11 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
             }
         }
     ));
+    let attached = keys.clone();
     panel.connect_unrealize(move |panel| {
         gtk::style_context_remove_provider_for_display(&panel.display(), &css);
-        if let Some(window) = keys.widget() {
-            window.remove_controller(&keys);
+        if let Some(window) = attached.widget() {
+            window.remove_controller(&attached);
         }
     });
 
@@ -107,6 +108,14 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
         #[weak]
         tiles,
         move |change| {
+            // Each newly mapped stream adds a capture controller to the window.
+            // Stay ahead of it so the key that chose it cannot repeat into it.
+            if *change == ModelChange::Library
+                && let Some(window) = keys.widget()
+            {
+                window.remove_controller(&keys);
+                window.add_controller(keys.clone());
+            }
             match change {
                 ModelChange::Overview => show(&model, &panel, &tiles),
                 ModelChange::Library if model.is_showing_all() => tiles.refresh(&model, false),
@@ -179,6 +188,16 @@ fn keyboard(model: &Rc<AppModel>, tiles: &Tiles) -> gtk::EventControllerLegacy {
             }
             if consumed.borrow().contains(&code) {
                 return Stop;
+            }
+            // Let the action see the shortcut once, even when the keyboard
+            // changes hands halfway through the press.
+            let toggle = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+            if event.matches(Key::o, toggle) == gdk::KeyMatch::Exact {
+                return if held.borrow_mut().insert(code) {
+                    Proceed
+                } else {
+                    Stop
+                };
             }
             let key = event.keyval();
             let closing = matches!(key, Key::Return | Key::KP_Enter | Key::space | Key::Escape);

@@ -74,13 +74,37 @@ fn choose_and_cancel() {
     model.restore();
     let desktop = model.selected().unwrap().view.widget().clone();
     let overlay = gtk::Overlay::builder().child(&desktop).build();
-    let panel = super::overlay(&model).downcast::<gtk::Revealer>().unwrap();
-    overlay.add_overlay(&panel);
     let window = gtk::Window::builder()
         .child(&overlay)
         .default_width(640)
         .default_height(400)
         .build();
+    // A new tab installs its capture controller as it maps. It must not see
+    // repeats or even the release of the Return that opened it.
+    let releases = Rc::new(RefCell::new(Vec::new()));
+    let capture = gtk::EventControllerKey::new();
+    capture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let seen = releases.clone();
+    capture.connect_key_released(move |_, key, _, _| seen.borrow_mut().push(key));
+    model.changed.connect(glib::clone!(
+        #[weak]
+        model,
+        #[weak]
+        window,
+        #[weak]
+        overlay,
+        move |change| {
+            if *change == ModelChange::Library
+                && let Some(session) = model.session(c)
+                && capture.widget().is_none()
+            {
+                overlay.set_child(Some(session.view.widget()));
+                window.add_controller(capture.clone());
+            }
+        }
+    ));
+    let panel = super::overlay(&model).downcast::<gtk::Revealer>().unwrap();
+    overlay.add_overlay(&panel);
     window.present();
     until(|| window.is_active() && secrets.0.lock().len() == 2);
     model.set_showing_all(true);
@@ -158,6 +182,9 @@ fn choose_and_cancel() {
     until(|| panel.is_child_revealed());
     input("key 106 key 28");
     until(|| !model.is_showing_all() && secrets.0.lock().contains(&c));
+    input("key 30");
+    until(|| !releases.borrow().is_empty());
+    assert_eq!(&*releases.borrow(), &[gdk::Key::a]);
     assert_eq!(model.selected().unwrap().id, c);
     assert_eq!(secrets.0.lock().len(), 3);
     model.set_showing_all(true);
