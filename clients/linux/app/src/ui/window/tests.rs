@@ -61,6 +61,10 @@ fn selection_visibility_and_window_moves() {
     let tabs = model.tabs();
     let (one, two) = (&tabs[0], &tabs[1]);
     wait_for("main window", || main.is_active() && one.is_visible());
+    // GDK can lose the monitor object before it sends the leave signal.
+    main.surface()
+        .expect("mapped surface")
+        .emit_by_name::<()>("leave-monitor", &[&None::<gdk::Monitor>]);
     assert!(!two.is_visible());
     assert_eq!(main.default_size(), (1200, 748));
     wait_for("initial layout", || windows.main.row.width() > 1000);

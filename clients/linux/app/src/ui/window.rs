@@ -432,13 +432,19 @@ impl Window {
                 // A monitor can change resolution with no scale or enter event.
                 let resize = update.clone();
                 let watch = Rc::new(RefCell::new(None::<geometry::MonitorWatch>));
-                let retarget = move |surface: &gdk::Surface, _: &gdk::Monitor| {
-                    let monitor = surface.display().monitor_at_surface(surface);
-                    watch.replace(monitor.map(|m| geometry::MonitorWatch::new(m, resize.clone())));
-                    resize();
-                };
-                surface.connect_enter_monitor(retarget.clone());
-                surface.connect_leave_monitor(retarget);
+                // When Wayland removes an output, GDK can emit leave-monitor
+                // with a null monitor. The generated signal binding requires one.
+                let retarget = glib::closure_local!(
+                    move |surface: gdk::Surface, _old: Option<gdk::Monitor>| {
+                        let monitor = surface.display().monitor_at_surface(&surface);
+                        watch.replace(
+                            monitor.map(|m| geometry::MonitorWatch::new(m, resize.clone())),
+                        );
+                        resize();
+                    }
+                );
+                surface.connect_closure("enter-monitor", false, retarget.clone());
+                surface.connect_closure("leave-monitor", false, retarget);
                 let scale = update.clone();
                 surface.connect_scale_notify(move |_| scale());
             }
