@@ -25,6 +25,35 @@ pub(super) struct Fit {
     chosen: i32,
 }
 
+impl Fit {
+    fn preferred_width(self, current: i32, screen: (i32, i32)) -> i32 {
+        // KWin can override a size request while changing the output scale.
+        // Only treat a new width on the same display geometry as a user resize.
+        if self.width == current || self.screen != screen {
+            self.chosen
+        } else {
+            current
+        }
+    }
+}
+
+pub(super) struct MonitorWatch(gdk::Monitor, Option<glib::SignalHandlerId>);
+
+impl MonitorWatch {
+    pub(super) fn new(monitor: gdk::Monitor, update: impl Fn() + 'static) -> Self {
+        let handler = monitor.connect_geometry_notify(move |_| update());
+        Self(monitor, Some(handler))
+    }
+}
+
+impl Drop for MonitorWatch {
+    fn drop(&mut self) {
+        if let Some(handler) = self.1.take() {
+            self.0.disconnect(handler);
+        }
+    }
+}
+
 pub(super) fn style(win: &adw::ApplicationWindow) {
     let css = gtk::CssProvider::new();
     css.load_from_string(&format!(
@@ -133,9 +162,7 @@ impl Window {
         // A tall machine can force a narrower window. Keep the user's width
         // unless they resized it themselves since the last fit.
         let current = win.default_size().0;
-        let chosen = previous
-            .filter(|fit| fit.width == current)
-            .map_or(current, |fit| fit.chosen);
+        let chosen = previous.map_or(current, |fit| fit.preferred_width(current, screen));
         let (width, height) = size(chosen, desktop, screen, self.header.height());
         self.fitted.set(Some(Fit {
             desktop,
@@ -211,6 +238,19 @@ mod tests {
         assert!(read(&file).is_none());
         fs::remove_file(&file)?;
         fs::remove_dir(directory)
+    }
+
+    #[test]
+    fn scale_changes_do_not_turn_a_constrained_width_into_a_user_resize() {
+        let fit = Fit {
+            desktop: (480, 640),
+            screen: (1067, 667),
+            width: 640,
+            chosen: 1200,
+        };
+        assert_eq!(fit.preferred_width(726, (1600, 1000)), 1200);
+        assert_eq!(fit.preferred_width(640, fit.screen), 1200);
+        assert_eq!(fit.preferred_width(750, fit.screen), 750);
     }
 
     #[test]

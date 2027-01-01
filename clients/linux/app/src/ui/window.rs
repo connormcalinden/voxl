@@ -429,8 +429,16 @@ impl Window {
         });
         self.win.connect_realize(move |win| {
             if let Some(surface) = win.surface() {
-                let monitor = update.clone();
-                surface.connect_enter_monitor(move |_, _| monitor());
+                // A monitor can change resolution with no scale or enter event.
+                let resize = update.clone();
+                let watch = Rc::new(RefCell::new(None::<geometry::MonitorWatch>));
+                let retarget = move |surface: &gdk::Surface, _: &gdk::Monitor| {
+                    let monitor = surface.display().monitor_at_surface(surface);
+                    watch.replace(monitor.map(|m| geometry::MonitorWatch::new(m, resize.clone())));
+                    resize();
+                };
+                surface.connect_enter_monitor(retarget.clone());
+                surface.connect_leave_monitor(retarget);
                 let scale = update.clone();
                 surface.connect_scale_notify(move |_| scale());
             }
