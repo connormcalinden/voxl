@@ -3,7 +3,7 @@
 
 use super::{Conflict, Destination, RemoteFile, Session, saved_name};
 use gtk::{gdk, gio, glib, prelude::*};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ mod imp {
     #[derive(Default)]
     pub struct Promise {
         pub batch: OnceCell<watch::Receiver<Batch>>,
+        pub start: RefCell<Option<Box<dyn FnOnce()>>>,
     }
 
     #[glib::object_subclass]
@@ -57,6 +58,9 @@ mod imp {
             stream: &gio::OutputStream,
             priority: glib::Priority,
         ) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>>>> {
+            if let Some(start) = self.start.take() {
+                start();
+            }
             let mut batch = self.batch.get().expect("drag provider").clone();
             let (mime, stream) = (mime.to_owned(), stream.clone());
             Box::pin(async move {
@@ -81,12 +85,16 @@ glib::wrapper! {
     pub struct Promise(ObjectSubclass<imp::Promise>) @extends gdk::ContentProvider;
 }
 
-fn provider() -> (gdk::ContentProvider, watch::Sender<Batch>) {
+fn provider(start: impl FnOnce(watch::Sender<Batch>) + 'static) -> gdk::ContentProvider {
     use glib::subclass::prelude::*;
     let promise: Promise = glib::Object::new();
     let (send, receive) = watch::channel(None);
     promise.imp().batch.set(receive).expect("new drag provider");
-    (promise.upcast(), send)
+    promise
+        .imp()
+        .start
+        .replace(Some(Box::new(move || start(send))));
+    promise.upcast()
 }
 
 pub(super) fn promise(
@@ -94,14 +102,21 @@ pub(super) fn promise(
     folder: String,
     files: Vec<RemoteFile>,
 ) -> gdk::ContentProvider {
-    let (promise, send) = provider();
-    // Some Dolphin versions wait for URLs before accepting the drag. Give the
-    // download a head start while the pointer travels to the destination.
-    glib::spawn_future_local(async move {
-        let result = fetch(session, folder, files, &send).await;
-        let _ = send.send(Some(result));
-    });
-    promise
+    // Wait for the destination's first data request. Preparing the drag alone
+    // must not download anything (including a rejected drop back on voxl).
+    let current = session.transfers.still_connected();
+    let session = Rc::downgrade(&session);
+    provider(move |send| {
+        glib::spawn_future_local(async move {
+            let result = match (session.upgrade(), current) {
+                (Some(session), Some(current)) if current() => {
+                    fetch(session, folder, files, &send, current).await
+                }
+                _ => Err("The machine is no longer connected.".into()),
+            };
+            let _ = send.send(Some(result));
+        });
+    })
 }
 
 async fn fetch(
@@ -109,6 +124,7 @@ async fn fetch(
     folder: String,
     files: Vec<RemoteFile>,
     send: &watch::Sender<Batch>,
+    current: impl Fn() -> bool,
 ) -> Result<gdk::FileList, String> {
     let dir = gio::spawn_blocking(|| create_folder(&base()))
         .await
@@ -116,12 +132,12 @@ async fn fetch(
         .map_err(|e| e.to_string())?;
     let mut finished = Vec::new();
     for file in files {
-        if send.is_closed() || !session.file_access().is_some_and(|a| a.download) {
+        if send.is_closed() || !current() || !session.file_access().is_some_and(|a| a.download) {
             remove(dir);
             return Err("Download cancelled.".into());
         }
         let to = Destination::new(&dir, saved_name(&file), Conflict::KeepBoth);
-        match session.transfers.download(file, folder.clone(), to).await {
+        match session.transfers.stage(file, folder.clone(), to).await {
             Ok(path) => finished.push(gio::File::for_path(path)),
             Err(why) => {
                 remove(dir);
@@ -213,7 +229,10 @@ mod tests {
         assert!(std::env::var_os("VOXL_TEST_ROOT").is_some());
         gtk::test_synced(|| {
             glib::MainContext::default().block_on(async {
-                let (promise, send) = provider();
+                let (begin, requested) = async_channel::unbounded();
+                let promise = provider(move |send| begin.try_send(send).expect("first request"));
+                let _ = promise.formats();
+                assert!(requested.is_empty());
                 let read = |output: &gio::MemoryOutputStream| {
                     glib::spawn_future_local(promise.write_mime_type_future(
                         "text/uri-list",
@@ -226,6 +245,8 @@ mod tests {
                 let (a, b) = (read(&first), read(&second));
                 glib::timeout_future(Duration::from_millis(10)).await;
                 assert_eq!(first.data_size() + second.data_size(), 0);
+                let send = requested.try_recv().expect("data requested");
+                assert!(requested.is_closed());
                 send.send(Some(Ok(gdk::FileList::from_array(&[
                     gio::File::for_path("/tmp/a b"),
                     gio::File::for_path("/tmp/c.zip"),
@@ -243,9 +264,10 @@ mod tests {
                         b"file:///tmp/a%20b\r\nfile:///tmp/c.zip\r\n"
                     );
                 }
-                let (failed, send) = provider();
-                send.send(Some(Err("interrupted".into())))
-                    .expect("interrupted batch");
+                let failed = provider(|send| {
+                    send.send(Some(Err("interrupted".into())))
+                        .expect("interrupted batch");
+                });
                 let output = gio::MemoryOutputStream::new_resizable();
                 assert!(
                     failed

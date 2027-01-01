@@ -162,7 +162,7 @@ fn label(message: &str, lines: i32) -> gtk::Label {
 fn transfer(row: &gtk::Box, transfers: &Rc<Transfers>, job: Notice, compact: bool) {
     let active = job.phase.active();
     let icon = match job.phase {
-        Phase::Done(..) => "object-select-symbolic",
+        Phase::Done(..) | Phase::Staged(_) => "object-select-symbolic",
         Phase::Failed(_) => "dialog-warning-symbolic",
         _ if job.direction == Direction::Upload => "go-up-symbolic",
         _ => "go-down-symbolic",
@@ -177,6 +177,7 @@ fn transfer(row: &gtk::Box, transfers: &Rc<Transfers>, job: Notice, compact: boo
                 row.append(&gtk::Spinner::builder().spinning(true).build());
             }
         }
+        Phase::Staged(_) => row.append(&label("Ready to copy.", 1)),
         Phase::Done(message, file) => {
             row.append(&label(&message, 3));
             if let Some(path) = file {

@@ -410,10 +410,13 @@ fn a_late_drop_cannot_reach_a_replacement_connection() {
         let (machine, requests) = server(&rt);
         let t = Transfers::new();
         t.connect(rt.handle(), machine.clone(), String::new());
+        let current = t.still_connected().expect("connection");
+        assert!(current());
         let upload = t.prepare_drop(Some((3, 4))).expect("accept");
         until(|| !requests.is_empty()).await;
         assert_eq!(requests.try_recv().expect("point"), "/files/drop/start");
         t.connect(rt.handle(), machine, String::new());
+        assert!(!current());
         assert!(!upload(vec!["a.txt".into()]));
         assert!(t.current(None).is_none());
     });

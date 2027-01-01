@@ -36,6 +36,7 @@ pub enum Phase {
     Waiting,
     Running(TransferMeter),
     Done(String, Option<PathBuf>),
+    Staged(PathBuf),
     Failed(String),
 }
 
@@ -107,6 +108,12 @@ impl Transfers {
             place: RemotePath::title(""),
             closed: tokio::sync::watch::channel(()).0,
         });
+    }
+
+    /// File pickers, conflict dialogs and drags can outlive the connection they began on.
+    pub fn still_connected(&self) -> Option<impl Fn() -> bool + Clone + use<>> {
+        let closed = self.connection.borrow().as_ref()?.closed.subscribe();
+        Some(move || !closed.is_closed())
     }
 
     pub fn connected(&self, hello: &Hello) {
@@ -256,7 +263,7 @@ impl Transfers {
             return;
         };
         let uploaded = job.notice.direction == Direction::Upload && !phase.active();
-        let done = matches!(phase, Phase::Done(..));
+        let done = matches!(phase, Phase::Done(..) | Phase::Staged(_));
         job.notice.phase = phase;
         drop(jobs);
         self.changed.emit(if uploaded {
@@ -370,6 +377,25 @@ impl Transfers {
         folder: String,
         destination: Destination,
     ) -> Result<PathBuf, String> {
+        self.fetch(file, folder, destination, false).await
+    }
+
+    pub async fn stage(
+        self: &Rc<Self>,
+        file: RemoteFile,
+        folder: String,
+        destination: Destination,
+    ) -> Result<PathBuf, String> {
+        self.fetch(file, folder, destination, true).await
+    }
+
+    async fn fetch(
+        self: &Rc<Self>,
+        file: RemoteFile,
+        folder: String,
+        destination: Destination,
+        for_drag: bool,
+    ) -> Result<PathBuf, String> {
         let (rt, client) = self
             .connection
             .borrow()
@@ -386,6 +412,7 @@ impl Transfers {
                     let meter = TransferMeter::new((!file.is_folder).then_some(file.size));
                     let _ = running.send(meter.clone());
                     match client.download(&file, &folder, destination, &meter).await {
+                        Ok(path) if for_drag => Phase::Staged(path),
                         Ok(path) => {
                             let place = path.parent().map(display_name).unwrap_or_default();
                             Phase::Done(
@@ -399,7 +426,7 @@ impl Transfers {
             )
             .await;
         match result {
-            Ok(Phase::Done(_, Some(path))) => Ok(path),
+            Ok(Phase::Done(_, Some(path)) | Phase::Staged(path)) => Ok(path),
             Ok(Phase::Failed(message)) => Err(message),
             _ => Err(TransferProblem::LostConnection.to_string()),
         }

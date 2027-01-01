@@ -326,6 +326,10 @@ impl Panel {
         let Some(session) = session else {
             return self.message.set_label("No machine is open.");
         };
+        // A download has its own connection. Keep its cancel button or failure
+        // visible while the desktop reconnects or waits for credentials.
+        self.notice
+            .append(&super::notices::downloads(&session.transfers));
         if session.state() != ConnectionState::Connected {
             return self
                 .message
@@ -340,8 +344,6 @@ impl Panel {
             "Upload to “{}”",
             RemotePath::title(&access.folder)
         )));
-        self.notice
-            .append(&super::notices::downloads(&session.transfers));
         let id = session.transfers.changed.connect(glib::clone!(
             #[weak(rename_to = panel)]
             self,
@@ -468,6 +470,10 @@ impl Panel {
         if !session.file_access().is_some_and(|a| a.upload) {
             return;
         }
+        let Some(current) = session.transfers.still_connected() else {
+            return;
+        };
+        let session = Rc::downgrade(&session);
         glib::spawn_future_local(async move {
             let dialog = gtk::FileDialog::builder()
                 .accept_label("Upload")
@@ -481,6 +487,9 @@ impl Panel {
                 dialog.select_multiple_folders_future(Some(&window)).await
             } else {
                 dialog.open_multiple_future(Some(&window)).await
+            };
+            let Some(session) = session.upgrade().filter(|_| current()) else {
+                return;
             };
             let files = match files {
                 Ok(files) => files,
@@ -517,6 +526,10 @@ impl Panel {
         if files.is_empty() {
             return;
         }
+        let Some(current) = session.transfers.still_connected() else {
+            return;
+        };
+        let session = Rc::downgrade(&session);
         glib::spawn_future_local(async move {
             let Ok(Ok(downloads)) = gio::spawn_blocking(|| {
                 let path = glib::user_special_dir(glib::UserDirectory::Downloads)
@@ -528,6 +541,9 @@ impl Panel {
                 return problem(&window, "Downloads isn’t available on this computer.");
             };
             for file in files {
+                if !current() {
+                    break;
+                }
                 let mut to = Destination::new(&downloads, saved_name(&file), Conflict::KeepBoth);
                 let check = to.clone();
                 if let Ok(true) = gio::spawn_blocking(move || check.is_taken()).await {
@@ -536,13 +552,16 @@ impl Panel {
                     };
                     to.conflict = choice;
                 }
-                if !session.file_access().is_some_and(|a| a.download) {
-                    break;
-                }
-                let transfers = session.transfers.clone();
+                let session = session.clone();
+                let current = current.clone();
                 let folder = folder.clone();
                 glib::spawn_future_local(async move {
-                    let _ = transfers.download(file, folder, to).await;
+                    if let Some(session) = session.upgrade()
+                        && current()
+                        && session.file_access().is_some_and(|a| a.download)
+                    {
+                        let _ = session.transfers.download(file, folder, to).await;
+                    }
                 });
             }
         });
