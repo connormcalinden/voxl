@@ -429,3 +429,21 @@ fn slow_hardware_requests_a_software_restart() {
     decoder.begin(stream(8, 1));
     assert!(!decoder.inbox.lock().slow);
 }
+
+#[test]
+fn software_planes_outlive_the_decoder_and_later_deltas() {
+    let mut codec = Codec::open(640, 480, None).expect("H.264");
+    let packets = recording(ONE);
+    let picture = codec.decode(&packets[0].payload).unwrap();
+    let Pixels::Planar { planes, .. } = picture.pixels else {
+        panic!("software planes")
+    };
+    let first = planes.each_ref().map(|plane| plane.data.to_vec());
+    for packet in packets.iter().cycle().take(32) {
+        codec.decode(&packet.payload).unwrap();
+    }
+    drop(codec);
+    for (plane, original) in planes.into_iter().zip(first) {
+        assert_eq!(plane.data, original);
+    }
+}

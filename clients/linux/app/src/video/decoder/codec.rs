@@ -113,8 +113,30 @@ impl Codec {
     }
 }
 
-// Copy only the visible rows and columns. In particular, don't expose libavcodec's
-// uninitialised padding to safe Rust or keep its reference pictures in the view.
+// Keep a read-only reference to a tightly packed plane until its last upload.
+// av_buffer_ref prevents the decoder from recycling this memory in the meantime.
+struct PackedPlane {
+    buffer: *mut av::AVBufferRef,
+    data: *const u8,
+    len: usize,
+}
+
+// FFmpeg's AVBuffer references are thread-safe. Only the visible bytes of a
+// finished frame are shared, never the decoder's AVFrame or its row padding.
+unsafe impl Send for PackedPlane {}
+
+impl AsRef<[u8]> for PackedPlane {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for PackedPlane {
+    fn drop(&mut self) {
+        unsafe { av::av_buffer_unref(&mut self.buffer) }
+    }
+}
+
 fn pixels(f: &av::AVFrame, w: i32, h: i32) -> Option<Pixels> {
     let format = f.format;
     let chroma_444 = format == AV_PIX_FMT_YUV444P as i32 || format == AV_PIX_FMT_YUVJ444P as i32;
@@ -128,6 +150,29 @@ fn pixels(f: &av::AVFrame, w: i32, h: i32) -> Option<Pixels> {
             return None;
         }
         let len = width as usize * height as usize;
+        if f.linesize[i] == width {
+            unsafe {
+                let owner = av::av_frame_get_plane_buffer(f, i as i32);
+                let buffer = owner.as_ref()?;
+                let offset = (f.data[i] as usize).checked_sub(buffer.data as usize)?;
+                if offset.checked_add(len)? > buffer.size {
+                    return None;
+                }
+                let reference = av::av_buffer_ref(owner);
+                if reference.is_null() {
+                    return None;
+                }
+                return Some(Plane {
+                    data: bytes::Bytes::from_owner(PackedPlane {
+                        buffer: reference,
+                        data: f.data[i],
+                        len,
+                    }),
+                    stride: width as usize,
+                });
+            }
+        }
+        // Negative strides and padded rows need packing: their gaps can be uninitialised.
         let mut data = Vec::with_capacity(len);
         // Only called for the formats below, with their subsampled dimensions. The
         // frame is still referenced and av_image_copy_plane writes every byte.
