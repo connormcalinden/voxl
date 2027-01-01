@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=voxl
+GenericName=Remote Desktop Client
+Comment=Connect to remote desktops in tabs
+Exec=voxl-client
+Icon=dev.voxl.Client
+Terminal=false
+StartupNotify=true
+StartupWMClass=voxl-client
+Categories=Network;RemoteAccess;
+Keywords=Remote Desktop;Streaming;Machines;
+Actions=ShowAll;
+
+[Desktop Action ShowAll]
+Name=Show All Machines
+Exec=voxl-client --show-all

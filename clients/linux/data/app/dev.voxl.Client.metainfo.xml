@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.voxl.Client</id>
+  <name>voxl</name>
+  <summary>Connect to remote desktops in tabs</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="com.tembo">
+    <name>Tembo</name>
+  </developer>
+  <description>
+    <p>
+      Open a tab for each computer running a voxl server. Switch between desktops
+      with the keyboard, see all your machines together or move one into a full-screen window.
+    </p>
+    <p>
+      Listen to the remote desktop, share your microphone for a call and drag
+      files between this computer and the remote machine.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.voxl.Client.desktop</launchable>
+  <provides>
+    <binary>voxl-client</binary>
+  </provides>
+  <url type="homepage">https://github.com/tembo/voxl</url>
+  <url type="bugtracker">https://github.com/tembo/voxl/issues</url>
+  <content_rating type="oars-1.1"/>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+</component>
