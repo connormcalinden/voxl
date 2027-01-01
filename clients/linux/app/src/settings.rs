@@ -1,11 +1,13 @@
 //! The app's own settings: a JSON file beside the machine list.
 
-use gtk::glib;
+use gtk::{gio, glib};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use uuid::Uuid;
@@ -15,7 +17,7 @@ pub fn directory() -> PathBuf {
     glib::user_config_dir().join("voxl-client")
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Settings {
     tray: bool,
     sharpening: BTreeSet<Uuid>,
@@ -24,13 +26,44 @@ struct Settings {
 static SETTINGS: LazyLock<Mutex<Settings>> =
     LazyLock::new(|| Mutex::new(Settings::load(&directory())));
 
+static PENDING: Mutex<Option<Settings>> = Mutex::new(None);
+
+/// Serialize writes and drain the newest snapshot on exit, even if a worker
+/// hasn't started yet. Reads and changes never take the disk lock.
+pub fn flush() {
+    static DISK: Mutex<()> = Mutex::new(());
+    let _disk = DISK.lock();
+    let snapshot = PENDING.lock().take();
+    if let Some(settings) = snapshot
+        && let Err(e) = settings.write(&directory())
+    {
+        log::error!("couldn’t save settings: {e}");
+    }
+}
+
 impl Settings {
+    fn read(directory: &Path) -> Option<Value> {
+        // A named pipe in place of the file mustn't block application startup.
+        const LIMIT: u64 = 16 << 20;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(directory.join("settings.json"))
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut data = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
+        if data.len() as u64 > LIMIT {
+            return None;
+        }
+        serde_json::from_slice(&data).ok()
+    }
+
     fn load(directory: &Path) -> Self {
         // Keep what can be read, even if another setting or one machine id is damaged.
-        let json: Value = fs::read(directory.join("settings.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+        let json = Self::read(directory).unwrap_or_default();
         Self {
             tray: json["tray"].as_bool().unwrap_or(true),
             sharpening: json["sharpening"]
@@ -55,10 +88,8 @@ impl Settings {
 
     fn update(change: impl FnOnce(&mut Self) -> bool) {
         let mut settings = SETTINGS.lock();
-        if change(&mut settings)
-            && let Err(e) = settings.write(&directory())
-        {
-            log::error!("couldn’t save settings: {e}");
+        if change(&mut settings) && PENDING.lock().replace(settings.clone()).is_none() {
+            gio::spawn_blocking(flush);
         }
     }
 }
@@ -95,11 +126,36 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "run only under ./test-desktop.sh"]
+    fn quit_saves_the_last_toggle() {
+        let root = std::env::var("VOXL_TEST_ROOT").expect("private desktop");
+        assert!(!root.is_empty());
+        assert_eq!(std::env::var("HOME").as_deref(), Ok(root.as_str()));
+        assert_eq!(directory(), Path::new(&root).join("config/voxl-client"));
+        let id = Uuid::new_v4();
+        for i in 0..100 {
+            set_sharpening(id, i % 2 == 0);
+            set_tray(i % 2 == 0);
+        }
+        set_sharpening(id, true);
+        flush();
+        let saved = Settings::load(&directory());
+        assert!(!saved.tray);
+        assert!(saved.sharpening.contains(&id));
+    }
+
+    #[test]
     fn recovers_valid_settings_and_replaces_damaged_files() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&dir)?;
         let file = dir.join("settings.json");
         let id = Uuid::new_v4();
+        let other = dir.join("other.json");
+        fs::write(&other, b"{}")?;
+        std::os::unix::fs::symlink(&other, &file)?;
+        assert!(Settings::read(&dir).is_none());
+        fs::remove_file(&file)?;
+        fs::remove_file(other)?;
         fs::write(&file, b"{")?;
         let defaults = Settings::load(&dir);
         assert!(defaults.tray && defaults.sharpening.is_empty());
