@@ -22,6 +22,7 @@ pub mod probe;
 pub mod protocol;
 pub mod secrets;
 pub mod stream;
+pub mod timing;
 pub mod trust;
 pub mod uplink;
 pub mod upload;
