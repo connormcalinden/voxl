@@ -136,6 +136,7 @@ impl Client {
         );
         let stream = self.hello(&mut socket, HELLO).await;
         self.state(ConnectionState::Connected).await;
+        assert_eq!(read(&mut socket).await, Message::text("qt,1"));
         Ok((socket, stream))
     }
 
@@ -316,6 +317,7 @@ async fn pinned_websocket_sends_commands_from_other_threads_in_order() -> io::Re
     assert_eq!(read(&mut socket).await, Message::text("v,1"));
     let stream = client.hello(&mut socket, HELLO).await;
     client.state(ConnectionState::Connected).await;
+    assert_eq!(read(&mut socket).await, Message::text("qt,1"));
     client.connection.presented(stream.id);
     client.connection.send(Command::Keyframe);
     let handle = client.connection.clone();
@@ -404,6 +406,7 @@ async fn previews_rest_and_resume_without_a_picture_watchdog() -> io::Result<()>
         send(&mut socket, Message::binary(data)).await;
         assert!(matches!(client.next().await, Update::Video(id, p)
             if id == stream.id && p.frame == u32::from(frame) && p.payload[..] == [7]));
+        assert_eq!(read(&mut socket).await, Message::text(format!("g,{frame}")));
     }
     assert_eq!(read(&mut socket).await, Message::text("v,0"));
     let resumed = client.stream().await;
@@ -545,4 +548,80 @@ async fn the_previous_queue_cannot_send_on_the_new_socket() -> io::Result<()> {
     assert_eq!(read(&mut socket).await, Message::text("kf"));
     client.connection.presented(second.id);
     Ok(())
+}
+
+/// Run against the loopback-only voxl on a private Xvfb, with --stripes=2.
+/// Drop a video datagram here, inside the viewer, never on a real interface.
+#[tokio::test]
+#[ignore = "needs VOXL_QUIC_URL on a private Xvfb"]
+async fn real_direct() {
+    let url = Url::parse(&std::env::var("VOXL_QUIC_URL").expect("private server")).unwrap();
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
+    assert!(!matches!(url.port(), None | Some(6901 | 16902)));
+    let machine = Machine {
+        id: uuid::Uuid::new_v4(),
+        name: "test".into(),
+        url,
+        os: None,
+        certificate: None,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let c = Connection::new(
+        &tokio::runtime::Handle::current(),
+        machine,
+        String::new(),
+        LIMIT,
+        Arc::new(Recorder(tx)),
+    );
+    c.set_video(true);
+    c.start();
+    let mut began = None;
+    for phase in 0..4 {
+        match phase {
+            1 => {
+                c.control.send(Control::LoseOne).unwrap();
+                sleep(Duration::from_millis(100)).await;
+                c.send(Command::Keyframe);
+            }
+            2 => c.set_direct(false),
+            3 => c.set_direct(true),
+            _ => (),
+        }
+        timeout(Duration::from_secs(6), async {
+            let mut parts = 0;
+            let mut current = None;
+            loop {
+                match rx.recv().await.expect("still connected") {
+                    Update::Begin(s) => assert!(began.replace(s.id).is_none()),
+                    Update::End(_) => panic!("connection interrupted"),
+                    Update::Video(id, p) => {
+                        assert_eq!(Some(id), began);
+                        c.presented(id);
+                        if current != Some(p.frame) {
+                            current = Some(p.frame);
+                            parts = 0;
+                        }
+                        parts += 1;
+                        if parts == p.parts {
+                            c.send(Command::Ack(p.frame));
+                            if p.keyframe
+                                && (phase == 2) == matches!(c.transport(), Transport::Websocket)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no complete keyframe in phase {phase}"));
+        sleep(Duration::from_millis(120)).await;
+        eprintln!("phase {phase} {:?}", c.transport());
+        if phase == 1 {
+            assert!(matches!(c.transport(),Transport::Quic{recovered,..} if recovered>0))
+        }
+    }
+    c.stop();
 }

@@ -8,8 +8,9 @@ use crate::protocol::{
     CLIPBOARD_IMAGE, CLIPBOARD_PART, CLIPBOARD_PART_UP, Command, CursorImage, Hello, MICROPHONE,
     PART_BYTES, Ping, RichText, ServerMessage, VideoPacket,
 };
+pub use crate::quic::Transport;
 use crate::stream::VideoStream;
-use crate::{probe, trust};
+use crate::{probe, quic, trust};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
@@ -107,11 +108,15 @@ pub trait Sink: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct Connection {
     control: UnboundedSender<Control>,
+    direct: watch::Sender<bool>,
+    transport: Arc<Mutex<Transport>>,
     stop: watch::Sender<()>,
     open: Outbox,
 }
 
 enum Control {
+    #[cfg(test)]
+    LoseOne,
     Start,
     Retry,
     Video(bool),
@@ -204,7 +209,12 @@ impl Connection {
         let (control, inbox) = mpsc::unbounded_channel();
         let open = Outbox::default();
         let (stop, stopped) = watch::channel(());
+        let (direct, wanted) = watch::channel(true);
+        let transport = Arc::default();
         let worker = Worker {
+            wanted,
+            transport: Arc::clone(&transport),
+            frame: None,
             inbox,
             stopped,
             open: open.clone(),
@@ -224,9 +234,20 @@ impl Connection {
         rt.spawn(worker.run(machine, password));
         Self {
             control,
+            direct,
+            transport,
             stop,
             open,
         }
+    }
+
+    /// On by default. Call before start to apply the saved choice, or while live.
+    pub fn set_direct(&self, on: bool) {
+        self.direct.send_replace(on);
+    }
+
+    pub fn transport(&self) -> Transport {
+        *self.transport.lock()
     }
 
     pub fn start(&self) {
@@ -264,6 +285,8 @@ impl Connection {
         let sender = self.open.0.lock().clone()?;
         Some(Self {
             control: self.control.clone(),
+            direct: self.direct.clone(),
+            transport: self.transport.clone(),
             stop: self.stop.clone(),
             open: Outbox(Arc::new(Mutex::new(Some(sender)))),
         })
@@ -338,7 +361,17 @@ pub(crate) async fn connect(machine: &Machine, password: &str, path: &str) -> Op
     Some(socket)
 }
 
+struct Arriving {
+    frame: u32,
+    parts: usize,
+    seen: [bool; 256],
+    count: usize,
+}
+
 struct Worker {
+    wanted: watch::Receiver<bool>,
+    transport: Arc<Mutex<Transport>>,
+    frame: Option<Arriving>,
     inbox: UnboundedReceiver<Control>,
     stopped: watch::Receiver<()>,
     open: Outbox,
@@ -409,6 +442,7 @@ impl Worker {
                 self.set(ConnectionState::Reconnecting);
             }
             let result = self.session(&machine, &password).await;
+            *self.transport.lock() = Transport::Websocket;
             *self.open.0.lock() = None;
             self.end_preview();
             self.end_stream();
@@ -513,6 +547,7 @@ impl Worker {
         tokio::pin!(overflowed);
         // The clipboard message that is coming in parts, without a type byte.
         let mut clipboard = Vec::new();
+        let mut direct = quic::Session::new(*self.wanted.borrow_and_update());
         loop {
             if !matches!(self.stopped.has_changed(), Ok(false)) {
                 return Err(Interrupt::Stop);
@@ -523,13 +558,22 @@ impl Worker {
             tokio::select! {
                 _ = self.stopped.changed() => return Err(Interrupt::Stop),
                 _ = &mut overflowed => return Ok(()),
-                input = self.inbox.recv() => self.control(input)?,
+                input = self.inbox.recv() => match input {
+                    #[cfg(test)]
+                    Some(Control::LoseOne) => direct.drop_one = true,
+                    input => self.control(input)?,
+                },
                 _ = &mut write => return Ok(()),
                 _ = until(self.deadline) => return Ok(()),
                 _ = until(self.rest) => {
                     self.rest = None;
                     self.start_preview();
                 }
+                changed = self.wanted.changed() => {
+                    if changed.is_err() {return Err(Interrupt::Stop)}
+                    direct.allow(*self.wanted.borrow_and_update());
+                }
+                _ = direct.next() => {}
                 next = reader.next() => {
                     let parsed = match next {
                         Some(Ok(Message::Text(text))) => ServerMessage::parse_text(&text),
@@ -558,10 +602,33 @@ impl Worker {
                     if !matches!(self.stopped.has_changed(), Ok(false)) {
                         return Err(Interrupt::Stop);
                     }
-                    if let Some(message) = parsed
-                        && !self.receive(message)
-                    {
-                        return Ok(());
+                    if let Some(message) = parsed {
+                        match &message {
+                            ServerMessage::Hello(_) => direct.hello(),
+                            ServerMessage::QuicOffer(offer) => direct.offer(machine.url.host_str().unwrap_or_default(),offer.clone()),
+                            ServerMessage::QuicEpoch(seq) => direct.epoch(*seq),
+                            ServerMessage::Ping(ping) => direct.ping(ping),
+                            ServerMessage::Video(_) => direct.websocket(),
+                            _ => {}
+                        }
+                        if !self.receive(message) { return Ok(()); }
+                    }
+                }
+            }
+            *self.transport.lock() = direct.transport();
+            for output in direct.drain() {
+                match output {
+                    quic::Output::Media(data) => {
+                        if let Some(message @ (ServerMessage::Audio(_) | ServerMessage::Video(_))) =
+                            ServerMessage::parse_binary(data)
+                        {
+                            self.receive(message);
+                        }
+                    }
+                    quic::Output::Send(text) => {
+                        if let Some(q) = self.open.0.lock().clone() {
+                            q.send(Message::text(text));
+                        }
                     }
                 }
             }
@@ -648,6 +715,25 @@ impl Worker {
                         .is_some_and(|s| s.y == packet.y)
                 {
                     let (frame, parts) = (packet.frame, packet.parts);
+                    // Parts are contiguous. A duplicate stripe does not complete a frame.
+                    if self.frame.as_ref().is_none_or(|f| f.frame != frame) {
+                        self.frame = Some(Arriving {
+                            frame,
+                            parts,
+                            seen: [false; 256],
+                            count: 0,
+                        });
+                    }
+                    if let Some(f) = &mut self.frame
+                        && f.parts == parts
+                        && !f.seen[packet.stripe]
+                    {
+                        f.seen[packet.stripe] = true;
+                        f.count += 1;
+                        if f.count == parts {
+                            self.open.command(Command::Received(frame));
+                        }
+                    }
                     self.sink.video(id, packet);
                     if self
                         .preview
@@ -690,6 +776,7 @@ impl Worker {
         if self.video && (self.stream.is_none() || self.deadline.is_none()) {
             self.deadline = Instant::now().checked_add(self.timeout);
         }
+        self.frame = None;
         let stream = VideoStream::new(hello);
         self.stream = Some(stream.id);
         self.sink.stream_began(stream);
@@ -740,6 +827,8 @@ fn asynchronous_senders_do_not_follow_a_reconnect() {
     };
     let connection = Connection {
         control,
+        direct: watch::channel(true).0,
+        transport: Arc::default(),
         stop: watch::channel(()).0,
         open: Outbox::default(),
     };
