@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.sax.saxutils import escape
 
 
 def reap():
@@ -33,8 +34,8 @@ def run(root):
     # Don't activate desktop services (including portals, which otherwise
     # wait for Plasma startup). No connection to the login session's bus.
     bus = root / "bus.conf"
-    bus.write_text("""<busconfig>
-      <type>session</type><listen>unix:tmpdir=/tmp</listen>
+    bus.write_text(f"""<busconfig>
+      <type>session</type><listen>unix:dir={escape(str(root))}/run</listen>
       <policy context="default">
         <allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/>
       </policy>
@@ -42,7 +43,6 @@ def run(root):
     env = {k: v for k, v in os.environ.items() if k.startswith("VOXL_") or k in (
         "GSK_RENDERER", "LIBVA_DRIVER_NAME", "GTK_DEBUG", "GDK_DEBUG",
         "WAYLAND_DEBUG", "RUST_LOG", "LANG", "SHOT", "SHOT_AFTER")}
-    env.setdefault("VOXL_TEST_SECRETS", "memory")
     env.update(
         PATH=f"{Path(__file__).resolve().parent}:{os.environ['PATH']}",
         HOME=root, TMPDIR=root, VOXL_TEST_ROOT=root,

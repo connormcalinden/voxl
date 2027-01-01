@@ -1,4 +1,5 @@
 """Drive the actual client from inside test-desktop.sh, including its clipboard."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,9 +45,30 @@ def events():
     return (root / "events").read_text().splitlines() if (root / "events").exists() else []
 
 
+def xvfb():
+    if exe := shutil.which("Xvfb"):
+        return exe
+    if os.getenv("VOXL_FETCH_XVFB") != "1":
+        return None
+    # Arch/CachyOS: extract just the executable, checking the installed package
+    # database's digest. No installation or modifications to the package cache.
+    packages = sp.check_output(["pacman", "-Sp", "--print-format", "%n %l %h",
+                                "extra/xorg-server-xvfb"], text=True)
+    for line in packages.splitlines():
+        name, url, sha = line.split()
+        if name == "xorg-server-xvfb" and url.startswith("https://"):
+            with urlopen(url, timeout=25) as response:
+                data = response.read()
+            if hashlib.sha256(data).hexdigest() != sha:
+                sys.exit("Xvfb did not match the package database")
+            sp.run(["bsdtar", "-xf", "-", "-C", root, "usr/bin/Xvfb"], input=data, check=True)
+            return root / "usr/bin/Xvfb"
+    sys.exit("No Xvfb package on an HTTPS mirror")
+
+
 def real_server():
     server = Path(os.getenv("VOXL_SERVER", "../../target/debug/voxl"))
-    if not shutil.which("Xvfb") or not server.is_file():
+    if not server.is_file() or not (exe := xvfb()):
         print("SKIP --real needs Xvfb and a built voxl server (VOXL_SERVER)")
         sys.exit(0)
     # X chooses a free display atomically. A wildcard display in our private
@@ -54,7 +76,7 @@ def real_server():
     auth = root / "Xauthority"
     fields = [b"", b"", b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16)]
     auth.write_bytes(b"\xff\xff" + b"".join(struct.pack(">H", len(f)) + f for f in fields))
-    x = launch("Xvfb", "-screen", "0", "960x540x24", "-nolisten", "tcp", "-extension", "GLX",
+    x = launch(exe, "-screen", "0", "960x540x24", "-nolisten", "tcp", "-extension", "GLX",
                "-auth", auth, "-displayfd", "1", stdout=sp.PIPE)
     wait_for("Xvfb", lambda: select.select([x.stdout], [], [], 0)[0])
     display = int(x.stdout.readline())
@@ -110,6 +132,10 @@ def screenshot():
     return sum(max(p) - min(p) > 80 for p in pixels) > 500
 
 
+def clipboard():
+    return sp.run(["wl-paste", "-n"], stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=2).stdout
+
+
 def main():
     address = real_server() if real else fake_server()
     ident = str(uuid.uuid4())
@@ -130,8 +156,10 @@ def main():
     width, height = map(int, os.environ["SIZE"].split("x"))
     sp.run(["voxl-input", "move", str(width // 2), str(height // 2), "wait", "80",
             "click", "272", "wait", "100", "key", "30", "scroll", "240", "wait", "120"], check=True)
+    sp.run(["voxl-input", "down", "29", "key", "46", "up", "29", "wait", "80"], check=True)
+    wait_for("remote copy", lambda: clipboard() == b"voxl copy", 4)
     launch("wl-copy", "--foreground", "voxl paste")
-    wait_for("local copy", lambda: sp.run(["wl-paste", "-n"], stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=2).stdout == b"voxl paste", 3)
+    wait_for("local copy", lambda: clipboard() == b"voxl paste", 3)
     sp.run(["voxl-input", "down", "29", "key", "47", "up", "29", "wait", "100"], check=True)
     if real:
         for kind in ("click", "typed", "scroll", "pasted"):
@@ -142,7 +170,7 @@ def main():
             wait_for(f"{cmd} {args or ''}", lambda: any(
                 r.get("cmd") == cmd and (args is None or r["args"] == args) for r in records()), 4)
         wait_for("clipboard", lambda: any(r.get("cmd") == "c" and r["bytes"] == 10 for r in records()), 4)
-    print("PASS mouse, keyboard, scroll and clipboard paste")
+    print("PASS mouse, keyboard, scroll and bidirectional clipboard")
 
 
 try:

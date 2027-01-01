@@ -20,6 +20,8 @@ def event(name):
 def key(window, e):
     if e.keyval == Gdk.KEY_a:
         event("typed")
+    if e.keyval == Gdk.KEY_c and e.state & Gdk.ModifierType.CONTROL_MASK:
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("voxl copy", -1)
     if e.keyval == Gdk.KEY_v and e.state & Gdk.ModifierType.CONTROL_MASK:
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         if clipboard.wait_for_text() == "voxl paste":

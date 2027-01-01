@@ -6,6 +6,9 @@
 mod files;
 #[path = "fake-server/media.rs"]
 mod media;
+#[cfg(test)]
+#[path = "fake-server/tests.rs"]
+mod tests;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -130,6 +133,7 @@ async fn stream(mut socket: WebSocket, server: &Server) -> Result<()> {
     let mut ping = interval(Duration::from_secs(1));
     let (mut visible, mut audible, mut resized) = (true, true, false);
     let (mut frame, mut index) = (0u32, 0usize);
+    let mut control = false;
     let mut sent = VecDeque::new();
     socket.send(Message::text(video.hello.to_string())).await?;
     socket.send(Message::Binary(media::cursor())).await?;
@@ -179,7 +183,7 @@ async fn stream(mut socket: WebSocket, server: &Server) -> Result<()> {
                     let (cmd,args) = text.split_once(',').unwrap_or((&text,""));
                     let mut event = match cmd {
                         "c" => json!({"cmd":"c","bytes":args.len()}),
-                        "a"|"po"|"v"|"au"|"mi"|"kf"|"r"|"m"|"b"|"sp"|"s"|"k" =>
+                        "a"|"po"|"fr"|"v"|"au"|"mi"|"kf"|"r"|"m"|"b"|"sp"|"s"|"k" =>
                             json!({"cmd":cmd,"args":args}),
                         _ => json!({"cmd":"unknown"}),
                     };
@@ -189,6 +193,12 @@ async fn stream(mut socket: WebSocket, server: &Server) -> Result<()> {
                             event["ack_us"] = json!(sent[pos].1.elapsed().as_micros());
                             sent.drain(..=pos);
                         },
+                        // Like the Xvfb test window: selecting Copy changes the remote clipboard.
+                        "k" if matches!(args, "65507,1" | "65508,1") => control = true,
+                        "r" => control = false,
+                        "k" if matches!(args, "65507,0" | "65508,0") => control = false,
+                        "k" if control && args == "99,1" => socket.send(Message::text(
+                            json!({"t":"clip","d":"voxl copy"}).to_string())).await?,
                         "v" => { visible = args == "1"; index = 0; }
                         "au" => audible = args == "1",
                         "kf" => index = 0,
