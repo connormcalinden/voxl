@@ -1,8 +1,9 @@
 //! The saved machines, the open tabs and a session for each. Mirrors AppModel.swift.
 
+use crate::camera::Camera;
 use crate::mic::Microphone;
 use crate::notify::Notifier;
-use crate::session::{Session, SessionChange};
+use crate::session::{MicrophoneLoss, Session, SessionChange};
 use gtk::{gio, glib};
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
@@ -28,6 +29,7 @@ pub enum ModelChange {
 pub struct AppModel {
     pub changed: Notifier<ModelChange>,
     pub microphone: Rc<Microphone>,
+    pub camera: Rc<Camera>,
     pub secrets: Arc<dyn SecretStore>,
     runtime: tokio::runtime::Runtime,
     saves: Arc<Saves>,
@@ -134,6 +136,7 @@ impl AppModel {
         Rc::new(Self {
             changed: Notifier::default(),
             microphone: Microphone::new(),
+            camera: Camera::new(),
             secrets,
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -402,7 +405,17 @@ impl AppModel {
             };
             match change {
                 SessionChange::Status => model.changed.emit(&ModelChange::Session(id)),
-                SessionChange::MicrophoneLost(loss) => model.microphone.lost(&session, *loss),
+                SessionChange::MicrophoneLost(loss) => {
+                    model.microphone.lost(&session, *loss);
+                    // Losing the microphone to another client says nothing about the camera.
+                    if *loss != MicrophoneLoss::Taken && !session.takes_camera() {
+                        model.camera.lost(&session, *loss);
+                    }
+                }
+                SessionChange::Server(event) => {
+                    model.microphone.server(&session, event);
+                    model.camera.server(&session, event);
+                }
                 SessionChange::NeedsPassword => model.load_password(&session),
                 SessionChange::Platform(os) => {
                     let changed = {

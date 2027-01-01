@@ -5,6 +5,7 @@ pub mod files_panel;
 pub mod machine_view;
 pub mod notices;
 pub mod overview;
+pub mod session_settings;
 pub mod switcher;
 pub mod tabs;
 pub mod window;

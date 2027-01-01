@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 use voxl_client_core::clipboard::{ClipboardItem as Item, RemoteClipboardGate};
 use voxl_client_core::keys::*;
-use voxl_client_core::protocol::Command;
+use voxl_client_core::protocol::{Command, RichText};
 
 #[derive(Default)]
 pub struct ClipboardBridge {
@@ -68,6 +68,9 @@ impl ClipboardBridge {
     pub fn receive_image(&self, png: bytes::Bytes) {
         self.receive(Item::Png(png));
     }
+
+    /// The plain text of it came just before.
+    pub fn receive_rich(&self, _rich: RichText) {}
 
     fn receive(&self, item: Item) {
         let Some(session) = self.session.get().and_then(Weak::upgrade) else {

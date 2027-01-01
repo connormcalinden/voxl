@@ -9,8 +9,7 @@ use std::borrow::Cow;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
     Hello(Hello),
-    /// The server's timestamp as the exact text it sent; the pong echoes it.
-    Ping(String),
+    Ping(Ping),
     Clipboard(String),
     /// The server drops this connection; reconnect.
     Close,
@@ -19,8 +18,103 @@ pub enum ServerMessage {
     Audio(Bytes),
     Cursor(CursorImage),
     ClipboardImage(Bytes),
+    /// Everything of the copy whose text or picture came just before.
+    ClipboardRich(RichText),
     /// This client has the machine's microphone, or lost it to another one.
     Microphone(bool),
+    /// This client has the machine's camera, or lost it. `want`: an app there reads it.
+    Camera {
+        on: bool,
+        want: bool,
+    },
+    /// Send a camera keyframe next.
+    CameraKeyframe,
+    /// A key for a socket of its own for the microphone (`/voice`) or camera (`/camera`).
+    MediaKey {
+        camera: bool,
+        key: String,
+    },
+    /// The display that matches this window couldn't be made or resized.
+    DisplayError(String),
+    /// A second connection for video and sound over UDP.
+    QuicOffer(QuicOffer),
+    /// Video goes that way from its message with this number on.
+    QuicEpoch(u32),
+    /// Exact pixels to show over the video (the whole message), if `px,1` was sent.
+    Patch(Bytes),
+    /// Exact blocks to take back (the whole message).
+    ClearPatches(Bytes),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ping {
+    /// The server's timestamp as the exact text it sent; the pong echoes it.
+    pub stamp: String,
+    /// The round trip it measured, in milliseconds.
+    pub rtt: Option<f64>,
+    /// An app there reads the microphone. None if it can't tell.
+    pub microphone_used: Option<bool>,
+    pub encoder: Option<String>,
+    /// The last video message sent over QUIC, while video goes that way.
+    pub quic: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicOffer {
+    pub port: u16,
+    /// SHA-256 of its certificates, base64.
+    pub hashes: Vec<String>,
+    pub addrs: Vec<String>,
+    pub key: String,
+}
+
+/// Copied text with its formatting and pictures; `png` is the first picture, or empty.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RichText {
+    pub text: String,
+    pub html: String,
+    pub png: Bytes,
+}
+
+// Never in a log.
+impl std::fmt::Debug for RichText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RichText")
+    }
+}
+
+/// The camera the machine's apps see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct CameraFormat {
+    #[serde(rename = "w")]
+    pub width: u32,
+    #[serde(rename = "h")]
+    pub height: u32,
+    pub fps: u32,
+    /// It takes other sizes too.
+    #[serde(default)]
+    pub flexible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Display {
+    pub id: u32,
+    pub name: String,
+}
+
+/// A Mac's displays, one of which is streamed to everyone.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Displays {
+    pub selected: u32,
+    pub available: Vec<Display>,
+    /// It can add a display that matches this client's window.
+    #[serde(rename = "virtual")]
+    pub matching: Option<MatchingDisplay>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct MatchingDisplay {
+    pub on: bool,
 }
 
 /// A horizontal band of the screen, encoded as its own H.264 stream.
@@ -49,7 +143,7 @@ pub struct FileAccess {
 }
 
 /// The desktop, sent on connect and after every resize.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Hello {
     pub width: u32,
     pub height: u32,
@@ -61,6 +155,17 @@ pub struct Hello {
     pub files: Option<FileAccess>,
     /// It takes this client's microphone.
     pub microphone: bool,
+    /// It takes this client's camera.
+    pub camera: Option<CameraFormat>,
+    /// Its --framerate; 0 if it doesn't take `Command::FrameRate`.
+    pub max_frame_rate: u32,
+    /// It resizes its desktop to the client's window: desktop pixels per point.
+    pub resize: Option<f64>,
+    pub displays: Option<Displays>,
+    /// Large clipboard images go in parts.
+    pub clipboard_parts: bool,
+    /// The microphone and camera can have sockets of their own.
+    pub media_sockets: bool,
 }
 
 /// One stripe's update: a 16-byte header, then Annex B H.264.
@@ -68,6 +173,8 @@ pub struct Hello {
 pub struct VideoPacket {
     pub keyframe: bool,
     pub frame: u32,
+    /// From the change on the desktop until it was sent, in 0.1 ms.
+    pub pipeline: u32,
     pub stripe: usize,
     /// How many stripe updates make up this frame. Never 0.
     pub parts: usize,
@@ -100,6 +207,8 @@ impl ServerMessage {
             d: Option<&'a RawValue>,
             #[serde(borrow)]
             on: Option<&'a RawValue>,
+            #[serde(borrow)]
+            key: Option<&'a RawValue>,
         }
         // serde also accepts structs as positional arrays. Only objects are messages.
         if !text.trim_start().starts_with('{') {
@@ -119,7 +228,24 @@ impl ServerMessage {
                 } else {
                     stamp.parse::<u64>().ok()?.to_string()
                 };
-                Some(Self::Ping(stamp))
+                #[derive(Deserialize, Default)]
+                #[serde(rename_all = "camelCase", default)]
+                struct Raw {
+                    rtt: Option<f64>,
+                    mic_used: Option<bool>,
+                    encoder: Option<String>,
+                    quic: Option<u32>,
+                }
+                let raw: Raw = serde_json::from_str(text).unwrap_or_default();
+                Some(Self::Ping(Ping {
+                    stamp,
+                    rtt: raw.rtt.filter(|ms| *ms > 0. && ms.is_finite()),
+                    microphone_used: raw.mic_used,
+                    encoder: raw
+                        .encoder
+                        .filter(|s| s.len() <= 200 && !s.contains(char::is_control)),
+                    quic: raw.quic,
+                }))
             }
             "clip" => {
                 let text: String = serde_json::from_str(m.d?.get()).ok()?;
@@ -127,6 +253,62 @@ impl ServerMessage {
                     .then_some(Self::Clipboard(text))
             }
             "mic" => Some(Self::Microphone(serde_json::from_str(m.on?.get()).ok()?)),
+            "cam" => {
+                #[derive(Deserialize)]
+                struct Raw {
+                    on: bool,
+                    #[serde(default)]
+                    want: bool,
+                }
+                let raw: Raw = serde_json::from_str(text).ok()?;
+                Some(Self::Camera {
+                    on: raw.on,
+                    want: raw.on && raw.want,
+                })
+            }
+            "camkf" => Some(Self::CameraKeyframe),
+            kind @ ("voice" | "webcam") => {
+                let key: String = serde_json::from_str(m.key?.get()).ok()?;
+                (key.len() <= 256).then_some(Self::MediaKey {
+                    camera: kind == "webcam",
+                    key,
+                })
+            }
+            "vdisp" => {
+                #[derive(Deserialize)]
+                struct Raw {
+                    error: String,
+                }
+                let raw: Raw = serde_json::from_str(text).ok()?;
+                Some(Self::DisplayError(raw.error.chars().take(200).collect()))
+            }
+            "quic" => {
+                #[derive(Deserialize)]
+                struct Raw {
+                    port: u16,
+                    hashes: Vec<String>,
+                    addrs: Vec<String>,
+                    key: String,
+                }
+                if text.len() > 16 << 10 {
+                    return None;
+                }
+                let r: Raw = serde_json::from_str(text).ok()?;
+                Some(Self::QuicOffer(QuicOffer {
+                    port: r.port,
+                    hashes: r.hashes,
+                    addrs: r.addrs,
+                    key: r.key,
+                }))
+            }
+            "quicEpoch" => {
+                #[derive(Deserialize)]
+                struct Raw {
+                    seq: u32,
+                }
+                let raw: Raw = serde_json::from_str(text).ok()?;
+                Some(Self::QuicEpoch(raw.seq))
+            }
             "close" => Some(Self::Close),
             _ => None,
         }
@@ -141,8 +323,31 @@ impl ServerMessage {
             4 if (2..=crate::clipboard::ClipboardItem::MAX_BYTES + 1).contains(&b.len()) => {
                 Some(Self::ClipboardImage(b.slice(1..)))
             }
+            8 => RichText::parse(b).map(Self::ClipboardRich),
+            6 => Some(Self::ClearPatches(b)),
+            7 => Some(Self::Patch(b)),
             _ => None,
         }
+    }
+}
+
+impl RichText {
+    fn parse(b: Bytes) -> Option<Self> {
+        if b.len() < 9 || b.len() > crate::clipboard::ClipboardItem::MAX_BYTES {
+            return None;
+        }
+        let size = |i| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+        let html = size(1).checked_add(9)?;
+        let png = html.checked_add(size(5))?;
+        if png > b.len() {
+            return None;
+        }
+        let text = |part: &[u8]| Some(std::str::from_utf8(part).ok()?.to_owned());
+        Some(Self {
+            text: text(&b[9..html])?,
+            html: text(&b[html..png])?,
+            png: b.slice(png..),
+        })
     }
 }
 
@@ -159,6 +364,23 @@ impl Hello {
             #[serde(borrow)]
             files: Option<&'a RawValue>,
             mic: Option<bool>,
+            #[serde(borrow)]
+            camera: Option<&'a RawValue>,
+            #[serde(borrow)]
+            resize: Option<&'a RawValue>,
+            #[serde(borrow)]
+            displays: Option<&'a RawValue>,
+            max_frame_rate: Option<u32>,
+            clip_chunks: Option<bool>,
+            media_uplinks: Option<bool>,
+        }
+        #[derive(Deserialize)]
+        struct Resize {
+            scale: f64,
+        }
+        // As with files, one that isn't understood is only missing itself.
+        fn part<'a, T: Deserialize<'a>>(value: Option<&'a RawValue>) -> Option<T> {
+            serde_json::from_str(value?.get()).ok()
         }
         // A hello describes the desktop and is copied into the session and saved library.
         if text.len() > 64 << 10 {
@@ -208,6 +430,24 @@ impl Hello {
             read_only,
             files,
             microphone: r.mic.unwrap_or_default() && !read_only,
+            camera: part(r.camera).filter(|c: &CameraFormat| {
+                !read_only
+                    && (16..=4096).contains(&c.width)
+                    && (16..=4096).contains(&c.height)
+                    && (1..=240).contains(&c.fps)
+            }),
+            max_frame_rate: r.max_frame_rate.unwrap_or_default().min(1000),
+            resize: part(r.resize)
+                .map(|r: Resize| r.scale)
+                .filter(|scale| !read_only && (0.25..=8.).contains(scale)),
+            displays: part(r.displays).filter(|d: &Displays| {
+                d.available.len() <= 32
+                    && d.available
+                        .iter()
+                        .all(|d| d.name.len() <= 200 && !d.name.contains(char::is_control))
+            }),
+            clipboard_parts: r.clip_chunks.unwrap_or_default(),
+            media_sockets: r.media_uplinks.unwrap_or_default() && !read_only,
         })
     }
 }
@@ -249,6 +489,7 @@ impl VideoPacket {
         Some(Self {
             keyframe: b[1] & 1 == 1,
             frame: u32::from_be_bytes([b[2], b[3], b[4], b[5]]),
+            pipeline: u32::from_be_bytes([b[6], b[7], b[8], b[9]]),
             stripe: b[10].into(),
             parts: b[12].into(),
             y: u16_at(&b, 14),
@@ -317,6 +558,30 @@ pub enum Command {
     Microphone(bool),
     /// The most frames per second this screen can show. Servers that don't know it ignore it.
     FrameRate(u32),
+    /// All of a frame is here; `Ack` follows once it's decoded.
+    Received(u32),
+    Camera(bool),
+    /// New keys for the microphone's or camera's own socket.
+    RenewMicrophone,
+    RenewCamera,
+    /// A desktop of this size, in pixels.
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    ShowDisplay(u32),
+    /// Make, or resize, a display of this many points for this window.
+    MatchDisplay {
+        width: u32,
+        height: u32,
+        hidpi: bool,
+    },
+    LeaveMatchingDisplay,
+    /// This client shows exact patches.
+    Exact(bool),
+    ClipboardParts,
+    /// This client takes `ServerMessage::ClipboardRich`.
+    ClipboardRich,
 }
 
 impl Command {
@@ -337,6 +602,21 @@ impl Command {
             Self::Clipboard(t) => format!("c,{t}"),
             Self::Microphone(b) => format!("mi,{}", on(b)),
             Self::FrameRate(n) => format!("fr,{n}"),
+            Self::Received(f) => format!("g,{f}"),
+            Self::Camera(b) => format!("ca,{}", on(b)),
+            Self::RenewMicrophone => "vr".into(),
+            Self::RenewCamera => "cr".into(),
+            Self::Resize { width, height } => format!("sz,{width},{height}"),
+            Self::ShowDisplay(id) => format!("ds,{id}"),
+            Self::MatchDisplay {
+                width,
+                height,
+                hidpi,
+            } => format!("vd,1,{width},{height},{}", on(hidpi)),
+            Self::LeaveMatchingDisplay => "vd,0".into(),
+            Self::Exact(b) => format!("px,{}", on(b)),
+            Self::ClipboardParts => "cc".into(),
+            Self::ClipboardRich => "rc".into(),
         }
     }
 }
@@ -344,6 +624,14 @@ impl Command {
 /// First byte of binary messages to the server.
 pub const CLIPBOARD_IMAGE: u8 = 0x11;
 pub const MICROPHONE: u8 = 0x12;
+pub const CAMERA: u8 = 0x14;
+/// Intermediate parts of a clipboard message, from the server and to it.
+pub const CLIPBOARD_PART: u8 = 0x05;
+pub const CLIPBOARD_PART_UP: u8 = 0x15;
+/// The payload bytes of every part but the last.
+pub const PART_BYTES: usize = 64 << 10;
+/// A microphone or camera message on the main socket, with a u32 timestamp in front.
+pub const TIMED_MEDIA: u8 = 0x16;
 
 #[cfg(test)]
 mod tests {
@@ -440,7 +728,7 @@ mod tests {
                 "18446744073709551615",
             ),
             (
-                r#"{"t":"ping","s":9007199254740993,"rtt":1,"quic":null}"#,
+                r#"{"t":"ping","s":9007199254740993,"rtt":0,"quic":null}"#,
                 "9007199254740993",
             ),
             (r#"{"t":"ping","s":"00ff00ff00ff00ff"}"#, "00ff00ff00ff00ff"),
@@ -448,7 +736,10 @@ mod tests {
         ] {
             assert_eq!(
                 ServerMessage::parse_text(sent),
-                Some(ServerMessage::Ping(text.into()))
+                Some(ServerMessage::Ping(Ping {
+                    stamp: text.into(),
+                    ..Ping::default()
+                }))
             );
         }
         assert_eq!(
@@ -576,6 +867,7 @@ mod tests {
                 ServerMessage::parse_binary(data),
                 Some(ServerMessage::Video(VideoPacket {
                     keyframe: true,
+                    pipeline: 123,
                     frame: 0xfeed_beef,
                     stripe: 2,
                     parts: 3,

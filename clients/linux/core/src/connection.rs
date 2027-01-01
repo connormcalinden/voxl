@@ -1,10 +1,12 @@
 //! One machine's connection. Mirrors VoxlKit/MachineConnection.swift, without the decoder:
 //! video packets go to the sink, and the app's decoder acknowledges frames through the handle.
 
+use crate::clipboard::ClipboardItem;
 use crate::library::Machine;
 use crate::pacer::PreviewPacer;
 use crate::protocol::{
-    CLIPBOARD_IMAGE, Command, CursorImage, Hello, MICROPHONE, ServerMessage, VideoPacket,
+    CLIPBOARD_IMAGE, CLIPBOARD_PART, CLIPBOARD_PART_UP, Command, CursorImage, Hello, MICROPHONE,
+    PART_BYTES, Ping, RichText, ServerMessage, VideoPacket,
 };
 use crate::stream::VideoStream;
 use crate::{probe, trust};
@@ -13,6 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
@@ -64,8 +67,21 @@ pub enum Event {
     Cursor(CursorImage),
     ClipboardText(String),
     ClipboardImage(Bytes),
+    ClipboardRich(RichText),
     /// This client has the machine's microphone, or lost it.
     Microphone(bool),
+    Camera {
+        on: bool,
+        want: bool,
+    },
+    CameraKeyframe,
+    MediaKey {
+        camera: bool,
+        key: String,
+    },
+    DisplayError(String),
+    /// Twice a second; its pong is already sent.
+    Ping(Ping),
 }
 
 /// Called on the connection's task, in the order things happened. Must not block.
@@ -78,6 +94,8 @@ pub trait Sink: Send + Sync + 'static {
     fn video(&self, stream: u64, packet: VideoPacket);
     /// An Opus packet. Sent for connected machines, also hidden ones.
     fn audio(&self, packet: Bytes);
+    /// Exact pixels, or blocks of them to take back, in order with the video.
+    fn exact(&self, _stream: u64, _message: ServerMessage) {}
 }
 
 /// A cheap handle; the connection ends with `stop` or when the last handle is dropped.
@@ -105,7 +123,11 @@ struct Queue {
     tx: mpsc::Sender<(Message, OwnedSemaphorePermit)>,
     bytes: Arc<Semaphore>,
     overflow: Arc<Notify>,
+    /// The server takes clipboard images in parts.
+    parts: AtomicBool,
 }
+
+const QUEUE_BYTES: usize = 64 << 20;
 
 impl Queue {
     fn send(&self, message: Message) {
@@ -138,6 +160,29 @@ impl Outbox {
         frame.push(tag);
         frame.extend_from_slice(&data);
         queue.send(Message::binary(frame));
+    }
+
+    /// In parts where the server takes them, so that input gets through in between.
+    fn clipboard_image(&self, png: &[u8]) {
+        let Some(queue) = self.0.lock().clone() else {
+            return;
+        };
+        let size = if queue.parts.load(Ordering::Relaxed) {
+            PART_BYTES
+        } else {
+            usize::MAX
+        };
+        let mut parts = png.chunks(size).peekable();
+        while let Some(part) = parts.next() {
+            let mut frame = Vec::with_capacity(part.len() + 1);
+            frame.push(if parts.peek().is_some() {
+                CLIPBOARD_PART_UP
+            } else {
+                CLIPBOARD_IMAGE
+            });
+            frame.extend_from_slice(part);
+            queue.send(Message::binary(frame));
+        }
     }
 }
 
@@ -225,12 +270,28 @@ impl Connection {
     }
 
     pub fn send_clipboard_image(&self, png: Bytes) {
-        self.open.binary(CLIPBOARD_IMAGE, png);
+        self.open.clipboard_image(&png);
     }
 
     /// 20 ms of sound: one mono Opus packet.
     pub fn send_microphone(&self, packet: Bytes) {
         self.open.binary(MICROPHONE, packet);
+    }
+
+    /// A whole binary message, type byte included.
+    pub fn send_binary(&self, message: Bytes) {
+        if let Some(queue) = self.open.0.lock().clone() {
+            queue.send(Message::binary(message));
+        }
+    }
+
+    /// Bytes given to this connection that it hasn't passed on to the network yet.
+    pub fn queued(&self) -> usize {
+        self.open
+            .0
+            .lock()
+            .as_ref()
+            .map_or(0, |q| QUEUE_BYTES - q.bytes.available_permits())
     }
 }
 
@@ -412,8 +473,9 @@ impl Worker {
         let overflow = Arc::new(Notify::new());
         let queue = Arc::new(Queue {
             tx,
-            bytes: Arc::new(Semaphore::new(64 << 20)),
+            bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
             overflow: overflow.clone(),
+            parts: AtomicBool::default(),
         });
         queue.send(Message::text(Command::Video(self.video).text()));
         {
@@ -436,6 +498,8 @@ impl Worker {
         tokio::pin!(write);
         let overflowed = overflow.notified();
         tokio::pin!(overflowed);
+        // The clipboard message that is coming in parts, without a type byte.
+        let mut clipboard = Vec::new();
         loop {
             if !matches!(self.stopped.has_changed(), Ok(false)) {
                 return Err(Interrupt::Stop);
@@ -456,7 +520,25 @@ impl Worker {
                 next = reader.next() => {
                     let parsed = match next {
                         Some(Ok(Message::Text(text))) => ServerMessage::parse_text(&text),
-                        Some(Ok(Message::Binary(data))) => ServerMessage::parse_binary(data),
+                        Some(Ok(Message::Binary(data))) => match data.first() {
+                            Some(&CLIPBOARD_PART) => {
+                                if data.len() != PART_BYTES + 1
+                                    || clipboard.len() + data.len() > ClipboardItem::MAX_BYTES
+                                {
+                                    return Ok(());
+                                }
+                                clipboard.extend_from_slice(&data[1..]);
+                                self.open.command(Command::ClipboardParts);
+                                None
+                            }
+                            Some(&kind @ (4 | 8)) if !clipboard.is_empty() => {
+                                let mut whole = vec![kind];
+                                whole.append(&mut clipboard);
+                                whole.extend_from_slice(&data[1..]);
+                                ServerMessage::parse_binary(whole.into())
+                            }
+                            _ => ServerMessage::parse_binary(data),
+                        },
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
                         _ => continue, // tungstenite handles WebSocket ping/pong.
                     };
@@ -523,6 +605,14 @@ impl Worker {
                 if let Some(os) = &hello.os {
                     self.mac = os == "macos";
                 }
+                if hello.clipboard_parts
+                    && let Some(queue) = &*self.open.0.lock()
+                    && !queue.parts.swap(true, Ordering::Relaxed)
+                {
+                    // Hosts that send parts know this one too.
+                    queue.send(Message::text(Command::ClipboardRich.text()));
+                    queue.send(Message::text(Command::ClipboardParts.text()));
+                }
                 self.hello = Some(hello.clone());
                 self.sink.event(Event::Hello(hello));
                 self.end_preview();
@@ -530,7 +620,10 @@ impl Worker {
                 self.set(ConnectionState::Connected);
                 self.start_preview();
             }
-            ServerMessage::Ping(stamp) => self.open.command(Command::Pong(stamp)),
+            ServerMessage::Ping(ping) => {
+                self.open.command(Command::Pong(ping.stamp.clone()));
+                self.sink.event(Event::Ping(ping));
+            }
             ServerMessage::Video(packet) => {
                 if let Some(id) = self.stream
                     && (self.video || self.preview.is_some())
@@ -558,7 +651,20 @@ impl Worker {
             ServerMessage::Audio(packet) => self.sink.audio(packet),
             ServerMessage::Clipboard(text) => self.sink.event(Event::ClipboardText(text)),
             ServerMessage::ClipboardImage(png) => self.sink.event(Event::ClipboardImage(png)),
+            ServerMessage::ClipboardRich(rich) => self.sink.event(Event::ClipboardRich(rich)),
             ServerMessage::Microphone(on) => self.sink.event(Event::Microphone(on)),
+            ServerMessage::Camera { on, want } => self.sink.event(Event::Camera { on, want }),
+            ServerMessage::CameraKeyframe => self.sink.event(Event::CameraKeyframe),
+            ServerMessage::MediaKey { camera, key } => {
+                self.sink.event(Event::MediaKey { camera, key })
+            }
+            ServerMessage::DisplayError(why) => self.sink.event(Event::DisplayError(why)),
+            message @ (ServerMessage::Patch(_) | ServerMessage::ClearPatches(_)) => {
+                if let Some(id) = self.stream {
+                    self.sink.exact(id, message);
+                }
+            }
+            ServerMessage::QuicOffer(_) | ServerMessage::QuicEpoch(_) => {}
             ServerMessage::Close => return false,
         }
         true
@@ -613,6 +719,7 @@ fn asynchronous_senders_do_not_follow_a_reconnect() {
                 tx,
                 bytes,
                 overflow,
+                parts: AtomicBool::default(),
             }),
             rx,
         )

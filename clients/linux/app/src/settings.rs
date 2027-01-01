@@ -2,9 +2,9 @@
 
 use gtk::{gio, glib};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -21,6 +21,26 @@ pub fn directory() -> PathBuf {
 struct Settings {
     tray: bool,
     sharpening: BTreeSet<Uuid>,
+    #[serde(flatten)]
+    session: SessionSettings,
+}
+
+/// What the session settings window changes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SessionSettings {
+    /// PipeWire node names; None for the system's default.
+    pub microphone: Option<String>,
+    pub camera: Option<String>,
+    /// Lines: 480, 720 or 1080; 0 for 720.
+    pub camera_height: u32,
+    pub show_stats: bool,
+    /// Keep video and sound off UDP.
+    pub direct_off: bool,
+    /// By machine: frames per second, if not the screen's own.
+    pub frame_rate: BTreeMap<Uuid, u32>,
+    /// By machine: percent of this window's size, if not what the machine prefers.
+    pub scale: BTreeMap<Uuid, u32>,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> =
@@ -72,6 +92,7 @@ impl Settings {
                 .flatten()
                 .filter_map(|id| id.as_str()?.parse().ok())
                 .collect(),
+            session: serde_json::from_value(json).unwrap_or_default(),
         }
     }
 
@@ -117,8 +138,24 @@ pub fn set_tray(on: bool) {
     Settings::update(|settings| std::mem::replace(&mut settings.tray, on) != on);
 }
 
+pub fn session() -> SessionSettings {
+    SETTINGS.lock().session.clone()
+}
+
+pub fn change_session(change: impl FnOnce(&mut SessionSettings)) {
+    Settings::update(|settings| {
+        let before = settings.session.clone();
+        change(&mut settings.session);
+        settings.session != before
+    });
+}
+
 pub fn forget(machine: Uuid) {
     set_sharpening(machine, false);
+    change_session(|s| {
+        s.frame_rate.remove(&machine);
+        s.scale.remove(&machine);
+    });
 }
 
 #[cfg(test)]

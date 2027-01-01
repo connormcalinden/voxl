@@ -3,8 +3,10 @@
 
 use crate::audio::Player;
 use crate::clipboard::ClipboardBridge;
+use crate::display::DisplayControl;
 use crate::input::Input;
 use crate::notify::Notifier;
+use crate::stats::Stats;
 use crate::transfers::Transfers;
 use crate::video::{decoder::Decoder, view::StreamView};
 use gtk::glib;
@@ -35,6 +37,9 @@ pub enum SessionChange {
     Status,
     Platform(String),
     MicrophoneLost(MicrophoneLoss),
+    /// A camera, media key, ping or display error event: `AppModel` and the settings window
+    /// hand it to whoever it's for.
+    Server(Event),
     /// The password has to be read again, then `connect` called.
     NeedsPassword,
 }
@@ -49,12 +54,18 @@ impl Update {
     fn clipboard(&self) -> bool {
         matches!(
             self,
-            Self::Event(Event::ClipboardText(_) | Event::ClipboardImage(_))
+            Self::Event(
+                Event::ClipboardText(_) | Event::ClipboardImage(_) | Event::ClipboardRich(_)
+            )
         )
     }
 
     fn cursor(&self) -> bool {
         matches!(self, Self::Event(Event::Cursor(_)))
+    }
+
+    fn ping(&self) -> bool {
+        matches!(self, Self::Event(Event::Ping(_)))
     }
 }
 
@@ -75,6 +86,8 @@ impl Pending {
             self.0.retain(|u| !u.clipboard());
         } else if update.cursor() {
             self.0.retain(|u| !u.cursor());
+        } else if update.ping() {
+            self.0.retain(|u| !u.ping());
         }
         // A hello has two variable length strings in addition to its layout.
         let too_large = matches!(&update, Update::Event(Event::Hello(h))
@@ -84,11 +97,12 @@ impl Pending {
         // to the control events. Neither can displace an accepted transition.
         let full = !update.cursor()
             && !update.clipboard()
+            && !update.ping()
             && self.0.len() >= Self::LIMIT
             && self
                 .0
                 .iter()
-                .filter(|u| !u.cursor() && !u.clipboard())
+                .filter(|u| !u.cursor() && !u.clipboard() && !u.ping())
                 .count()
                 >= Self::LIMIT;
         if full || too_large {
@@ -104,6 +118,7 @@ impl Pending {
 struct AppSink {
     decoder: Decoder,
     player: Player,
+    stats: Arc<Stats>,
     pending: Arc<Mutex<Pending>>,
     wake: async_channel::Sender<()>,
     connection: OnceLock<Connection>,
@@ -124,6 +139,7 @@ impl Sink for AppSink {
     fn event(&self, event: Event) {
         match &event {
             Event::State(state) if *state != ConnectionState::Connected => {
+                self.stats.state(state);
                 self.player.set_audible(false)
             }
             Event::ClipboardText(s)
@@ -132,6 +148,8 @@ impl Sink for AppSink {
                 return;
             }
             Event::ClipboardImage(png) if !ClipboardItem::Png(png.clone()).is_valid() => return,
+            Event::Ping(ping) => self.stats.ping(ping),
+            Event::State(state) => self.stats.state(state),
             _ => {}
         }
         self.queue(Update::Event(event));
@@ -145,6 +163,7 @@ impl Sink for AppSink {
         self.decoder.end(stream);
     }
     fn video(&self, stream: u64, packet: VideoPacket) {
+        self.stats.arrived(&packet);
         self.decoder.decode(stream, packet);
     }
     fn audio(&self, packet: bytes::Bytes) {
@@ -159,6 +178,8 @@ pub struct Session {
     pub transfers: Rc<Transfers>,
     pub input: Input,
     pub clipboard: ClipboardBridge,
+    pub display: DisplayControl,
+    pub stats: Arc<Stats>,
     player: RefCell<Player>,
     machine: RefCell<Machine>,
     state: RefCell<ConnectionState>,
@@ -171,6 +192,8 @@ pub struct Session {
     visible: Cell<bool>,
     /// What this connection was told last; 0 for nothing.
     frame_rate: Cell<u32>,
+    /// What the screen it's on can show; 0 until known.
+    pub screen_rate: Cell<u32>,
     previewed: Cell<bool>,
     generation: Cell<u64>,
 }
@@ -184,6 +207,8 @@ impl Session {
             transfers: Transfers::new(),
             input: Input::default(),
             clipboard: ClipboardBridge::default(),
+            display: DisplayControl::default(),
+            stats: Arc::default(),
             player: RefCell::new(Player::new()),
             machine: RefCell::new(machine),
             state: RefCell::new(ConnectionState::Connecting),
@@ -194,6 +219,7 @@ impl Session {
             was_live: Cell::default(),
             visible: Cell::default(),
             frame_rate: Cell::default(),
+            screen_rate: Cell::default(),
             previewed: Cell::default(),
             generation: Cell::default(),
         });
@@ -217,6 +243,7 @@ impl Session {
         });
         session.input.attach(&session);
         session.clipboard.attach(&session);
+        session.display.attach(&session);
         session
     }
 
@@ -258,6 +285,14 @@ impl Session {
     pub fn takes_microphone(&self) -> bool {
         self.connected() && self.hello.borrow().as_ref().is_some_and(|h| h.microphone)
     }
+    pub fn takes_camera(&self) -> bool {
+        self.connected()
+            && self
+                .hello
+                .borrow()
+                .as_ref()
+                .is_some_and(|h| h.camera.is_some())
+    }
     pub fn is_started(&self) -> bool {
         self.connection.borrow().is_some()
     }
@@ -276,7 +311,7 @@ impl Session {
             && self.hello.borrow().as_ref().is_some_and(|h| !h.read_only)
     }
     /// Asks for as many frames as the screen the picture is on can show.
-    fn request_frame_rate(&self) {
+    pub fn request_frame_rate(&self) {
         use gtk::prelude::*;
         let widget = self.view.widget();
         let Some(surface) = widget.native().and_then(|n| n.surface()) else {
@@ -286,7 +321,13 @@ impl Session {
             return;
         };
         // In thousandths of a hertz, 0 if unknown. 59.94 is a 60.
-        let rate = (monitor.refresh_rate().max(0) as u32).div_ceil(1000);
+        let screen = (monitor.refresh_rate().max(0) as u32).div_ceil(1000);
+        self.screen_rate.set(screen);
+        let rate = crate::settings::session()
+            .frame_rate
+            .get(&self.id)
+            .copied()
+            .unwrap_or(screen);
         if rate > 0 && self.visible.get() && self.frame_rate.replace(rate) != rate {
             self.send(Command::FrameRate(rate));
         }
@@ -325,6 +366,7 @@ impl Session {
         let sink = Arc::new(AppSink {
             decoder: decoder.clone(),
             player: self.player.borrow().clone(),
+            stats: self.stats.clone(),
             pending: pending.clone(),
             wake,
             connection: OnceLock::new(),
@@ -455,6 +497,7 @@ impl Session {
             self.readiness.borrow_mut().disconnected();
             self.input.release_all();
             self.clipboard.reset();
+            self.display.disconnected();
             self.changed
                 .emit(&SessionChange::MicrophoneLost(MicrophoneLoss::Disconnected));
         }
@@ -483,6 +526,8 @@ impl Session {
                 self.send(Command::Audio(self.visible.get()));
                 self.view.set_desktop(hello.width, hello.height);
                 self.transfers.connected(&hello);
+                self.stats.hello(&hello);
+                self.display.hello(&hello);
                 let (os, mic) = (hello.os.clone(), hello.microphone);
                 *self.hello.borrow_mut() = Some(hello);
                 if !mic {
@@ -498,6 +543,19 @@ impl Session {
             Update::Event(Event::Cursor(image)) => self.view.set_cursor(&image),
             Update::Event(Event::ClipboardText(text)) => self.clipboard.receive_text(text),
             Update::Event(Event::ClipboardImage(png)) => self.clipboard.receive_image(png),
+            Update::Event(Event::ClipboardRich(rich)) => self.clipboard.receive_rich(rich),
+            Update::Event(
+                event @ (Event::Camera { .. }
+                | Event::CameraKeyframe
+                | Event::MediaKey { .. }
+                | Event::Ping(_)
+                | Event::DisplayError(_)),
+            ) => {
+                if let Event::DisplayError(why) = &event {
+                    self.display.failed(why);
+                }
+                self.changed.emit(&SessionChange::Server(event));
+            }
             Update::Event(Event::Microphone(on)) => {
                 if !on {
                     self.changed
@@ -542,6 +600,7 @@ mod tests {
             read_only: false,
             files: None,
             microphone: true,
+            ..Hello::default()
         };
         s.set_visible(true);
         s.handle(Update::Event(Event::Hello(hello.clone())));

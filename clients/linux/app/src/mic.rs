@@ -12,7 +12,8 @@ use gtk::{gio, glib};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use uuid::Uuid;
-use voxl_client_core::{connection::Connection, protocol::Command};
+use voxl_client_core::connection::{Connection, Event};
+use voxl_client_core::protocol::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicrophoneChange {
@@ -213,6 +214,9 @@ impl Microphone {
             self.changed.emit(&MicrophoneChange::PendingChanged);
         }
     }
+
+    /// Keys for a socket of its own, and pings that say whether an app there listens.
+    pub fn server(&self, _session: &Rc<Session>, _event: &Event) {}
 
     /// Does nothing for a machine that doesn't have it.
     pub fn lost(&self, session: &Rc<Session>, loss: MicrophoneLoss) {

@@ -1,7 +1,9 @@
 //! voxl for Linux. `voxl-client-core` has everything without a user interface.
 
 mod audio;
+mod camera;
 mod clipboard;
+mod display;
 mod drop;
 mod input;
 mod mic;
@@ -10,6 +12,7 @@ mod notify;
 mod secrets;
 mod session;
 mod settings;
+mod stats;
 mod transfers;
 mod tray;
 mod ui;

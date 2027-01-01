@@ -122,6 +122,7 @@ fn missing_reference_and_bad_keyframe_recover_on_next_idr() {
     decoder.decode(
         7,
         VideoPacket {
+            pipeline: 0,
             frame: 3,
             payload: Bytes::new(),
             ..packets[0].clone()
@@ -130,6 +131,7 @@ fn missing_reference_and_bad_keyframe_recover_on_next_idr() {
     decoder.decode(
         7,
         VideoPacket {
+            pipeline: 0,
             frame: 4,
             ..packets[0].clone()
         },
@@ -175,6 +177,7 @@ fn bounded_even_if_the_first_frame_never_finishes() {
         decoder.decode(
             7,
             VideoPacket {
+                pipeline: 0,
                 frame: id,
                 ..packet.clone()
             },
@@ -354,6 +357,7 @@ fn decoded_desktop() {
         .output().expect("ffmpeg");
     assert!(output.status.success());
     let packet = VideoPacket {
+        pipeline: 0,
         keyframe: true,
         frame: 1,
         stripe: 0,
@@ -383,6 +387,7 @@ fn decoded_desktop() {
                 decoder.decode(
                     7,
                     VideoPacket {
+                        pipeline: 0,
                         frame: 2,
                         ..packet.clone()
                     },
