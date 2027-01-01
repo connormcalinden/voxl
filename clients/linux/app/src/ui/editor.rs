@@ -14,6 +14,7 @@ use voxl_client_core::secrets::SecretError;
 
 struct Editor {
     model: Rc<AppModel>,
+    original: Option<Machine>,
     form: RefCell<MachineForm>,
     dialog: glib::WeakRef<adw::Dialog>,
     fields: adw::PreferencesGroup,
@@ -106,6 +107,7 @@ pub fn present(model: &Rc<AppModel>, parent: &gtk::Widget, machine: Option<Machi
         .build();
     let editor = Rc::new(Editor {
         model: model.clone(),
+        original: machine.clone(),
         form: RefCell::new(MachineForm::new(machine)),
         dialog: dialog.downgrade(),
         fields,
@@ -276,7 +278,24 @@ impl Editor {
         });
     }
 
-    fn save(self: &Rc<Self>, (machine, password): Save) {
+    fn save(self: &Rc<Self>, (mut machine, password): Save) {
+        // Another window may have removed or edited this machine while the sheet
+        // was open. A new hello, on the other hand, only refreshes its platform.
+        if let Some(original) = &self.original {
+            let current = self.model.machine(machine.id);
+            if !current.as_ref().is_some_and(|m| {
+                m.name == original.name
+                    && m.url == original.url
+                    && m.certificate == original.certificate
+            }) {
+                self.form.borrow_mut().saved(Err(SecretError(
+                    "This machine was changed or removed in another window. Close this editor and check the machine list.".into(),
+                )));
+                self.refresh();
+                return;
+            }
+            machine.os = current.and_then(|m| m.os);
+        }
         // Once the wallet is writing, a dismissal can no longer undo the change.
         if let Some(dialog) = self.dialog.upgrade() {
             dialog.set_focus(gtk::Widget::NONE);
@@ -375,4 +394,58 @@ fn fingerprint(prints: &gtk::Box, title: &str, value: &str) {
         .build();
     prints.append(&heading);
     prints.append(&text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use voxl_client_core::library::{Library, MachineStore};
+    use voxl_client_core::secrets::MemorySecrets;
+
+    fn until(condition: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < end, "timed out");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    #[ignore = "run only under ./test-desktop.sh"]
+    fn editing_cannot_restore_a_machine_removed_in_another_window() {
+        let root = std::env::var("VOXL_TEST_ROOT").expect("private desktop");
+        assert_eq!(std::env::var("HOME").as_deref(), Ok(root.as_str()));
+        adw::init().unwrap();
+        let store = MachineStore::new(std::path::Path::new(&root).join("editor"));
+        let id = Uuid::new_v4();
+        let mut library = Library::default();
+        library.machines.push(Machine {
+            id,
+            name: "Test".into(),
+            url: "http://127.0.0.1:1".parse().unwrap(),
+            certificate: None,
+            os: None,
+        });
+        store.save(&library).unwrap();
+        let model = AppModel::new(store, Arc::new(MemorySecrets::default()));
+        let window = adw::Window::new();
+        window.present();
+        present(&model, window.upcast_ref(), model.machine(id));
+        let dialog = window.visible_dialog().unwrap();
+        let submit = dialog
+            .default_widget()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        until(|| submit.is_sensitive());
+        model.remove(id, |result| result.unwrap());
+        until(|| model.machine(id).is_none());
+        submit.emit_clicked();
+        until(|| submit.is_sensitive() || model.machine(id).is_some());
+        assert!(model.machine(id).is_none());
+        assert_eq!(window.visible_dialog(), Some(dialog));
+        window.destroy();
+    }
 }
