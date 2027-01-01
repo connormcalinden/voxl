@@ -1,6 +1,8 @@
 //! A machine's picture, or what's wrong with it. Mirrors Views/{MachineView,StateView}.swift.
 
 mod state;
+#[cfg(test)]
+mod tests;
 
 use crate::model::{AppModel, ModelChange};
 use crate::session::Session;
@@ -102,29 +104,25 @@ fn empty(model: &Rc<AppModel>) -> adw::StatusPage {
 /// Each window owns a slot. If the new window updates first, move the entire page
 /// out of the old slot, including the drop target and any password being typed.
 pub fn machine(model: &Rc<AppModel>, session: &Rc<Session>) -> gtk::Widget {
-    const SLOT: &str = "voxl-machine-slot";
-    let slot = gtk::Box::builder()
-        .css_classes([SLOT])
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    let old = std::iter::successors(session.view.widget().parent(), WidgetExt::parent)
-        .find(|w| w.has_css_class(SLOT))
-        .and_downcast::<gtk::Box>();
-    if let Some(old) = old
-        && let Some(page) = old.first_child()
-    {
+    const PAGE: &str = "voxl-machine";
+    let slot = gtk::Box::builder().hexpand(true).vexpand(true).build();
+    // GTK can still be holding the unparented page after its slot is gone.
+    let page = std::iter::successors(session.view.widget().parent(), WidgetExt::parent)
+        .find(|w| w.has_css_class(PAGE))
+        .unwrap_or_else(|| {
+            let page = gtk::Overlay::builder()
+                .css_classes([PAGE])
+                .child(&crate::drop::host(session))
+                .hexpand(true)
+                .vexpand(true)
+                .build();
+            state::attach(&page, model, session);
+            page.add_overlay(&super::notices::overlay(model, session));
+            page.upcast()
+        });
+    if let Some(old) = page.parent().and_downcast::<gtk::Box>() {
         old.remove(&page);
-        slot.append(&page);
-    } else {
-        let page = gtk::Overlay::builder()
-            .child(&crate::drop::host(session))
-            .hexpand(true)
-            .vexpand(true)
-            .build();
-        state::attach(&page, model, session);
-        page.add_overlay(&super::notices::overlay(model, session));
-        slot.append(&page);
     }
+    slot.append(&page);
     slot.upcast()
 }
