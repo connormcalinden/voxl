@@ -4,6 +4,7 @@ use crate::mic::Microphone;
 use crate::notify::Notifier;
 use crate::session::{Session, SessionChange};
 use gtk::{gio, glib};
+use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -29,7 +30,7 @@ pub struct AppModel {
     pub microphone: Rc<Microphone>,
     pub secrets: Arc<dyn SecretStore>,
     runtime: tokio::runtime::Runtime,
-    store: MachineStore,
+    saves: Arc<Saves>,
     edits: tokio::sync::Mutex<()>,
     changing: Cell<Option<Uuid>>,
     dirty: Cell<bool>,
@@ -37,6 +38,33 @@ pub struct AppModel {
     sessions: RefCell<HashMap<Uuid, Rc<Session>>>,
     showing_all: Cell<bool>,
     showing_files: Cell<bool>,
+}
+
+/// Tab selection and order can change faster than a disk can sync two files.
+/// Only the worker takes the disk lock, except for the final flush at quit.
+struct Saves {
+    store: MachineStore,
+    pending: Mutex<Option<Library>>,
+    disk: Mutex<()>,
+}
+
+impl Saves {
+    fn queue(self: &Arc<Self>, library: Library, rt: &tokio::runtime::Handle) {
+        if self.pending.lock().replace(library).is_none() {
+            let saves = self.clone();
+            rt.spawn_blocking(move || saves.flush());
+        }
+    }
+
+    fn flush(&self) {
+        let _disk = self.disk.lock();
+        let snapshot = self.pending.lock().take();
+        if let Some(library) = snapshot
+            && let Err(e) = self.store.save(&library)
+        {
+            log::error!("couldn't save the machine list: {e}");
+        }
+    }
 }
 
 async fn wallet<T: Send + 'static>(
@@ -112,7 +140,11 @@ impl AppModel {
                 .enable_all()
                 .build()
                 .expect("tokio runtime"),
-            store,
+            saves: Arc::new(Saves {
+                store,
+                pending: Mutex::default(),
+                disk: Mutex::default(),
+            }),
             edits: tokio::sync::Mutex::new(()),
             changing: Cell::default(),
             dirty: Cell::default(),
@@ -301,10 +333,15 @@ impl AppModel {
             let mut next = model.library.borrow().clone();
             apply(&mut next);
             model.changing.set(Some(id));
-            let (store, secrets, secret) =
-                (model.store.clone(), model.secrets.clone(), password.clone());
-            let result =
-                wallet(move || persist(&store, &*secrets, &next, id, secret.as_deref())).await;
+            let (saves, secrets, secret) =
+                (model.saves.clone(), model.secrets.clone(), password.clone());
+            let result = wallet(move || {
+                // A delayed tab save must never put yesterday's address back
+                // after we have changed the password.
+                saves.flush();
+                persist(&saves.store, &*secrets, &next, id, secret.as_deref())
+            })
+            .await;
             model.changing.set(None);
             if result.is_ok() {
                 apply(&mut model.library.borrow_mut());
@@ -425,10 +462,15 @@ impl AppModel {
     fn write(&self) {
         if self.changing.get().is_some() {
             self.dirty.set(true);
-        } else if let Err(e) = self.store.save(&self.library.borrow()) {
-            log::error!("couldn't save the machine list: {e}");
+        } else {
+            self.saves
+                .queue(self.library.borrow().clone(), self.runtime());
         }
         self.changed.emit(&ModelChange::Library);
+    }
+
+    pub fn finish_saving(&self) {
+        self.saves.flush();
     }
 }
 
@@ -437,6 +479,30 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use voxl_client_core::connection::ConnectionState;
+
+    #[test]
+    fn quick_tab_changes_save_the_last_selection_before_quit() {
+        let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let saves = Arc::new(Saves {
+            store: MachineStore::new(path.clone()),
+            pending: Mutex::default(),
+            disk: Mutex::default(),
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut library = Library::default();
+        // Simulate a slow disk while the UI changes its mind.
+        let disk = saves.disk.lock();
+        for _ in 0..100 {
+            library.selected = Some(Uuid::new_v4());
+            saves.queue(library.clone(), rt.handle());
+        }
+        drop(disk);
+        saves.flush();
+        assert_eq!(saves.store.load(), library);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn failed_disk_write_restores_password_for_edits_additions_and_removals() {

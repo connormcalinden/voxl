@@ -284,6 +284,7 @@ impl Windows {
         for window in self.all() {
             window.win.destroy();
         }
+        self.model.finish_saving();
     }
 }
 
