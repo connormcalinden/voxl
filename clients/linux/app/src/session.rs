@@ -8,11 +8,14 @@ use crate::notify::Notifier;
 use crate::transfers::Transfers;
 use crate::video::{decoder::Decoder, view::StreamView};
 use gtk::glib;
+use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
+use voxl_client_core::clipboard::ClipboardItem;
 use voxl_client_core::connection::{Connection, ConnectionState, Event, Sink};
 use voxl_client_core::library::Machine;
 use voxl_client_core::protocol::{Command, FileAccess, Hello, VideoPacket};
@@ -39,23 +42,100 @@ pub enum SessionChange {
 enum Update {
     Event(Event),
     Began(u64),
+    Overflow,
+}
+
+impl Update {
+    fn clipboard(&self) -> bool {
+        matches!(
+            self,
+            Self::Event(Event::ClipboardText(_) | Event::ClipboardImage(_))
+        )
+    }
+
+    fn cursor(&self) -> bool {
+        matches!(self, Self::Event(Event::Cursor(_)))
+    }
+}
+
+/// A slow GTK frame must not let the socket queue up screenshots. Reinsert
+/// replaceable events at the tail, on the correct side of any state changes.
+#[derive(Default)]
+struct Pending(VecDeque<Update>);
+
+impl Pending {
+    const LIMIT: usize = 64;
+
+    /// False once, when the producer must disconnect.
+    fn push(&mut self, update: Update) -> bool {
+        if matches!(self.0.back(), Some(Update::Overflow)) {
+            return true;
+        }
+        if update.clipboard() {
+            self.0.retain(|u| !u.clipboard());
+        } else if update.cursor() {
+            self.0.retain(|u| !u.cursor());
+        }
+        // A hello has two variable length strings in addition to its layout.
+        let too_large = matches!(&update, Update::Event(Event::Hello(h))
+            if h.os.as_ref().is_some_and(|s| s.len() > 256)
+                || h.files.as_ref().is_some_and(|f| f.folder.len() > 65536));
+        if self.0.len() >= Self::LIMIT {
+            // Prefer a state transition even when both replaceable slots are busy.
+            if update.cursor() || update.clipboard() {
+                return true;
+            }
+            self.0.retain(|u| !u.clipboard() && !u.cursor());
+        }
+        if self.0.len() >= Self::LIMIT || too_large {
+            self.0.push_back(Update::Overflow);
+            return false;
+        }
+        self.0.push_back(update);
+        true
+    }
 }
 
 /// From the connection's task: video straight to the decoder, the rest to the main thread.
 struct AppSink {
     decoder: Decoder,
     player: Player,
-    updates: async_channel::Sender<Update>,
+    pending: Arc<Mutex<Pending>>,
+    wake: async_channel::Sender<()>,
+    connection: OnceLock<Connection>,
+}
+
+impl AppSink {
+    fn queue(&self, update: Update) {
+        if !self.pending.lock().push(update)
+            && let Some(connection) = self.connection.get()
+        {
+            connection.stop();
+        }
+        let _ = self.wake.try_send(());
+    }
 }
 
 impl Sink for AppSink {
     fn event(&self, event: Event) {
-        let _ = self.updates.try_send(Update::Event(event));
+        match &event {
+            Event::State(state) if *state != ConnectionState::Connected => {
+                self.player.set_audible(false)
+            }
+            Event::ClipboardText(s)
+                if s.is_empty() || s.len() > ClipboardItem::MAX_BYTES || s.contains('\0') =>
+            {
+                return;
+            }
+            Event::ClipboardImage(png) if !ClipboardItem::Png(png.clone()).is_valid() => return,
+            _ => {}
+        }
+        self.queue(Update::Event(event));
     }
     fn stream_began(&self, stream: VideoStream) {
         let id = stream.id;
         self.decoder.begin(stream);
-        let _ = self.updates.try_send(Update::Began(id));
+        self.queue(Update::Began(id));
     }
     fn stream_ended(&self, stream: u64) {
         self.decoder.end(stream);
@@ -75,7 +155,7 @@ pub struct Session {
     pub transfers: Rc<Transfers>,
     pub input: Input,
     pub clipboard: ClipboardBridge,
-    player: Player,
+    player: RefCell<Player>,
     machine: RefCell<Machine>,
     state: RefCell<ConnectionState>,
     readiness: RefCell<StreamReadiness>,
@@ -100,7 +180,7 @@ impl Session {
             transfers: Transfers::new(),
             input: Input::default(),
             clipboard: ClipboardBridge::default(),
-            player: Player::new(),
+            player: RefCell::new(Player::new()),
             machine: RefCell::new(machine),
             state: RefCell::new(ConnectionState::Connecting),
             readiness: RefCell::default(),
@@ -235,32 +315,41 @@ impl Session {
         self.enter(ConnectionState::Connecting);
 
         let generation = self.generation.get();
-        let (updates, incoming) = async_channel::unbounded();
+        let (wake, incoming) = async_channel::bounded(1);
+        let pending = Arc::new(Mutex::new(Pending::default()));
         let decoder = Decoder::spawn(self.view.frames());
         let sink = Arc::new(AppSink {
             decoder: decoder.clone(),
-            player: self.player.clone(),
-            updates,
+            player: self.player.borrow().clone(),
+            pending: pending.clone(),
+            wake,
+            connection: OnceLock::new(),
         });
         let connection = Connection::new(
             rt,
             machine.clone(),
             password.clone(),
             Duration::from_secs(10),
-            sink,
+            sink.clone(),
         );
+        let _ = sink.connection.set(connection.clone());
         let commands = connection.clone();
         decoder.set_commands(move |c| commands.send(c));
         self.transfers.connect(rt, machine, password);
 
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            while let Ok(update) = incoming.recv().await {
-                let Some(s) = weak.upgrade() else { return };
-                if s.generation.get() != generation {
-                    return;
+            while incoming.recv().await.is_ok() {
+                let batch = std::mem::take(&mut pending.lock().0);
+                for update in batch {
+                    let Some(s) = weak.upgrade() else { return };
+                    if s.generation.get() != generation {
+                        return;
+                    }
+                    s.handle(update);
                 }
-                s.handle(update);
+                // Keep servicing focus changes and input under continuous traffic.
+                glib::timeout_future(Duration::ZERO).await;
             }
         });
         connection.set_video(self.visible.get());
@@ -273,6 +362,7 @@ impl Session {
         self.generation.set(self.generation.get() + 1);
         self.changed
             .emit(&SessionChange::MicrophoneLost(MicrophoneLoss::Closed));
+        self.player.take().set_audible(false);
         self.transfers.stop(None);
         self.input.release_all();
         self.clipboard.reset();
@@ -305,7 +395,7 @@ impl Session {
             return;
         }
         self.view.set_shown(on);
-        self.player.set_audible(on);
+        self.player.borrow().set_audible(on && self.connected());
         // What's on screen when it's shown again is from before.
         self.readiness.borrow_mut().paused();
         if !on {
@@ -346,6 +436,9 @@ impl Session {
 
     fn enter(&self, new: ConnectionState) {
         let connected = new == ConnectionState::Connected;
+        self.player
+            .borrow()
+            .set_audible(connected && self.visible.get());
         if new.needs_user() {
             self.transfers
                 .stop(Some("The machine is no longer connected."));
@@ -363,6 +456,12 @@ impl Session {
 
     fn handle(&self, update: Update) {
         match update {
+            Update::Overflow => {
+                self.stop();
+                self.enter(ConnectionState::Refused(
+                    "The machine sent too many updates. Try connecting again.".into(),
+                ));
+            }
             Update::Began(id) => {
                 self.readiness.borrow_mut().began(id);
                 self.update();
@@ -403,5 +502,55 @@ impl Drop for Session {
         if let Some(c) = self.connection.borrow_mut().take() {
             c.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voxl_client_core::protocol::CursorImage;
+
+    #[test]
+    fn stalled_ui_keeps_only_the_latest_cursor_and_clipboard_in_event_order() {
+        let mut pending = Pending::default();
+        assert!(pending.push(Update::Event(Event::ClipboardImage(bytes::Bytes::new()))));
+        assert!(pending.push(Update::Event(Event::State(ConnectionState::Connected))));
+        for i in 0..1000 {
+            assert!(pending.push(Update::Event(Event::Cursor(CursorImage {
+                width: 0,
+                height: 0,
+                hot_x: i,
+                hot_y: 0,
+                rgba: bytes::Bytes::new(),
+            }))));
+            assert!(pending.push(Update::Event(Event::ClipboardText(i.to_string()))));
+        }
+        assert!(pending.push(Update::Began(7)));
+        assert!(pending.push(Update::Event(Event::ClipboardImage(
+            bytes::Bytes::from_static(b"latest")
+        ))));
+        assert!(matches!(pending.0.make_contiguous(), [
+            Update::Event(Event::State(ConnectionState::Connected)),
+            Update::Event(Event::Cursor(CursorImage { hot_x: 999, .. })),
+            Update::Began(7),
+            Update::Event(Event::ClipboardImage(image))
+        ] if image.as_ref() == b"latest"));
+    }
+
+    #[test]
+    fn overflowing_a_stalled_ui_disconnects_once_after_the_accepted_updates() {
+        let mut pending = Pending::default();
+        for i in 0..Pending::LIMIT {
+            assert!(pending.push(Update::Began(i as u64)));
+        }
+        assert!(!pending.push(Update::Began(1000)));
+        for _ in 0..1000 {
+            assert!(pending.push(Update::Event(Event::Microphone(true))));
+        }
+        for i in 0..Pending::LIMIT {
+            assert!(matches!(pending.0.pop_front(), Some(Update::Began(n)) if n == i as u64));
+        }
+        assert!(matches!(pending.0.pop_front(), Some(Update::Overflow)));
+        assert!(pending.0.is_empty());
     }
 }
