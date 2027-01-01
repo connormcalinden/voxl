@@ -108,6 +108,29 @@ impl FileClient {
         }
     }
 
+    /// Any other page of the machine's that talks JSON.
+    pub async fn call<T: DeserializeOwned + Send + 'static>(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<T, TransferProblem> {
+        let request = match body {
+            Some(value) => FileRequest {
+                method,
+                ..FileRequest::post(path, value)
+            },
+            None => FileRequest {
+                method,
+                target: path.into(),
+                headers: String::new(),
+                body: Vec::new(),
+                length: 0,
+            },
+        };
+        self.answer(request, self.patience).await
+    }
+
     async fn answer<T: DeserializeOwned + Send + 'static>(
         &self,
         request: FileRequest,
