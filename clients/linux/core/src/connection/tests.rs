@@ -389,3 +389,116 @@ async fn last_handle_dropped_during_handshake_cancels_the_wait() -> io::Result<(
     assert!(timeout(WATCH, client.events.recv()).await?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn stopping_closes_the_outbox_immediately() -> io::Result<()> {
+    let mut client = Client::new(false, LIMIT).await?;
+    let (_socket, stream) = client.connected(false).await?;
+    client.connection.stop();
+    assert!(client.connection.open.0.lock().is_none());
+    assert_eq!(client.next().await, Update::End(stream.id));
+    client.state(ConnectionState::Disconnected).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_hellos_cannot_postpone_the_first_picture_forever() -> io::Result<()> {
+    let mut client = Client::new(true, WATCH).await?;
+    let (mut socket, _) = client.connected(true).await?;
+    let start = Instant::now();
+    loop {
+        sleep(WATCH / 4).await;
+        if socket.send(Message::text(HELLO)).await.is_err() {
+            break;
+        }
+        if matches!(client.next().await, Update::End(_)) {
+            break;
+        }
+        client.stream().await;
+        assert!(start.elapsed() < WATCH * 2);
+    }
+    client.stats("200 OK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_writer_cannot_accumulate_commands_forever() -> io::Result<()> {
+    let mut client = Client::new(false, LIMIT).await?;
+    let (_socket, stream) = client.connected(false).await?;
+    for _ in 0..10_000 {
+        client.connection.send(Command::Keyframe);
+    }
+    assert_eq!(timeout(WATCH, client.events.recv()).await?, Some(Update::End(stream.id)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_during_tls_prevents_an_upgrade_or_diagnosis() -> io::Result<()> {
+    let (tls, hash) = trust::test_server();
+    let mut client = Client::with_tls(true, LIMIT, Some(hash)).await?;
+    client.state(ConnectionState::Connecting).await;
+    let (tcp, _) = timeout(LIMIT, client.listener.accept()).await??;
+    client.connection.stop();
+    client.state(ConnectionState::Disconnected).await;
+    assert!(timeout(WATCH, tls.accept(tcp)).await?.is_err());
+    assert!(timeout(WATCH, client.listener.accept()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_tls_on_reconnect_refuses_socket_and_diagnosis() -> io::Result<()> {
+    let (tls, hash) = trust::test_server();
+    let mut client = Client::with_tls(true, LIMIT, Some(hash)).await?;
+    client.state(ConnectionState::Connecting).await;
+    let (tcp, _) = timeout(LIMIT, client.listener.accept()).await??;
+    let mut socket = upgrade(Box::new(timeout(LIMIT, tls.accept(tcp)).await??)).await?;
+    let first = client.hello(&mut socket, HELLO).await;
+    client.state(ConnectionState::Connected).await;
+    client.connection.retry_now();
+    assert_eq!(client.next().await, Update::End(first.id));
+    client.state(ConnectionState::Connecting).await;
+    let (changed, pin) = trust::test_server();
+    for _ in 0..2 {
+        let (tcp, _) = timeout(LIMIT, client.listener.accept()).await??;
+        assert!(timeout(LIMIT, changed.accept(tcp)).await?.is_err());
+    }
+    client.state(ConnectionState::UnknownCertificate(pin)).await;
+    drop(client.connection);
+    assert_eq!(timeout(WATCH, client.events.recv()).await?,
+        Some(Update::Event(Event::State(ConnectionState::Disconnected))));
+    assert!(timeout(WATCH, client.events.recv()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_video_outside_the_current_layout() -> io::Result<()> {
+    let mut client = Client::new(true, LIMIT).await?;
+    let (mut socket, _) = client.connected(true).await?;
+    for (stripe, parts, y) in [(1, 1, 0), (0, 2, 0), (0, 1, 1)] {
+        let mut data = vec![0; VideoPacket::HEADER + 1];
+        data[0] = 1;
+        data[10] = stripe;
+        data[12] = parts;
+        data[15] = y;
+        send(&mut socket, Message::binary(data)).await;
+    }
+    send(&mut socket, Message::text(r#"{"t":"mic","on":false}"#)).await;
+    assert_eq!(client.next().await, Update::Event(Event::Microphone(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_previous_queue_cannot_send_on_the_new_socket() -> io::Result<()> {
+    let mut client = Client::new(true, LIMIT).await?;
+    let (_old, first) = client.connected(true).await?;
+    let queue = client.connection.open.0.lock().clone().expect("connected");
+    client.connection.retry_now();
+    assert_eq!(client.next().await, Update::End(first.id));
+    let (mut socket, second) = client.connected(true).await?;
+    client.connection.presented(first.id);
+    queue.send(Message::text("r"));
+    client.connection.send(Command::Keyframe);
+    assert_eq!(read(&mut socket).await, Message::text("kf"));
+    client.connection.presented(second.id);
+    Ok(())
+}
