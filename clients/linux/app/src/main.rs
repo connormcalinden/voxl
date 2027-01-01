@@ -21,8 +21,11 @@ use gtk::{gio, glib};
 pub const APP_ID: &str = "dev.voxl.Client";
 
 fn main() -> glib::ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    gtk::glib::set_application_name("voxl");
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,voxl_client=info"),
+    )
+    .init();
+    glib::set_application_name("voxl");
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)

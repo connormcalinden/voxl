@@ -105,13 +105,16 @@ impl Bar {
         self.depth.set(None);
     }
 
-    pub fn show(self: &Rc<Self>) {
+    pub fn open_switcher(self: &Rc<Self>) {
         if self.toolbar.is_extend_content_to_top_edge() {
             let mut reveal = self.reveal.get();
             reveal.show();
             self.reveal.set(reveal);
             self.toolbar.set_reveal_top_bars(true);
             self.watch();
+        }
+        if let Some(button) = &self.switcher {
+            button.popup();
         }
     }
 

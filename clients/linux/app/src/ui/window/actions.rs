@@ -162,10 +162,11 @@ impl Window {
             session.map_or(mic.is_some(), Session::takes_microphone),
             Some(mic.is_some() && session.is_none_or(|s| Some(s.id) == mic)),
         );
+        let keyboard = session.filter(|s| !model.is_showing_all() && s.takes_input());
         set(
             "keyboard",
-            !model.is_showing_all() && session.is_some_and(Session::takes_input),
-            Some(session.is_some_and(|s| s.input.keyboard_enabled())),
+            keyboard.is_some(),
+            Some(keyboard.is_some_and(|s| s.input.keyboard_enabled())),
         );
         set(
             "sharpen",
@@ -196,16 +197,7 @@ impl Window {
                 windows.main.present();
                 editor::present(model, windows.main.win.upcast_ref(), None);
             }
-            "switcher" => {
-                self.bar.show();
-                if let Some(button) = self
-                    .switcher
-                    .as_ref()
-                    .and_then(|w| w.downcast_ref::<gtk::MenuButton>())
-                {
-                    button.popup();
-                }
-            }
+            "switcher" => self.bar.open_switcher(),
             "overview" => {
                 windows.main.present();
                 model.set_showing_all(!model.is_showing_all());

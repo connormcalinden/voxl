@@ -188,6 +188,12 @@ impl Windows {
             .filter(|id| !expanded.iter().any(|s| s.id == **id))
             .copied()
             .collect();
+        // Removing the last expanded machine from its editor can leave a
+        // hidden main window with no tray icon to bring it back.
+        let reopen = !old.is_empty()
+            && expanded.is_empty()
+            && !self.main.win.is_visible()
+            && !self.tray.is_shown();
         for id in old {
             let old = self.own.borrow_mut().remove(&id);
             if let Some(window) = old {
@@ -196,6 +202,9 @@ impl Windows {
                 }
                 window.win.destroy();
             }
+        }
+        if reopen {
+            self.main.present();
         }
         for session in expanded {
             if self.own.borrow().contains_key(&session.id) {
@@ -213,14 +222,13 @@ impl Windows {
     }
 
     fn show(&self, id: Uuid) {
-        self.model.set_showing_all(false);
         let own = self.own.borrow().get(&id).cloned();
-        if let Some(window) = own {
-            window.present();
-        } else {
+        if own.is_none() {
+            // Select before closing the overview, so the old tab never starts video.
             self.model.select(id);
-            self.main.present();
         }
+        self.model.set_showing_all(false);
+        own.as_ref().unwrap_or(&self.main).present();
     }
 
     fn close(&self, window: &Window) {
@@ -229,9 +237,9 @@ impl Windows {
             self.show(id);
         } else {
             geometry::save(&window.win);
+            window.win.set_visible(false);
             self.model.set_showing_all(false);
             self.model.set_showing_files(false);
-            window.win.set_visible(false);
             if self.own.borrow().is_empty()
                 && !self.tray.is_shown()
                 && let Some(app) = window.win.application()
@@ -260,7 +268,6 @@ impl Windows {
 struct Window {
     win: adw::ApplicationWindow,
     machine: Option<Uuid>,
-    switcher: Option<gtk::Widget>,
     bar: Rc<reveal::Bar>,
     tab_menu: gio::Menu,
     row: gtk::Box,
@@ -319,7 +326,6 @@ impl Window {
         Rc::new(Self {
             win,
             machine: own.map(|s| s.id),
-            switcher,
             bar,
             tab_menu,
             row,

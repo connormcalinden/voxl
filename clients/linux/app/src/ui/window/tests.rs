@@ -93,6 +93,15 @@ fn selection_visibility_and_window_moves() {
     activate(&app);
     wait_for("second launch", || two.is_visible());
     assert!(Rc::ptr_eq(&model.selected().unwrap(), two));
+    // Removing the only visible window must not strand the app without a tray.
+    model.expand(two.id);
+    wait_for("own window", || {
+        windows.own.borrow()[&two.id].win.is_active()
+    });
+    main.close();
+    assert!(!main.is_visible() && !one.is_visible());
+    model.close(two.id);
+    wait_for("remaining tab", || main.is_active() && one.is_visible());
     windows.shutdown();
-    assert!(!two.is_visible());
+    assert!(!one.is_visible());
 }
