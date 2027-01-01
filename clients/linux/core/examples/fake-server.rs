@@ -17,6 +17,7 @@ use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -224,6 +225,7 @@ impl axum::serve::Listener for Tls {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             let (tcp, addr) = axum::serve::Listener::accept(&mut self.0).await;
+            let _ = tcp.set_nodelay(true);
             if let Ok(Ok(stream)) = timeout(Duration::from_secs(2), self.1.accept(tcp)).await {
                 return (stream, addr);
             }
@@ -274,6 +276,10 @@ async fn main() -> Result<()> {
             .await?;
     } else {
         println!("{}", json!({"url":format!("http://{addr}")}));
+        // As in the real server, send the last stripe without waiting for a TCP ack.
+        let listener = listener.tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
         axum::serve(listener, app)
             .with_graceful_shutdown(stop)
             .await?;
