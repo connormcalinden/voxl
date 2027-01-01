@@ -71,6 +71,10 @@ fn selection_visibility_and_window_moves() {
     main.fullscreen();
     wait_for("main full screen", || main.is_fullscreen());
     assert!(!windows.main.row.has_css_class("voxl-frame"));
+    wait_for("hidden edge reaches the desktop", || {
+        main.pick(400.0, 0.0, gtk::PickFlags::DEFAULT)
+            .is_some_and(|hit| hit.is_ancestor(&windows.main.row))
+    });
     main.unfullscreen();
     wait_for("restored size", || {
         !main.is_fullscreen() && main.width() == 960

@@ -317,6 +317,18 @@ impl Window {
             .menu_model(&actions::menu(own.is_some(), &tab_menu, &view_menu))
             .build();
         toolbar.add_top_bar(&header);
+        // A zero-height GTK revealer still wins hit testing at y = 0.
+        // Once hidden, the bar must let that exact pixel reach the desktop.
+        if let Some(top) = header
+            .ancestor(gtk::Revealer::static_type())
+            .and_downcast::<gtk::Revealer>()
+        {
+            let update = |top: &gtk::Revealer| {
+                top.set_can_target(top.reveals_child() || top.is_child_revealed())
+            };
+            top.connect_reveal_child_notify(update);
+            top.connect_child_revealed_notify(update);
+        }
         let win = adw::ApplicationWindow::builder()
             .application(app)
             .title("voxl")
