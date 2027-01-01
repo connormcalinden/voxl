@@ -16,6 +16,8 @@ use voxl_client_core::{connection::Connection, protocol::Command};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicrophoneChange {
+    /// Refresh the stop action while waiting for input, without an on/off notice.
+    PendingChanged,
     On,
     /// With the reason, if the user didn't do it.
     Off(Option<String>),
@@ -115,6 +117,15 @@ impl Microphone {
         self.active.borrow().as_ref().map(|a| a.owner.id)
     }
 
+    /// The tab's on indicator only appears once the first packet is sent.
+    pub fn sending_to(&self) -> Option<Uuid> {
+        self.active
+            .borrow()
+            .as_ref()
+            .filter(|a| a.on)
+            .map(|a| a.owner.id)
+    }
+
     fn owns(&self, owner: &Owner) -> bool {
         self.active
             .borrow()
@@ -147,6 +158,7 @@ impl Microphone {
             input,
             on: false,
         });
+        self.changed.emit(&MicrophoneChange::PendingChanged);
 
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -192,9 +204,13 @@ impl Microphone {
     }
 
     fn stop_because(&self, reason: Option<String>) {
-        let was_on = self.active.take().is_some_and(|a| a.on);
+        let Some(was_on) = self.active.take().map(|a| a.on) else {
+            return;
+        };
         if was_on {
             self.changed.emit(&MicrophoneChange::Off(reason));
+        } else {
+            self.changed.emit(&MicrophoneChange::PendingChanged);
         }
     }
 

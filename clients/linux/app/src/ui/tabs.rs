@@ -56,7 +56,7 @@ pub fn bar(model: &Rc<AppModel>) -> gtk::Widget {
     let weak = Rc::downgrade(&strip);
     let mic = model.microphone.changed.connect(move |_| {
         if let Some(strip) = weak.upgrade() {
-            let user = strip.model.microphone.user();
+            let user = strip.model.microphone.sending_to();
             for (id, tab) in strip.tabs.borrow().iter() {
                 tab.mic.set_visible(Some(*id) == user);
             }
@@ -110,7 +110,7 @@ impl Strip {
                 tab.shown.set(None);
             }
             tab.mic
-                .set_visible(self.model.microphone.user() == Some(id));
+                .set_visible(self.model.microphone.sending_to() == Some(id));
             tab.status(&self.model);
             // A lone tab has nowhere to move. Let the header handle drags and double clicks.
             tab.button.set_can_target(sessions.len() > 1);

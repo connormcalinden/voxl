@@ -323,7 +323,7 @@ fn microphone(row: &gtk::Box, model: &Rc<AppModel>) {
             let (on, reason) = match change {
                 MicrophoneChange::On => (true, None),
                 MicrophoneChange::Off(reason) => (false, reason.as_deref()),
-                MicrophoneChange::Problem(_) => return,
+                MicrophoneChange::Problem(_) | MicrophoneChange::PendingChanged => return,
             };
             let message = match (on, reason) {
                 (true, _) => "Microphone on".to_owned(),

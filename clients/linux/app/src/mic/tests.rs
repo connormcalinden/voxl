@@ -39,13 +39,34 @@ fn check(test: impl FnOnce(&Rc<Microphone>, &RefCell<Vec<MicrophoneChange>>)) {
             let mic = Rc::new(Microphone::default());
             let changes = Rc::new(RefCell::new(Vec::new()));
             let log = changes.clone();
-            mic.changed
-                .connect(move |change| log.borrow_mut().push(change.clone()));
+            mic.changed.connect(move |change| {
+                if *change != MicrophoneChange::PendingChanged {
+                    log.borrow_mut().push(change.clone());
+                }
+            });
             test(&mic, &changes);
             drop(mic);
             drain();
         })
         .expect("private main context");
+}
+
+#[test]
+fn pending_input_can_be_cancelled_without_a_false_on_indicator() {
+    check(|mic, changes| {
+        let states = Rc::new(RefCell::new(Vec::new()));
+        let (seen, weak) = (states.clone(), Rc::downgrade(mic));
+        mic.changed.connect(move |_| {
+            let mic = weak.upgrade().unwrap();
+            seen.borrow_mut().push((mic.user(), mic.sending_to()));
+        });
+        let id = Uuid::new_v4();
+        let pending = turn_on(mic, id, &Machine::default());
+        mic.stop();
+        assert!(pending.is_closed());
+        assert_eq!(&*states.borrow(), &[(Some(id), None), (None, None)]);
+        assert!(changes.borrow().is_empty());
+    });
 }
 
 #[test]
