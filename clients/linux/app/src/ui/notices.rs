@@ -162,7 +162,7 @@ fn label(message: &str, lines: i32) -> gtk::Label {
 fn transfer(row: &gtk::Box, transfers: &Rc<Transfers>, job: Notice, compact: bool) {
     let active = job.phase.active();
     let icon = match job.phase {
-        Phase::Done(..) => "emblem-ok-symbolic",
+        Phase::Done(..) => "object-select-symbolic",
         Phase::Failed(_) => "dialog-warning-symbolic",
         _ if job.direction == Direction::Upload => "go-up-symbolic",
         _ => "go-down-symbolic",
