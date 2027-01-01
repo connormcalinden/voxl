@@ -115,7 +115,7 @@ impl<P> StreamCanvas<P> {
 
     /// Reject late pictures from an old decoder and stripes outside the layout.
     pub fn add(&mut self, picture: P, stripe: usize, stream: u64) -> bool {
-        if self.stream().map(|s| s.id) != Some(stream) {
+        if self.ended || self.stream().map(|s| s.id) != Some(stream) {
             return false;
         }
         let Some(slot) = self.pictures.get_mut(stripe) else {
@@ -639,5 +639,17 @@ mod tests {
         assert_eq!(screen.readiness, ready);
         assert!(screen.retries.is_empty());
         assert_eq!(screen.canvas.picture(), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_late_frame_cannot_replace_the_last_picture_after_disconnect() {
+        let mut canvas = StreamCanvas::new();
+        let video = stream("[]");
+        let id = video.id;
+        canvas.begin(video);
+        assert!(canvas.add("last", 0, id));
+        canvas.end(id);
+        assert!(!canvas.add("late", 0, id));
+        assert_eq!(canvas.picture(), Some(vec!["last"]));
     }
 }
