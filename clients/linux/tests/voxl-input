@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $XDG_RUNTIME_DIR == "${VOXL_TEST_ROOT:?run under test-desktop.sh}/run" && $WAYLAND_DISPLAY == voxl-test ]]
+if [[ ! -x $VOXL_TEST_ROOT/input ]]; then
+    src=$(realpath "$(dirname "$0")/input.c")
+    xml=/usr/share/plasma-wayland-protocols/fake-input.xml
+    cd "$VOXL_TEST_ROOT"
+    wayland-scanner client-header "$xml" fake-input.h
+    wayland-scanner private-code "$xml" fake-input.c
+    cc -I. "$src" fake-input.c -lwayland-client -o input
+fi
+exec "$VOXL_TEST_ROOT/input" "$@"
