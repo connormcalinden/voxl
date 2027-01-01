@@ -94,6 +94,10 @@ pub trait Sink: Send + Sync + 'static {
     fn video(&self, stream: u64, packet: VideoPacket);
     /// An Opus packet. Sent for connected machines, also hidden ones.
     fn audio(&self, packet: Bytes);
+    /// Asked on every socket, before requesting video.
+    fn wants_exact(&self) -> bool {
+        false
+    }
     /// Exact pixels, or blocks of them to take back, in order with the video.
     fn exact(&self, _stream: u64, _message: ServerMessage) {}
 }
@@ -483,6 +487,9 @@ impl Worker {
             parts: AtomicBool::default(),
             media: Arc::default(),
         });
+        if self.sink.wants_exact() {
+            queue.send(Message::text(Command::Exact(true).text()));
+        }
         queue.send(Message::text(Command::Video(self.video).text()));
         {
             let mut open = self.open.0.lock();
