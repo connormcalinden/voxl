@@ -53,6 +53,7 @@ impl Frames for Inbox {
         if changed {
             pending.revision += 1;
             pending.timing = timing;
+            drop(pending);
             let _ = self.wake.try_send(());
         }
     }
@@ -84,6 +85,7 @@ mod imp {
         pub(super) interactive: Cell<bool>,
         pub(super) presented: Notifier<u64>,
         pub(super) reported: Cell<Option<u64>>,
+        pub(super) traced_revision: Cell<u64>,
         pub(super) scale_handler: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
     }
 
@@ -266,6 +268,17 @@ impl ScreenWidget {
         let Some(stream) = pending.canvas.stream() else {
             return;
         };
+        // Take a complete snapshot before calling GTK. The decoder can deliver
+        // new pictures while we query the surface, upload and draw.
+        let Some(pictures) = pending.canvas.picture() else {
+            return;
+        };
+        let stream = stream.clone();
+        let revision = pending.revision;
+        let timing = pending.timing;
+        let failure = pending.failure.clone();
+        drop(pending);
+
         // If both are visible, the tile uses exactly the desktop's texture.
         let preview = tile.filter(|_| !imp.shown.get());
         let fit = if let Some((w, h)) = preview {
@@ -288,22 +301,13 @@ impl ScreenWidget {
         let size = (fit.width as i32, fit.height as i32);
         let sharpen = imp.sharpen.get() && fit.height > stream.height as f64;
         if imp.image.borrow().as_ref().is_some_and(|last| {
-            last.revision == pending.revision
+            last.revision == revision
                 && (preview.is_some()
                     || (last.sharpen == sharpen
                         && (last.texture.width(), last.texture.height()) == size))
         }) {
             return;
         }
-        let Some(pictures) = pending.canvas.picture() else {
-            return;
-        };
-        let stream = stream.clone();
-        let revision = pending.revision;
-        let timing = pending.timing;
-        let failure = pending.failure.clone();
-        drop(pending);
-
         let render = || {
             let mut gpu = imp.gpu.borrow_mut();
             if gpu.is_none() {
@@ -373,8 +377,15 @@ impl ScreenWidget {
     fn after_paint(&self, image: &Image, target: &gtk::Widget) {
         let stream = image.stream.id;
         let first = self.imp().reported.get() != Some(stream);
-        let timing = image.timing;
-        if (!first && timing.is_none()) || !target.is_mapped() {
+        if !target.is_mapped() {
+            return;
+        }
+        // Resizes, overlays and a failed replacement can repaint an old image.
+        // Only the first paint of each decoded update measures video latency.
+        let timing = image
+            .timing
+            .filter(|_| self.imp().traced_revision.replace(image.revision) != image.revision);
+        if !first && timing.is_none() {
             return;
         }
         let Some(clock) = target.frame_clock() else {

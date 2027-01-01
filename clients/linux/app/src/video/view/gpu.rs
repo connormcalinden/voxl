@@ -170,7 +170,11 @@ impl Renderer {
                 gl.delete_texture(output);
                 return Err(error);
             }
-            let fence = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?;
+            let fence = gl
+                .fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
+                .inspect_err(|_| {
+                    gl.delete_texture(output);
+                })?;
             gl.flush();
             let sync = fence.0 as usize;
             let release = self.release.clone();
