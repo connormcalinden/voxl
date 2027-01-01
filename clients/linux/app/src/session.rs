@@ -80,14 +80,18 @@ impl Pending {
         let too_large = matches!(&update, Update::Event(Event::Hello(h))
             if h.os.as_ref().is_some_and(|s| s.len() > 256)
                 || h.files.as_ref().is_some_and(|f| f.folder.len() > 65536));
-        if self.0.len() >= Self::LIMIT {
-            // Prefer a state transition even when both replaceable slots are busy.
-            if update.cursor() || update.clipboard() {
-                return true;
-            }
-            self.0.retain(|u| !u.clipboard() && !u.cursor());
-        }
-        if self.0.len() >= Self::LIMIT || too_large {
+        // Reserve one slot each for the latest cursor and clipboard in addition
+        // to the control events. Neither can displace an accepted transition.
+        let full = !update.cursor()
+            && !update.clipboard()
+            && self.0.len() >= Self::LIMIT
+            && self
+                .0
+                .iter()
+                .filter(|u| !u.cursor() && !u.clipboard())
+                .count()
+                >= Self::LIMIT;
+        if full || too_large {
             self.0.push_back(Update::Overflow);
             return false;
         }
@@ -592,6 +596,9 @@ mod tests {
         for i in 0..Pending::LIMIT {
             assert!(pending.push(Update::Began(i as u64)));
         }
+        for i in 0..100 {
+            assert!(pending.push(Update::Event(Event::ClipboardText(i.to_string()))));
+        }
         assert!(!pending.push(Update::Began(1000)));
         for _ in 0..1000 {
             assert!(pending.push(Update::Event(Event::Microphone(true))));
@@ -599,6 +606,8 @@ mod tests {
         for i in 0..Pending::LIMIT {
             assert!(matches!(pending.0.pop_front(), Some(Update::Began(n)) if n == i as u64));
         }
+        assert!(matches!(pending.0.pop_front(),
+            Some(Update::Event(Event::ClipboardText(s))) if s == "99"));
         assert!(matches!(pending.0.pop_front(), Some(Update::Overflow)));
         assert!(pending.0.is_empty());
     }
