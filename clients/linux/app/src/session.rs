@@ -162,6 +162,12 @@ impl Sink for AppSink {
     fn stream_ended(&self, stream: u64) {
         self.decoder.end(stream);
     }
+    fn wants_exact(&self) -> bool {
+        self.decoder.wants_exact()
+    }
+    fn exact(&self, stream: u64, message: voxl_client_core::protocol::ServerMessage) {
+        self.decoder.exact(stream, message);
+    }
     fn video(&self, stream: u64, packet: VideoPacket) {
         self.stats.arrived(&packet);
         self.decoder.decode(stream, packet);
@@ -200,15 +206,16 @@ pub struct Session {
 
 impl Session {
     pub fn new(machine: Machine) -> Rc<Self> {
+        let stats = Arc::new(Stats::default());
         let session = Rc::new(Self {
             id: machine.id,
             changed: Notifier::default(),
-            view: StreamView::new(),
+            view: StreamView::new(stats.clone()),
             transfers: Transfers::new(),
             input: Input::default(),
             clipboard: ClipboardBridge::default(),
             display: DisplayControl::default(),
-            stats: Arc::default(),
+            stats,
             player: RefCell::new(Player::new()),
             machine: RefCell::new(machine),
             state: RefCell::new(ConnectionState::Connecting),
@@ -362,7 +369,7 @@ impl Session {
         let generation = self.generation.get();
         let (wake, incoming) = async_channel::bounded(1);
         let pending = Arc::new(Mutex::new(Pending::default()));
-        let decoder = Decoder::spawn(self.view.frames());
+        let decoder = Decoder::spawn(self.view.frames(), self.stats.clone());
         let sink = Arc::new(AppSink {
             decoder: decoder.clone(),
             player: self.player.borrow().clone(),

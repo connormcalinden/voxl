@@ -55,7 +55,7 @@ impl Frames for Sink {
 
 fn setup(count: u32) -> (Decoder, Arc<Sink>, mpsc::Receiver<Command>) {
     let sink = Arc::new(Sink::default());
-    let decoder = Decoder::spawn(sink.clone());
+    let decoder = Decoder::spawn(sink.clone(), Arc::default());
     let (send, received) = mpsc::channel();
     decoder.set_commands(move |c| {
         let _ = send.send(c);
@@ -340,7 +340,7 @@ fn decoded_desktop() {
     assert!(std::env::var_os("VOXL_TEST_ROOT").is_some());
     gtk::init().expect("private desktop");
     let _ = env_logger::try_init();
-    let view = StreamView::new();
+    let view = StreamView::new(Arc::default());
     view.set_desktop(1280, 720);
     view.set_shown(true);
     let window = gtk::Window::builder()
@@ -365,7 +365,7 @@ fn decoded_desktop() {
         y: 0,
         payload: output.stdout.into(),
     };
-    let decoder = Decoder::spawn(view.frames());
+    let decoder = Decoder::spawn(view.frames(), Arc::default());
     let (send, rx) = mpsc::channel();
     decoder.set_commands(move |c| {
         let _ = send.send(c);

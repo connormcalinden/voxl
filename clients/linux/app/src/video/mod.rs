@@ -78,12 +78,15 @@ pub trait Frames: Send + Sync + 'static {
     /// Ask the decoder to switch to memory pictures if the display cannot import a stream.
     fn on_dmabuf_failure(&self, _notify: Arc<dyn Fn(u64) + Send + Sync>) {}
     fn began(&self, stream: VideoStream);
+    fn exact(&self, _stream: u64, _layer: Option<Arc<voxl_client_core::exact::Layer>>) {}
+    fn on_exact_failure(&self, _notify: Arc<dyn Fn(u64) + Send + Sync>) {}
     /// The stripes of one whole frame that changed: (stripe index, picture).
     fn frame(&self, stream: u64, stripes: Vec<(usize, Picture)>);
     fn frame_with_timing(
         &self,
         stream: u64,
         stripes: Vec<(usize, Picture)>,
+        _frame: u32,
         _timing: Option<Timing>,
     ) {
         self.frame(stream, stripes);

@@ -22,7 +22,7 @@ pub fn frame(message: &[u8]) -> Option<u32> {
 pub struct Layer {
     width: usize,
     height: usize,
-    bands: Vec<Option<Arc<Vec<u8>>>>,
+    bands: Vec<Option<Arc<[u8]>>>,
     counts: Vec<usize>,
 }
 
@@ -43,7 +43,7 @@ impl Layer {
         })
     }
 
-    pub fn bands(&self) -> &[Option<Arc<Vec<u8>>>] {
+    pub fn bands(&self) -> &[Option<Arc<[u8]>>] {
         &self.bands
     }
 
@@ -159,7 +159,7 @@ impl Layer {
             self.counts[i] += 1;
         }
         let height = BAND_HEIGHT.min(self.height - i * BAND_HEIGHT);
-        let pixels = Arc::make_mut(band.get_or_insert_with(|| Arc::new(vec![0; stride * height])));
+        let pixels = Arc::make_mut(band.get_or_insert_with(|| vec![0; stride * height].into()));
         let width = BLOCK.min(self.width - x);
         for row in 0..BLOCK.min(self.height - y) {
             let start = offset + row * stride;
@@ -173,5 +173,92 @@ impl Layer {
                 to.fill(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Same dimensions, pixel pattern and encoder as src/exact.rs's Rig.
+    fn patch() -> Vec<u8> {
+        let mut b = vec![7, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 13, 0, 6];
+        let mut mask = [0; 10];
+        for i in [0, 12, 13, 77] {
+            mask[i / 8] |= 1 << (i % 8);
+        }
+        b.extend(mask);
+        let rgb: Vec<u8> = (0..200 * 90)
+            .flat_map(|i| [7, 90 ^ (i as u8 & 3), 90])
+            .collect();
+        let mut e = png::Encoder::new(&mut b, 200, 90);
+        e.set_color(png::ColorType::Rgb);
+        e.set_compression(png::Compression::Balanced);
+        e.set_filter(png::Filter::NoFilter);
+        let mut writer = e.write_header().unwrap();
+        writer.write_image_data(&rgb).unwrap();
+        writer.finish().unwrap();
+        b
+    }
+
+    #[test]
+    fn mask_clipped_blocks_and_clear_across_rows() {
+        let mut layer = Layer::new(200, 90).unwrap();
+        let b = patch();
+        assert_eq!(frame(&b), Some(0x01020304));
+        layer.apply(&b).unwrap();
+        let old = layer.clone();
+        layer.apply(&[6, 0, 0, 0, 0, 12, 0, 2]).unwrap();
+        for (layer, kept) in [(&old, true), (&layer, false)] {
+            let band = layer.bands()[0].as_ref().unwrap();
+            for (i, p) in band.chunks_exact(4).enumerate() {
+                let block = i / 200 / 16 * 13 + i % 200 / 16;
+                if matches!(block, 0 | 77) || kept && matches!(block, 12 | 13) {
+                    assert_eq!(p, [7, 90 ^ (i as u8 & 3), 90, 255]);
+                } else {
+                    assert_eq!(p, [0; 4]);
+                }
+            }
+        }
+        layer.apply(&[6, 0]).unwrap();
+        assert!(layer.is_empty());
+        assert!(!old.is_empty());
+    }
+
+    #[test]
+    fn invalid_sizes_truncation_and_bad_runs() {
+        assert!(Layer::new(0, 1).is_none());
+        assert!(Layer::new(u32::MAX, 1).is_none());
+        assert!(Layer::new(8192, 8193).is_none());
+        let mut layer = Layer::new(200, 90).unwrap();
+        let b = patch();
+        for len in 0..b.len() {
+            assert!(layer.apply(&b[..len]).is_none(), "{len}");
+        }
+        for (i, v) in [
+            (1, 1),
+            (6, 255),
+            (9, 2),
+            (11, 0),
+            (11, 12),
+            (13, 9),
+            (24, 42),
+        ] {
+            let mut bad = b.clone();
+            bad[i] = v;
+            assert!(layer.apply(&bad).is_none());
+        }
+        assert!(layer.apply(&vec![0; MAX_MESSAGE + 1]).is_none());
+        assert!(layer.is_empty());
+        layer.apply(&b).unwrap();
+        for bad in [
+            &[6, 0, 0][..],
+            &[6, 0, 0, 0, 0, 77, 0, 2],
+            &[6, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1],
+            &[6, 0, 255, 255, 255, 255, 255, 255],
+        ] {
+            assert!(layer.apply(bad).is_none());
+        }
+        assert_eq!(layer.bands()[0].as_ref().unwrap()[3], 255);
     }
 }

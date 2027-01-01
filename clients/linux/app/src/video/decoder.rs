@@ -5,6 +5,7 @@ mod probe;
 mod vaapi;
 
 use super::{Picture, SharedFrames, Timing};
+use crate::stats::Stats;
 use codec::Codec;
 use gtk::glib;
 use parking_lot::Mutex;
@@ -12,7 +13,8 @@ use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use voxl_client_core::protocol::{Command, VideoPacket};
+use voxl_client_core::exact::{self, Layer};
+use voxl_client_core::protocol::{Command, ServerMessage, VideoPacket};
 use voxl_client_core::stream::{FrameAssembler, VideoStream};
 
 // See src/video.rs::stripe_layout.
@@ -26,6 +28,11 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub struct Decoder {
     inbox: Arc<Mutex<Inbox>>,
     wake: async_channel::Sender<()>,
+}
+
+enum Job {
+    Video(VideoPacket),
+    Exact(bytes::Bytes),
 }
 
 struct Pending {
@@ -43,7 +50,9 @@ struct Inbox {
     stream: Option<VideoStream>,
     generation: u64,
     pending: VecDeque<Pending>,
-    packets: VecDeque<VideoPacket>,
+    packets: VecDeque<Job>,
+    stats: Arc<Stats>,
+    exact: bool,
     bytes: usize,
     last: Option<u32>,
     asked: Option<Instant>,
@@ -85,6 +94,9 @@ impl Inbox {
         self.generation = self.generation.wrapping_add(1);
         self.packets.clear();
         while let Some(frame) = self.pending.pop_front() {
+            if frame.seen != 0 {
+                self.stats.dropped(frame.seen.count_ones());
+            }
             self.send(Command::Ack(frame.id));
         }
         self.bytes = 0;
@@ -92,6 +104,67 @@ impl Inbox {
 
     fn id(&self) -> Option<u64> {
         self.stream.as_ref().map(|s| s.id)
+    }
+
+    fn fail_exact(&mut self) {
+        if self.exact {
+            self.exact = false;
+            self.send(Command::Exact(false));
+            self.asked = None;
+            self.request();
+        }
+    }
+
+    // Patches take a frame id but no stripes. They are ready to acknowledge
+    // immediately, once all earlier video has been decoded (worker.ts flush).
+    fn ack_patches(&mut self) {
+        while let Some(p) = self.pending.front().filter(|p| p.parts == 0) {
+            self.send(Command::Ack(p.id));
+            self.pending.pop_front();
+        }
+    }
+
+    fn push_exact(&mut self, message: ServerMessage) {
+        let b = match message {
+            ServerMessage::Patch(b) => {
+                let Some(id) = exact::frame(&b) else {
+                    return self.fail_exact();
+                };
+                if self
+                    .last
+                    .is_some_and(|last| id.wrapping_sub(last) as i32 <= 0)
+                {
+                    return;
+                }
+                self.send(Command::Received(id));
+                if self.pending.len() == MAX_FRAMES {
+                    self.reset();
+                    self.request();
+                }
+                self.last = Some(id);
+                self.pending.push_back(Pending {
+                    id,
+                    parts: 0,
+                    seen: 0,
+                    arrived: None,
+                });
+                self.ack_patches();
+                b
+            }
+            ServerMessage::ClearPatches(b) => b,
+            _ => return,
+        };
+        if !self.exact {
+            return;
+        }
+        if b.len() > exact::MAX_MESSAGE
+            || b.len() > MAX_BYTES - self.bytes
+            || self.packets.len() >= MAX_STRIPES * MAX_FRAMES
+        {
+            return self.fail_exact();
+        }
+        self.bytes += b.len();
+        self.packets.push_back(Job::Exact(b));
     }
 
     fn push(&mut self, packet: VideoPacket) {
@@ -104,6 +177,7 @@ impl Inbox {
                 .last
                 .is_some_and(|last| id.wrapping_sub(last) as i32 <= 0)
             {
+                self.stats.dropped(1);
                 return;
             }
             if self.pending.len() == MAX_FRAMES {
@@ -125,6 +199,7 @@ impl Inbox {
             || packet.stripe >= MAX_STRIPES
             || packet.payload.len() > MAX_BYTES - self.bytes
         {
+            self.stats.dropped(1);
             self.reset();
             self.request();
             return;
@@ -133,17 +208,30 @@ impl Inbox {
         // neither fill another stripe's slot nor create a second ack.
         let bit = 1 << packet.stripe;
         if frame.seen & bit != 0 || frame.seen.count_ones() as usize >= frame.parts {
+            self.stats.dropped(1);
             return;
         }
         frame.seen |= bit;
         self.bytes += packet.payload.len();
-        self.packets.push_back(packet);
+        self.packets.push_back(Job::Video(packet));
     }
 }
 
 impl Decoder {
-    pub fn spawn(frames: SharedFrames) -> Self {
-        let inbox = Arc::new(Mutex::new(Inbox::default()));
+    pub fn spawn(frames: SharedFrames, stats: Arc<Stats>) -> Self {
+        let inbox = Arc::new(Mutex::new(Inbox {
+            stats,
+            ..Inbox::default()
+        }));
+        let weak = Arc::downgrade(&inbox);
+        frames.on_exact_failure(Arc::new(move |stream| {
+            if let Some(q) = weak.upgrade() {
+                let mut q = q.lock();
+                if q.id() == Some(stream) {
+                    q.fail_exact();
+                }
+            }
+        }));
         let weak = Arc::downgrade(&inbox);
         frames.on_dmabuf_failure(Arc::new(move |stream| {
             let Some(q) = weak.upgrade() else { return };
@@ -193,6 +281,24 @@ impl Decoder {
         }
     }
 
+    /// A new socket gets a fresh attempt after any previous failure.
+    pub fn wants_exact(&self) -> bool {
+        let enabled = !matches!(
+            std::env::var("VOXL_EXACT_TEXT").as_deref(),
+            Ok("0" | "off" | "false")
+        );
+        self.inbox.lock().exact = enabled;
+        enabled
+    }
+
+    pub fn exact(&self, stream: u64, message: ServerMessage) {
+        let mut q = self.inbox.lock();
+        if q.id() == Some(stream) {
+            q.push_exact(message);
+            let _ = self.wake.try_send(());
+        }
+    }
+
     /// Returns at once.
     pub fn decode(&self, stream: u64, packet: VideoPacket) {
         let mut inbox = self.inbox.lock();
@@ -213,6 +319,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
     let mut stripes = Vec::<Stripe>::new();
     let mut probe = probe::Probe::default();
     let mut assembler = FrameAssembler::new();
+    let mut layer: Option<Arc<Layer>> = None;
     while calls.recv_blocking().is_ok() {
         loop {
             let mut q = inbox.lock();
@@ -221,6 +328,11 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 let next = q.stream.clone();
                 drop(q);
                 assembler.reset();
+                if layer.take().is_some()
+                    && let Some(s) = &stream
+                {
+                    frames.exact(s.id, None);
+                }
                 probe = probe::Probe::default();
                 if stream == next {
                     // A cold hardware decoder can take longer to open than the
@@ -244,8 +356,40 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 continue;
             }
             let Some(s) = &stream else { break };
-            let Some(packet) = q.packets.pop_front() else {
-                break;
+            if !q.exact && layer.take().is_some() {
+                frames.exact(s.id, None);
+            }
+            let packet = match q.packets.pop_front() {
+                None => break,
+                Some(Job::Video(packet)) => packet,
+                Some(Job::Exact(b)) => {
+                    q.bytes -= b.len();
+                    if !q.exact {
+                        continue;
+                    }
+                    drop(q);
+                    if layer.is_none() {
+                        layer = Layer::new(s.width, s.height).map(Arc::new);
+                    }
+                    let ok = layer
+                        .as_mut()
+                        .and_then(|l| Arc::make_mut(l).apply(&b))
+                        .is_some();
+                    let mut q = inbox.lock();
+                    if generation == q.generation {
+                        if !ok {
+                            q.fail_exact();
+                        } else if q.exact
+                            && !q
+                                .packets
+                                .iter()
+                                .any(|j| matches!(j, Job::Exact(b) if b.first() == Some(&6)))
+                        {
+                            frames.exact(s.id, layer.clone().filter(|l| !l.is_empty()));
+                        }
+                    }
+                    continue;
+                }
             };
             q.bytes -= packet.payload.len();
             let hardware = use_hardware && !q.no_dmabuf && !q.slow;
@@ -275,6 +419,14 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                 if generation != q.generation {
                     break;
                 }
+                if let Some(p) = q.pending.front() {
+                    if p.parts == frame.parts.len() {
+                        q.stats.decoded(frame.id);
+                    } else {
+                        q.stats
+                            .dropped(p.parts.saturating_sub(frame.parts.len()) as u32);
+                    }
+                }
                 let timing = q
                     .pending
                     .front()
@@ -286,12 +438,13 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                     });
                 drop(q);
                 if !frame.parts.is_empty() {
-                    frames.frame_with_timing(s.id, frame.parts, timing);
+                    frames.frame_with_timing(s.id, frame.parts, frame.id, timing);
                 }
                 let mut q = inbox.lock();
                 if generation == q.generation {
                     q.pending.pop_front();
                     q.send(Command::Ack(frame.id));
+                    q.ack_patches();
                 }
             }
         }

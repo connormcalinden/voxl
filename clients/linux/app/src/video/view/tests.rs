@@ -46,6 +46,7 @@ fn stripe(y: u8, u: u8, v: u8, matrix: Matrix, full_range: bool, nv12: bool) -> 
 fn only_one_wakeup_and_latest_of_each_stripe() {
     let (wake, rx) = async_channel::bounded(1);
     let inbox = Inbox {
+        stats: Arc::default(),
         pending: Mutex::default(),
         wake,
     };
@@ -106,7 +107,7 @@ fn synthetic_desktop() {
     assert!(std::env::var_os("VOXL_TEST_ROOT").is_some());
     gtk::init().unwrap();
     let _ = env_logger::try_init();
-    let view = StreamView::new();
+    let view = StreamView::new(Arc::default());
     let w = gtk::Window::builder()
         .default_width(640)
         .default_height(480)
