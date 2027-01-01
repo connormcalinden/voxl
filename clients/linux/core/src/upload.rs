@@ -337,7 +337,7 @@ mod tests {
         {
             fs::rename(&root, home.path().join("original"))?;
             symlink(home.path(), &root)?;
-            symlink(&private, home.path().join("one"))?;
+            fs::write(home.path().join("one"), b"private")?;
             assert!(UploadFile::open(&plan.items[1].path).await.is_err());
         }
         Ok(())
