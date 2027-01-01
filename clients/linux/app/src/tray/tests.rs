@@ -171,7 +171,7 @@ fn three_screens_even_at_panel_size() {
         let widths: Vec<_> = icon
             .data
             .chunks_exact(4 * size)
-            .map(|line| line.chunks_exact(4).filter(|p| p[0] != 0).count())
+            .map(|line| line.as_chunks::<4>().0.iter().filter(|p| p[0] != 0).count())
             .collect();
         let screens: Vec<_> = widths
             .split(|&width| width == 0)
@@ -180,4 +180,168 @@ fn three_screens_even_at_panel_size() {
         assert_eq!(screens.len(), 3);
         assert!(screens[0] < screens[1] && screens[1] < screens[2]);
     }
+}
+
+// Run just this test under ./test-desktop.sh. It owns the panel name, repeatedly.
+#[test]
+#[ignore = "requires the private test-desktop.sh session"]
+fn panel_restart() {
+    use crate::settings;
+    use std::cell::Cell;
+    use voxl_client_core::{
+        library::{Library, MachineStore},
+        secrets::MemorySecrets,
+    };
+
+    let root = std::env::var("VOXL_TEST_ROOT").expect("private desktop");
+    assert!(!root.is_empty());
+    assert_eq!(std::env::var("HOME").as_deref(), Ok(root.as_str()));
+    assert_eq!(
+        std::env::var("XDG_RUNTIME_DIR").expect("runtime"),
+        format!("{root}/run")
+    );
+    assert_eq!(
+        settings::directory(),
+        std::path::Path::new(&root).join("config/voxl-client")
+    );
+    adw::init().expect("private display");
+    let app = adw::Application::builder()
+        .application_id(crate::APP_ID)
+        .build();
+    app.register(gio::Cancellable::NONE)
+        .expect("test application");
+    let bus = app.dbus_connection().expect("private session bus");
+
+    let hidden = adw::ApplicationWindow::builder().application(&app).build();
+    let show = gio::SimpleAction::new("show", None);
+    let reopened = Rc::new(Cell::new(false));
+    let requested = reopened.clone();
+    show.connect_activate(move |_, _| requested.set(true));
+    app.add_action(&show);
+
+    let selected = Rc::new(Cell::new(None));
+    let picked = selected.clone();
+    let action = gio::SimpleAction::new("show-machine", Some(glib::VariantTy::STRING));
+    action.connect_activate(move |_, value| {
+        picked.set(
+            value
+                .and_then(|v| v.str())
+                .and_then(|s| s.parse::<Uuid>().ok()),
+        );
+    });
+    app.add_action(&action);
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("local server");
+    let address = server.local_addr().expect("server address");
+    let saved = machine("Saved", &format!("http://{address}"));
+    let mut library = Library::default();
+    library.machines.push(saved.clone());
+    let store = MachineStore::new(settings::directory());
+    store.save(&library).expect("test library");
+    let model = AppModel::new(store, Arc::new(MemorySecrets::default()));
+    let tray = Tray::new(&app, &model);
+    assert!(!tray.is_shown());
+
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    let node = gio::DBusNodeInfo::for_xml(
+        r#"<node>
+        <interface name="org.kde.StatusNotifierWatcher">
+            <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+            <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+        </interface></node>"#,
+    )
+    .expect("watcher XML");
+    let (send, registrations) = async_channel::unbounded();
+    let _watcher = bus
+        .register_object(
+            "/StatusNotifierWatcher",
+            &node.lookup_interface(WATCHER).expect("watcher"),
+        )
+        .method_call(move |_, _, _, _, _, args, reply| {
+            let _ = send.try_send(args.child_get::<String>(0));
+            reply.return_value(None);
+        })
+        .property(|_, _, _, _, _| true.to_variant())
+        .build()
+        .expect("register watcher");
+    let start = || {
+        gio::bus_own_name_on_connection(
+            &bus,
+            WATCHER,
+            gio::BusNameOwnerFlags::DO_NOT_QUEUE,
+            |_, _| {},
+            |_, _| {},
+        )
+    };
+    let wait = |shown| {
+        let tray = &tray;
+        async move {
+            while tray.is_shown() != shown {
+                glib::timeout_future(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    glib::MainContext::default()
+        .block_on(glib::future_with_timeout(Duration::from_secs(10), async {
+            let panel = start();
+            let original = registrations.recv().await.expect("first registration");
+            wait(true).await;
+            gio::bus_unown_name(panel);
+            wait(false).await;
+            let replacement = start();
+            let item = registrations.recv().await.expect("new registration");
+            wait(true).await;
+            assert_ne!(item, original);
+
+            let call = |method: &str, args: glib::Variant| {
+                bus.call_future(
+                    Some(&item),
+                    "/MenuBar",
+                    "com.canonical.dbusmenu",
+                    method,
+                    Some(&args),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    2000,
+                )
+            };
+            let label = || async {
+                call("GetProperty", (1i32, "label").to_variant())
+                    .await
+                    .expect("read label")
+                    .child_get::<glib::Variant>(0)
+            };
+            assert_eq!(label().await.str(), Some("Saved — Not Connected"));
+            drop(server); // A closed loopback port gives an immediate refusal.
+            call("AboutToShow", (0i32,).to_variant())
+                .await
+                .expect("open menu");
+            while label().await.str() != Some("Saved — voxl Not Running") {
+                glib::timeout_future(Duration::from_millis(5)).await;
+            }
+            // A real D-Bus click goes through ksni and back to the main thread.
+            call(
+                "Event",
+                (1i32, "clicked", 0i32.to_variant(), 0u32).to_variant(),
+            )
+            .await
+            .expect("menu click");
+            while selected.get().is_none() {
+                glib::timeout_future(Duration::from_millis(5)).await;
+            }
+            assert_eq!(selected.get(), Some(saved.id));
+            settings::set_tray(false);
+            tray.apply();
+            assert!(!tray.is_shown());
+            assert!(reopened.replace(false));
+            settings::set_tray(true);
+            tray.apply();
+            wait(true).await;
+            gio::bus_unown_name(replacement);
+            wait(false).await;
+            while !reopened.get() {
+                glib::timeout_future(Duration::from_millis(25)).await;
+            }
+            hidden.destroy();
+        }))
+        .expect("tray did not follow the panel");
 }

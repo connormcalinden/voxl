@@ -63,16 +63,15 @@ impl Tray {
 
     /// Registration can fail, or there might be no panel at all.
     pub fn is_shown(&self) -> bool {
-        self.state
-            .panel
-            .borrow()
-            .as_ref()
-            .is_some_and(|p| p.shown.load(Ordering::Acquire))
+        self.state.is_shown()
     }
 
     pub fn apply(&self) {
         if !crate::settings::tray() {
-            self.stop();
+            if self.watcher.borrow().is_some() {
+                self.stop();
+                self.state.reopen_if_hidden();
+            }
             return;
         }
         if self.watcher.borrow().is_none()
@@ -101,8 +100,17 @@ impl Tray {
                 }
             },
             move |_, _| {
-                if let Some(state) = vanished.upgrade() {
-                    state.panel.take();
+                if let Some(state) = vanished.upgrade()
+                    && state.panel.take().is_some()
+                {
+                    // Give a restarting panel time to come back. Don't leave
+                    // voxl hidden indefinitely if the tray was removed.
+                    let weak = vanished.clone();
+                    glib::timeout_add_seconds_local_once(3, move || {
+                        if let Some(state) = weak.upgrade() {
+                            state.reopen_if_hidden();
+                        }
+                    });
                 }
             },
         )));
@@ -136,6 +144,24 @@ impl Drop for Panel {
 }
 
 impl State {
+    fn is_shown(&self) -> bool {
+        self.panel
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.shown.load(Ordering::Acquire))
+    }
+
+    fn reopen_if_hidden(&self) {
+        if !self.is_shown()
+            && let Some(app) = self.app.upgrade()
+        {
+            let windows = app.windows();
+            if !windows.is_empty() && !windows.iter().any(|w| w.is_visible()) {
+                app.activate_action("show", None);
+            }
+        }
+    }
+
     fn start(self: &Rc<Self>) {
         let Some(model) = self.model.upgrade() else {
             return;
