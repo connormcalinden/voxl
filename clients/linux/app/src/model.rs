@@ -30,6 +30,9 @@ pub struct AppModel {
     pub secrets: Arc<dyn SecretStore>,
     runtime: tokio::runtime::Runtime,
     store: MachineStore,
+    edits: tokio::sync::Mutex<()>,
+    changing: Cell<Option<Uuid>>,
+    dirty: Cell<bool>,
     library: RefCell<Library>,
     sessions: RefCell<HashMap<Uuid, Rc<Session>>>,
     showing_all: Cell<bool>,
@@ -42,6 +45,53 @@ async fn wallet<T: Send + 'static>(
     gio::spawn_blocking(operation)
         .await
         .unwrap_or_else(|_| Err(SecretError("The desktop wallet stopped responding.".into())))
+}
+
+/// Change the wallet and the machine list together, on a worker. In particular
+/// a failed address edit must not leave the old host with the new password.
+fn persist(
+    store: &MachineStore,
+    secrets: &dyn SecretStore,
+    next: &Library,
+    id: Uuid,
+    password: Option<&str>,
+) -> Result<(), SecretError> {
+    let previous = store.load().machine(id).cloned();
+    let mut restore = None;
+    if let Some(password) = password {
+        let old = secrets.password(id)?.unwrap_or_default();
+        secrets.set_password(password, id)?;
+        restore = Some(old);
+    }
+    let Err(error) = store.save(next) else {
+        return Ok(());
+    };
+    // A directory fsync can fail *after* publishing the new file. Don't pair
+    // that new address with the old password.
+    let saved = store.load();
+    if previous.as_ref() != next.machine(id)
+        && next.machine(id).is_some()
+        && saved.machines == next.machines
+        && saved.tabs == next.tabs
+        && saved.selected == next.selected
+    {
+        log::warn!("Couldn’t confirm the machine list was saved: {error}");
+        return Ok(());
+    }
+    let mut reason = format!("Couldn’t save the machine list. {error}");
+    if let Some(old) = restore
+        && let Err(problem) = secrets.set_password(&old, id)
+    {
+        reason.push_str(&format!(
+            " Couldn’t restore the previous password. {problem}"
+        ));
+        if secrets.set_password("", id).is_ok() {
+            reason.push_str(" The saved password was cleared.");
+        } else {
+            reason.push_str(" Check the password in the desktop wallet before reconnecting.");
+        }
+    }
+    Err(SecretError(reason))
 }
 
 impl AppModel {
@@ -63,6 +113,9 @@ impl AppModel {
                 .build()
                 .expect("tokio runtime"),
             store,
+            edits: tokio::sync::Mutex::new(()),
+            changing: Cell::default(),
+            dirty: Cell::default(),
             library: RefCell::new(library),
             sessions: RefCell::default(),
             showing_all: Cell::default(),
@@ -211,37 +264,75 @@ impl AppModel {
         password: Option<String>,
         done: impl FnOnce(Result<(), SecretError>) + 'static,
     ) {
-        let model = self.clone();
-        glib::spawn_future_local(async move {
-            if let Some(p) = password.clone() {
-                let (secrets, id) = (model.secrets.clone(), machine.id);
-                if let Err(e) = wallet(move || secrets.set_password(&p, id)).await {
-                    return done(Err(e));
-                }
-            }
-            let _ = model
-                .library
-                .borrow_mut()
-                .save(machine.clone(), None, &*model.secrets);
-            model.reconnect(machine, password);
-            model.write();
-            done(Ok(()));
-        });
+        self.edit(machine.id, Some(machine), password, done);
     }
 
     /// Deletes a machine and its password.
     pub fn remove(self: &Rc<Self>, id: Uuid, done: impl FnOnce(Result<(), SecretError>) + 'static) {
+        self.edit(id, None, Some(String::new()), done);
+    }
+
+    fn edit(
+        self: &Rc<Self>,
+        id: Uuid,
+        machine: Option<Machine>,
+        password: Option<String>,
+        done: impl FnOnce(Result<(), SecretError>) + 'static,
+    ) {
         let model = self.clone();
+        let original = self.machine(id).map(|m| m.url);
         glib::spawn_future_local(async move {
-            let secrets = model.secrets.clone();
-            if let Err(e) = wallet(move || secrets.set_password("", id)).await {
-                return done(Err(e));
+            // Two windows can edit at once. Always take the latest snapshot after
+            // the previous save, and never bring back a removed machine.
+            let _turn = model.edits.lock().await;
+            if model.machine(id).map(|m| m.url) != original {
+                return done(Err(SecretError(
+                    "The machine changed. Open it again to edit it.".into(),
+                )));
             }
-            model.close(id);
-            model.library.borrow_mut().machines.retain(|m| m.id != id);
-            crate::settings::forget(id);
-            model.write();
-            done(Ok(()));
+            let apply = |library: &mut Library| {
+                if let Some(machine) = &machine {
+                    let _ = library.save(machine.clone(), None, &*model.secrets);
+                } else {
+                    library.close(id);
+                    library.machines.retain(|m| m.id != id);
+                }
+            };
+            let mut next = model.library.borrow().clone();
+            apply(&mut next);
+            model.changing.set(Some(id));
+            let (store, secrets, secret) =
+                (model.store.clone(), model.secrets.clone(), password.clone());
+            let result =
+                wallet(move || persist(&store, &*secrets, &next, id, secret.as_deref())).await;
+            model.changing.set(None);
+            if result.is_ok() {
+                apply(&mut model.library.borrow_mut());
+                if let Some(machine) = machine {
+                    model.reconnect(machine, password);
+                } else {
+                    let removed = model.sessions.borrow_mut().remove(&id);
+                    if let Some(s) = removed {
+                        s.stop();
+                    }
+                    crate::settings::forget(id);
+                }
+            } else if let Err(error) = &result
+                && let Some(session) = model.session(id)
+                && !session.is_started()
+                && session.state() == voxl_client_core::connection::ConnectionState::Connecting
+            {
+                // A read begun during the edit must not use a failed rollback.
+                session.stop();
+                session.password_failed(error.to_string());
+            }
+            // A tab switch while the wallet was unlocked must survive the edit.
+            if model.dirty.replace(false) {
+                model.write();
+            } else if result.is_ok() {
+                model.changed.emit(&ModelChange::Library);
+            }
+            done(result);
         });
     }
 
@@ -304,6 +395,9 @@ impl AppModel {
             return;
         };
         let generation = session.wait_for_password(machine);
+        if self.changing.get() == Some(id) {
+            return;
+        }
         // A locked wallet may stay that way long after the tab or app closes.
         let (model, session) = (Rc::downgrade(self), Rc::downgrade(session));
         let secrets = self.secrets.clone();
@@ -312,7 +406,8 @@ impl AppModel {
             let (Some(model), Some(session)) = (model.upgrade(), session.upgrade()) else {
                 return;
             };
-            if !session.waiting_for_password(generation)
+            if model.changing.get() == Some(id)
+                || !session.waiting_for_password(generation)
                 || !model.session(id).is_some_and(|s| Rc::ptr_eq(&s, &session))
             {
                 return;
@@ -328,7 +423,9 @@ impl AppModel {
     }
 
     fn write(&self) {
-        if let Err(e) = self.store.save(&self.library.borrow()) {
+        if self.changing.get().is_some() {
+            self.dirty.set(true);
+        } else if let Err(e) = self.store.save(&self.library.borrow()) {
             log::error!("couldn't save the machine list: {e}");
         }
         self.changed.emit(&ModelChange::Library);
@@ -340,6 +437,60 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use voxl_client_core::connection::ConnectionState;
+
+    #[test]
+    fn failed_disk_write_restores_password_for_edits_additions_and_removals() {
+        use voxl_client_core::secrets::MemorySecrets;
+        let secrets = MemorySecrets::default();
+        let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let store = MachineStore::new(path.clone());
+        let mut old = Library::default();
+        let id = Uuid::new_v4();
+        old.machines.push(Machine {
+            id,
+            name: "Test".into(),
+            url: "https://old.invalid".parse().unwrap(),
+            certificate: None,
+            os: None,
+        });
+        store.save(&old).unwrap();
+        secrets.set_password("original", id).unwrap();
+        // A directory cannot be replaced by the file rename, even when run as root.
+        std::fs::create_dir(path.join("machines.json.backup")).unwrap();
+        let mut moved = old.clone();
+        moved.machines[0].url = "https://new.invalid".parse().unwrap();
+        assert!(persist(&store, &secrets, &moved, id, Some("replacement")).is_err());
+        assert!(secrets.password(id).unwrap().as_deref() == Some("original"));
+        assert!(persist(&store, &secrets, &Library::default(), id, Some("")).is_err());
+        assert!(secrets.password(id).unwrap().as_deref() == Some("original"));
+        let added = Uuid::new_v4();
+        moved.machines[0].id = added;
+        assert!(persist(&store, &secrets, &moved, added, Some("new")).is_err());
+        assert!(secrets.password(added).unwrap().is_none());
+        assert_eq!(store.load(), old);
+
+        // If the wallet locks between the change and rollback, report both
+        // problems and try to remove the new password.
+        struct CannotRestore(MemorySecrets);
+        impl SecretStore for CannotRestore {
+            fn password(&self, id: Uuid) -> Result<Option<String>, SecretError> {
+                self.0.password(id)
+            }
+            fn set_password(&self, password: &str, id: Uuid) -> Result<(), SecretError> {
+                if password == "original" {
+                    Err(SecretError("locked".into()))
+                } else {
+                    self.0.set_password(password, id)
+                }
+            }
+        }
+        let locked = CannotRestore(secrets);
+        moved.machines[0].id = id;
+        let error = persist(&store, &locked, &moved, id, Some("new")).unwrap_err();
+        assert!(error.0.contains("restore") && error.0.contains("locked"));
+        assert!(locked.password(id).unwrap().is_none());
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     struct Locked(async_channel::Sender<async_channel::Sender<SecretError>>);
 
