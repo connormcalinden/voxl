@@ -430,4 +430,113 @@ mod tests {
             assert_eq!(command.text(), text);
         }
     }
+
+    fn as_bytes_and_slice(data: &[u8]) -> [Bytes; 2] {
+        let padded = Bytes::from([&[9, 9, 9][..], data].concat());
+        [Bytes::copy_from_slice(data), padded.slice(3..)]
+    }
+
+    #[test]
+    fn clipboard_text_and_image() {
+        assert_eq!(
+            ServerMessage::parse_text(r#"{"t":"clip","d":"hello, 世界\n📝"}"#),
+            Some(ServerMessage::Clipboard("hello, 世界\n📝".into()))
+        );
+        let png = Bytes::from_static(b"\x89PNG\r\n\x1a\n");
+        for msg in as_bytes_and_slice(&[&[4][..], &png].concat()) {
+            assert_eq!(
+                ServerMessage::parse_binary(msg),
+                Some(ServerMessage::ClipboardImage(png.clone()))
+            );
+        }
+    }
+
+    #[test]
+    fn audio_keeps_the_whole_opus_packet() {
+        let packet = Bytes::from_static(&[2, 0xf8, 0xff, 0xfe]);
+        assert_eq!(
+            ServerMessage::parse_binary(packet.clone()),
+            Some(ServerMessage::Audio(packet.slice(1..)))
+        );
+    }
+
+    #[test]
+    fn video_header() {
+        // Keyframe and paintover, pipeline time 123, stripe 2 of 4, 3 updates.
+        let msg = [
+            1, 3, 0xfe, 0xed, 0xbe, 0xef, 0, 0, 0, 123, 2, 4, 3, 0, 4, 0xb0,
+            0, 0, 1, 0x65,
+        ];
+        for data in as_bytes_and_slice(&msg) {
+            assert_eq!(
+                ServerMessage::parse_binary(data),
+                Some(ServerMessage::Video(VideoPacket {
+                    keyframe: true,
+                    frame: 0xfeed_beef,
+                    stripe: 2,
+                    parts: 3,
+                    y: 1200,
+                    payload: Bytes::from_static(&[0, 0, 1, 0x65]),
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_pixels_and_hidden_cursor() {
+        let msg = Bytes::from_static(&[
+            3, 0, 0, 2, 0, 1, 0, 1, 0, 0, 0, 0, 0, 7, 1, 2, 3, 4, 5, 6, 7, 8,
+        ]);
+        assert_eq!(
+            ServerMessage::parse_binary(msg.clone()),
+            Some(ServerMessage::Cursor(CursorImage {
+                width: 2,
+                height: 1,
+                hot_x: 1,
+                hot_y: 0,
+                rgba: msg.slice(14..),
+            }))
+        );
+        let hidden = Bytes::from_static(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            ServerMessage::parse_binary(hidden),
+            Some(ServerMessage::Cursor(c)) if c.is_hidden()
+        ));
+    }
+
+    #[test]
+    fn truncated_and_hostile_binary() {
+        for whole in [
+            Bytes::from_static(&[1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1]),
+            Bytes::from_static(&[3, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]),
+            Bytes::from_static(&[4, 1]),
+        ] {
+            for n in 0..whole.len() {
+                assert_eq!(ServerMessage::parse_binary(whole.slice(..n)), None);
+            }
+            assert!(ServerMessage::parse_binary(whole).is_some());
+        }
+        for bad in [
+            &[0xff][..],
+            &[1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], // no parts
+            &[3, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0], // huge cursor
+            &[3, 0, 128, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0], // 4 GiB
+        ] {
+            assert_eq!(ServerMessage::parse_binary(Bytes::copy_from_slice(bad)), None);
+        }
+
+        // Reproducible short packets, including unknown tags.
+        let mut seed = 0x1234_5678u32;
+        for i in 0..2000 {
+            let mut data = vec![0; 1 + i % 41];
+            data[0] = (i % 6) as u8;
+            for byte in &mut data[1..] {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *byte = seed as u8;
+            }
+            let _ = ServerMessage::parse_binary(data.into());
+        }
+    }
 }
