@@ -15,7 +15,8 @@ use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, protocol::WebSocketConfig,
@@ -84,12 +85,12 @@ pub trait Sink: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct Connection {
     control: UnboundedSender<Control>,
+    stop: watch::Sender<()>,
     open: Outbox,
 }
 
 enum Control {
     Start,
-    Stop,
     Retry,
     Video(bool),
     Preview(bool),
@@ -98,24 +99,45 @@ enum Control {
 
 /// Each socket has its own queue. Nothing sent while offline can reach a later socket.
 #[derive(Clone, Default)]
-struct Outbox(Arc<Mutex<Option<UnboundedSender<Message>>>>);
+struct Outbox(Arc<Mutex<Option<Arc<Queue>>>>);
+
+struct Queue {
+    tx: mpsc::Sender<(Message, OwnedSemaphorePermit)>,
+    bytes: Arc<Semaphore>,
+    overflow: Arc<Notify>,
+}
+
+impl Queue {
+    fn send(&self, message: Message) {
+        // Never block a decoder or silently lose a key release. Reconnect if the
+        // peer can't keep up, even if the writer is stuck inside a send.
+        let size = u32::try_from(message.len()).unwrap_or(u32::MAX);
+        if let Ok(permit) = self.bytes.clone().try_acquire_many_owned(size)
+            && self.tx.try_send((message, permit)).is_ok()
+        {
+            return;
+        }
+        self.overflow.notify_one();
+    }
+}
 
 impl Outbox {
-    fn send(&self, message: Message) {
-        if let Some(tx) = &*self.0.lock() {
-            let _ = tx.send(message);
+    fn command(&self, command: Command) {
+        // Choose the socket before copying a potentially large clipboard.
+        let queue = self.0.lock().clone();
+        if let Some(queue) = queue {
+            queue.send(Message::text(command.text()));
         }
     }
 
-    fn command(&self, command: Command) {
-        self.send(Message::text(command.text()));
-    }
-
     fn binary(&self, tag: u8, data: Bytes) {
+        let Some(queue) = self.0.lock().clone() else {
+            return;
+        };
         let mut frame = Vec::with_capacity(data.len() + 1);
         frame.push(tag);
         frame.extend_from_slice(&data);
-        self.send(Message::binary(frame));
+        queue.send(Message::binary(frame));
     }
 }
 
@@ -131,8 +153,10 @@ impl Connection {
     ) -> Self {
         let (control, inbox) = mpsc::unbounded_channel();
         let open = Outbox::default();
+        let (stop, stopped) = watch::channel(());
         let worker = Worker {
             inbox,
+            stopped,
             open: open.clone(),
             sink,
             timeout,
@@ -148,7 +172,11 @@ impl Connection {
             mac: machine.os.as_deref() == Some("macos"),
         };
         rt.spawn(worker.run(machine, password));
-        Self { control, open }
+        Self {
+            control,
+            stop,
+            open,
+        }
     }
 
     pub fn start(&self) {
@@ -156,7 +184,8 @@ impl Connection {
     }
 
     pub fn stop(&self) {
-        let _ = self.control.send(Control::Stop);
+        let _ = self.stop.send(());
+        *self.open.0.lock() = None;
     }
 
     /// Tries again now. A connection that works is left alone.
@@ -185,6 +214,7 @@ impl Connection {
         let sender = self.open.0.lock().clone()?;
         Some(Self {
             control: self.control.clone(),
+            stop: self.stop.clone(),
             open: Outbox(Arc::new(Mutex::new(Some(sender)))),
         })
     }
@@ -240,6 +270,7 @@ async fn connect(machine: &Machine, password: &str) -> Option<Socket> {
 
 struct Worker {
     inbox: UnboundedReceiver<Control>,
+    stopped: watch::Receiver<()>,
     open: Outbox,
     sink: Arc<dyn Sink>,
     timeout: Duration,
@@ -283,11 +314,16 @@ impl Worker {
 
     async fn run(mut self, machine: Machine, password: String) {
         loop {
-            match self.inbox.recv().await {
+            let input = tokio::select! {
+                biased;
+                _ = self.stopped.changed() => return,
+                input = self.inbox.recv() => input,
+            };
+            match input {
                 Some(Control::Start) => break,
                 Some(Control::Video(on)) => self.video = on,
                 Some(Control::Preview(on)) => self.overview = on,
-                None | Some(Control::Stop) => return,
+                None => return,
                 _ => {}
             }
         }
@@ -307,6 +343,10 @@ impl Worker {
             self.end_preview();
             self.end_stream();
             self.hello = None;
+            // Closing the outbox can wake the writer before the stop branch wins.
+            if !matches!(self.stopped.has_changed(), Ok(false)) {
+                break;
+            }
             let next = match result {
                 Ok(()) => self.lost(&machine, &password).await,
                 Err(interrupt) => Err(interrupt),
@@ -326,6 +366,8 @@ impl Worker {
         tokio::pin!(future);
         loop {
             tokio::select! {
+                biased;
+                _ = self.stopped.changed() => return Err(Interrupt::Stop),
                 input = self.inbox.recv() => self.control(input)?,
                 result = &mut future => return Ok(result),
             }
@@ -359,29 +401,51 @@ impl Worker {
     }
 
     async fn session(&mut self, machine: &Machine, password: &str) -> Result<(), Interrupt> {
-        let deadline = Instant::now() + self.timeout;
-        self.deadline = Some(deadline);
-        let handshake = timeout_at(deadline, connect(machine, password));
+        self.deadline = Instant::now().checked_add(self.timeout);
+        let handshake = timeout(self.timeout, connect(machine, password));
         let Ok(Some(socket)) = self.wait(handshake).await? else {
             return Ok(());
         };
 
         let (mut writer, mut reader) = socket.split();
-        let (send, mut commands) = mpsc::unbounded_channel();
-        let _ = send.send(Message::text(Command::Video(self.video).text()));
-        *self.open.0.lock() = Some(send);
+        let (tx, mut commands) = mpsc::channel(8192);
+        let overflow = Arc::new(Notify::new());
+        let queue = Arc::new(Queue {
+            tx,
+            bytes: Arc::new(Semaphore::new(64 << 20)),
+            overflow: overflow.clone(),
+        });
+        queue.send(Message::text(Command::Video(self.video).text()));
+        {
+            let mut open = self.open.0.lock();
+            if !matches!(self.stopped.has_changed(), Ok(false)) {
+                return Err(Interrupt::Stop);
+            }
+            *open = Some(queue);
+        }
         // Poll writes independently so a large clipboard image can't stall
         // the reader, the watchdog or a request to stop.
         let write = async move {
-            while let Some(message) = commands.recv().await {
-                if writer.send(message).await.is_err() {
+            while let Some((message, _permit)) = commands.recv().await {
+                let sent = timeout(Duration::from_secs(10), writer.send(message)).await;
+                if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
             }
         };
         tokio::pin!(write);
+        let overflowed = overflow.notified();
+        tokio::pin!(overflowed);
         loop {
+            if !matches!(self.stopped.has_changed(), Ok(false)) {
+                return Err(Interrupt::Stop);
+            }
+            if self.deadline.is_some_and(|at| Instant::now() >= at) {
+                return Ok(());
+            }
             tokio::select! {
+                _ = self.stopped.changed() => return Err(Interrupt::Stop),
+                _ = &mut overflowed => return Ok(()),
                 input = self.inbox.recv() => self.control(input)?,
                 _ = &mut write => return Ok(()),
                 _ = until(self.deadline) => return Ok(()),
@@ -396,6 +460,9 @@ impl Worker {
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
                         _ => continue, // tungstenite handles WebSocket ping/pong.
                     };
+                    if !matches!(self.stopped.has_changed(), Ok(false)) {
+                        return Err(Interrupt::Stop);
+                    }
                     if let Some(message) = parsed
                         && !self.receive(message)
                     {
@@ -409,7 +476,7 @@ impl Worker {
     fn control(&mut self, input: Option<Control>) -> Result<(), Interrupt> {
         use ConnectionState::*;
         match input {
-            None | Some(Control::Stop) => return Err(Interrupt::Stop),
+            None => return Err(Interrupt::Stop),
             Some(Control::Retry) if self.state != Connected || self.deadline.is_some() => {
                 return Err(Interrupt::Retry);
             }
@@ -467,6 +534,12 @@ impl Worker {
             ServerMessage::Video(packet) => {
                 if let Some(id) = self.stream
                     && (self.video || self.preview.is_some())
+                    && let Some(hello) = &self.hello
+                    && packet.parts <= hello.stripes.len()
+                    && hello
+                        .stripes
+                        .get(packet.stripe)
+                        .is_some_and(|s| s.y == packet.y)
                 {
                     let (frame, parts) = (packet.frame, packet.parts);
                     self.sink.video(id, packet);
@@ -493,12 +566,15 @@ impl Worker {
 
     fn start_stream(&mut self) {
         let Some(hello) = &self.hello else { return };
+        // A resize replaces the stream, but it isn't a first picture. Give a
+        // fresh timeout only after the handshake or an actual presentation.
+        if self.video && (self.stream.is_none() || self.deadline.is_none()) {
+            self.deadline = Instant::now().checked_add(self.timeout);
+        }
         let stream = VideoStream::new(hello);
         self.stream = Some(stream.id);
         self.sink.stream_began(stream);
-        if self.video {
-            self.deadline = Some(Instant::now() + self.timeout);
-        } else {
+        if !self.video {
             self.deadline = None;
             self.attempt = 0;
         }
@@ -529,23 +605,36 @@ impl Worker {
 #[test]
 fn asynchronous_senders_do_not_follow_a_reconnect() {
     let (control, _) = mpsc::unbounded_channel();
+    let queue = || {
+        let (tx, rx) = mpsc::channel(4);
+        let (bytes, overflow) = (Arc::new(Semaphore::new(1024)), Arc::default());
+        (
+            Arc::new(Queue {
+                tx,
+                bytes,
+                overflow,
+            }),
+            rx,
+        )
+    };
     let connection = Connection {
         control,
+        stop: watch::channel(()).0,
         open: Outbox::default(),
     };
     assert!(connection.current_socket().is_none());
-    let (first, mut old) = mpsc::unbounded_channel();
+    let (first, mut old) = queue();
     *connection.open.0.lock() = Some(first);
     let bound = connection.current_socket().unwrap();
     bound.send(Command::Microphone(true));
-    assert_eq!(old.try_recv().unwrap(), Message::text("mi,1"));
+    assert_eq!(old.try_recv().unwrap().0, Message::text("mi,1"));
     drop(old);
-    let (second, mut new) = mpsc::unbounded_channel();
+    let (second, mut new) = queue();
     *connection.open.0.lock() = Some(second);
     bound.send_microphone(Bytes::from_static(b"late"));
     bound.send_clipboard_image(Bytes::from_static(b"late"));
     connection.send(Command::Video(true));
-    assert_eq!(new.try_recv().unwrap(), Message::text("v,1"));
+    assert_eq!(new.try_recv().unwrap().0, Message::text("v,1"));
 }
 
 #[cfg(test)]

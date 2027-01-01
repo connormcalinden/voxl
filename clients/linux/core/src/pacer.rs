@@ -65,7 +65,10 @@ mod tests {
         let still = [0, 151, 168, 185];
         assert_eq!(frames([0], 1), None);
         assert_eq!(frames(still, 1), None);
-        assert_eq!(frames(still.into_iter().chain((3..=40).map(|i| i * 500)), 1), None);
+        assert_eq!(
+            frames(still.into_iter().chain((3..=40).map(|i| i * 500)), 1),
+            None
+        );
         assert_eq!(frames([0, 250, 500, 750, 1000], 1), None);
     }
 
@@ -79,7 +82,9 @@ mod tests {
 
     #[test]
     fn still_desktop_starts_moving() {
-        let times = [0, 151, 168, 185].into_iter().chain((0..60).map(|i| 5000 + i * 16));
+        let times = [0, 151, 168, 185]
+            .into_iter()
+            .chain((0..60).map(|i| 5000 + i * 16));
         assert_eq!(frames(times, 1), Some(8));
     }
 }

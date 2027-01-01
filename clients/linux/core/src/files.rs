@@ -108,7 +108,7 @@ impl FileClient {
         }
     }
 
-    async fn answer<T: DeserializeOwned>(
+    async fn answer<T: DeserializeOwned + Send + 'static>(
         &self,
         request: FileRequest,
         patience: Duration,
@@ -116,10 +116,15 @@ impl FileClient {
         let mut exchange = self.exchange(request);
         exchange.patience = patience;
         let body = exchange.run(Transfer::Message).await?;
-        decode(&body)
+        tokio::task::spawn_blocking(move || decode(&body))
+            .await
+            .map_err(|_| TransferProblem::malformed())?
     }
 
     pub async fn list(&self, folder: &str) -> Result<RemoteFolder, TransferProblem> {
+        if folder.len() > 4096 {
+            return Err(TransferProblem::malformed());
+        }
         self.answer(FileRequest::list(folder), self.patience).await
     }
 
@@ -132,6 +137,7 @@ impl FileClient {
             .await
             .ok()?
             .batch
+            .filter(|s| is_token(s))
     }
 
     pub async fn finish_drop(&self, batch: &str, files: &[Saved]) -> bool {
@@ -139,7 +145,13 @@ impl FileClient {
         struct Answer {
             dropped: bool,
         }
-        let receipts: Option<Vec<_>> = files.iter().map(|f| f.receipt.as_deref()).collect();
+        if files.len() > Self::DROP_LIMIT || !is_token(batch) {
+            return false;
+        }
+        let receipts: Option<Vec<_>> = files
+            .iter()
+            .map(|f| f.receipt.as_deref().filter(|s| is_token(s)))
+            .collect();
         let Some(receipts) = receipts.filter(|v| !v.is_empty()) else {
             return false;
         };
@@ -155,12 +167,20 @@ impl FileClient {
         meter: &TransferMeter,
     ) -> Result<Saved, TransferProblem> {
         let file = UploadFile::open(&item.path).await?;
+        if file.size != item.size {
+            return Err(TransferProblem::Changed);
+        }
         let request = FileRequest::upload(&item.name, &item.folder, file.size, batch);
         let body = self
             .exchange(request)
             .run(Transfer::Upload(file, meter))
             .await?;
-        decode(&body)
+        let mut saved: Saved = decode(&body)?;
+        saved.receipt = saved.receipt.filter(|s| is_token(s));
+        if saved.path.len() > 4096 {
+            return Err(TransferProblem::malformed());
+        }
+        Ok(saved)
     }
 
     pub async fn download(
@@ -170,9 +190,15 @@ impl FileClient {
         destination: Destination,
         meter: &TransferMeter,
     ) -> Result<PathBuf, TransferProblem> {
+        if folder.len() > 4096 || remote.name.len() > 1024 {
+            return Err(TransferProblem::malformed());
+        }
         // Record only the origin, never credentials, a query or the remote path.
         let origin = self.access.machine.url.origin().ascii_serialization();
         let mut partial = PartialFile::new(destination, origin).await?;
+        if !remote.is_folder {
+            partial.limit(remote.size);
+        }
         let request = FileRequest::download(&RemotePath::join(folder, &remote.name));
         let mut started = false;
         match self
@@ -228,6 +254,10 @@ impl MachineAccess {
             })
     }
 
+    pub(crate) fn refusal(&self, status: u16, body: &[u8]) -> TransferProblem {
+        TransferProblem::answer(status, body, &self.password)
+    }
+
     pub(crate) fn head(&self, request: &FileRequest) -> Result<Vec<u8>, TransferProblem> {
         if self.password.chars().any(char::is_control) {
             return Err(TransferProblem::SignInRefused);
@@ -262,6 +292,10 @@ pub(crate) struct FileRequest {
     headers: String,
     pub body: Vec<u8>,
     length: u64,
+}
+
+fn is_token(s: &str) -> bool {
+    (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn encode(value: &str) -> String {
@@ -300,9 +334,7 @@ impl FileRequest {
         }
         let mut headers =
             "X-Voxl-Upload: 1\r\nContent-Type: application/octet-stream\r\n".to_owned();
-        if let Some(token) = batch.filter(|s| {
-            (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
-        }) {
+        if let Some(token) = batch.filter(|s| is_token(s)) {
             let _ = write!(headers, "X-Voxl-Drop-Batch: {token}\r\n");
         }
         Self {
@@ -343,7 +375,12 @@ impl From<Listing> for RemoteFolder {
         let mut entries: Vec<_> = listing
             .entries
             .into_iter()
-            .filter(|f| !matches!(f.name.as_str(), "" | "." | "..") && !f.name.contains('/'))
+            .take(Self::LIMIT)
+            .filter(|f| {
+                !matches!(f.name.as_str(), "" | "." | "..")
+                    && f.name.len() <= 1024
+                    && !f.name.contains(['/', '\0'])
+            })
             .map(|f| (f.name.to_lowercase(), f))
             .collect();
         entries.sort_by(|(an, a), (bn, b)| {
@@ -606,7 +643,10 @@ mod tests {
         );
         client
             .download(
-                &remote("a"),
+                &RemoteFile {
+                    size: 128,
+                    ..remote("a")
+                },
                 "",
                 Destination::new(home.path(), "b", Conflict::Stop),
                 &TransferMeter::default(),
@@ -846,8 +886,13 @@ mod tests {
         let meter = TransferMeter::default();
         let progress = meter.clone();
         let dest = Destination::new(home.path(), "a", Conflict::Stop);
-        let task =
-            tokio::spawn(async move { client.download(&remote("a"), "", dest, &progress).await });
+        let task = tokio::spawn(async move {
+            let file = RemoteFile {
+                size: 10,
+                ..remote("a")
+            };
+            client.download(&file, "", dest, &progress).await
+        });
         timeout(Duration::from_secs(3), async {
             while meter.done() != 5 {
                 sleep(Duration::from_millis(5)).await;
@@ -899,8 +944,9 @@ mod tests {
             reply(413, r#"{"error":"file is too large"}"#)
         })
         .await?;
-        let upload = item(home.path(), b"").await?;
-        fs::File::create(&upload.path)?.set_len(40_000_000)?;
+        let mut upload = item(home.path(), b"").await?;
+        upload.size = 40_000_000;
+        fs::File::create(&upload.path)?.set_len(upload.size)?;
         let meter = TransferMeter::default();
         assert_eq!(
             server.client().upload(&upload, None, &meter).await,
@@ -913,6 +959,69 @@ mod tests {
             Err(TransferProblem::Vanished)
         );
         assert_eq!(server.requests.lock().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_errors_do_not_echo_the_password() -> Test {
+        let server = Server::new(reply(400, r#"{"error":"Bearer synth\u0065tic"}"#)).await?;
+        let error = server.client().list("").await.unwrap_err();
+        assert!(!format!("{error:?}").contains("synthetic"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_upload_size_is_checked_before_connecting() -> Test {
+        let server = Server::new(reply(200, r#"{"path":"a"}"#)).await?;
+        let home = tempfile::tempdir()?;
+        let upload = item(home.path(), b"old").await?;
+        fs::write(&upload.path, b"replacement")?;
+        assert_eq!(
+            server
+                .client()
+                .upload(&upload, None, &TransferMeter::default())
+                .await,
+            Err(TransferProblem::Changed)
+        );
+        assert!(server.requests.lock().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_cannot_grow_past_the_listing() -> Test {
+        let home = tempfile::tempdir()?;
+        for answer in [
+            reply(200, "0123456789"),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n"
+                .into(),
+        ] {
+            let server = Server::new(answer).await?;
+            let dest = Destination::new(home.path(), "a", Conflict::Replace);
+            let result = server
+                .client()
+                .download(&remote("a"), "", dest, &TransferMeter::default())
+                .await;
+            assert_eq!(result, Err(TransferProblem::Changed));
+            assert_eq!(home.path().read_dir()?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listing_limits_are_enforced_before_display() {
+        let mut entries = vec![remote("a"); RemoteFolder::LIMIT + 3];
+        entries[0] = remote("a\0b");
+        entries[1] = remote(&"a".repeat(4096));
+        let folder = RemoteFolder::from(Listing { entries });
+        assert!(folder.files.len() <= RemoteFolder::LIMIT);
+        assert!(folder.files.iter().all(|f| f.name == "a"));
+    }
+
+    #[tokio::test]
+    async fn a_drop_token_cannot_amplify_across_an_upload_batch() -> Test {
+        let server =
+            Server::new(reply(200, &json!({"batch":"x".repeat(10000)}).to_string())).await?;
+        assert!(server.client().start_drop(0, 0).await.is_none());
         Ok(())
     }
 }

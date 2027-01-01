@@ -59,6 +59,13 @@ pub(crate) async fn diagnose(machine: &Machine, password: &str) -> Option<Connec
     match get(&machine.url, request).await {
         Ok(reply) if reply.status == 200 => None,
         Ok(reply) if reply.status == 401 => Some(ConnectionState::WrongPassword),
+        Ok(reply)
+            if reply.status == 403 && !password.is_empty() && reply.body.contains(password) =>
+        {
+            Some(ConnectionState::Refused(
+                "The machine refused the connection.".into(),
+            ))
+        }
         result => Some(failure(result)),
     }
 }
@@ -69,7 +76,11 @@ fn failure(result: Result<Reply, trust::Error>) -> ConnectionState {
         Err(trust::Error::UnknownCertificate(hash)) => UnknownCertificate(hash),
         Err(trust::Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionRefused => NotRunning,
         Err(_) => Unreachable,
-        Ok(reply) if reply.status == 403 => Refused(reply.body),
+        Ok(reply) if reply.status == 403 => Refused(
+            reply
+                .body
+                .replace(|c: char| c.is_control() || crate::names::is_format(c), " "),
+        ),
         Ok(_) => NotRunning,
     }
 }
@@ -113,7 +124,11 @@ async fn get(url: &Url, request: Request<'_>) -> Result<Reply, trust::Error> {
         stream.write_all(head.as_bytes()).await?;
         stream.flush().await?;
         let (status, body) = read_reply(stream).await?;
-        Ok(Reply { status, body, certificate })
+        Ok(Reply {
+            status,
+            body,
+            certificate,
+        })
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
@@ -209,7 +224,10 @@ mod tests {
         for (response, expected) in [
             ("200 OK\r\n\r\n<html>", NotRunning),
             ("502 Bad Gateway\r\n\r\n", NotRunning),
-            ("403 Forbidden\r\n\r\nnot this host", Refused("not this host".into())),
+            (
+                "403 Forbidden\r\n\r\nnot this host",
+                Refused("not this host".into()),
+            ),
             ("401 Unauthorized\r\n\r\n", NotRunning),
         ] {
             let (machine, _) = server(response).await?;
@@ -226,11 +244,21 @@ mod tests {
     #[tokio::test]
     async fn no_redirects_or_injected_headers() -> io::Result<()> {
         let other = TcpListener::bind("127.0.0.1:0").await?;
-        let response = format!("302 Found\r\nLocation: http://{}/healthz\r\n\r\n", other.local_addr()?);
+        let response = format!(
+            "302 Found\r\nLocation: http://{}/healthz\r\n\r\n",
+            other.local_addr()?
+        );
         let (machine, _) = server(&response).await?;
         assert_eq!(problem(&machine).await, Some(ConnectionState::NotRunning));
-        assert_eq!(diagnose(&machine, "a\r\nX: b").await, Some(ConnectionState::WrongPassword));
-        assert!(timeout(Duration::from_millis(20), other.accept()).await.is_err());
+        assert_eq!(
+            diagnose(&machine, "a\r\nX: b").await,
+            Some(ConnectionState::WrongPassword)
+        );
+        assert!(
+            timeout(Duration::from_millis(20), other.accept())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -258,9 +286,20 @@ mod tests {
         let found = find(&address).await.expect("server");
         assert_eq!(found.url, secure.url);
         assert_eq!(found.certificate.as_ref(), Some(&hash));
-        assert_eq!(problem(&secure).await, Some(ConnectionState::UnknownCertificate(hash)));
+        assert_eq!(
+            problem(&secure).await,
+            Some(ConnectionState::UnknownCertificate(hash))
+        );
         assert_public(&task.await??);
         assert_public(&request.await??);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refusal_does_not_repeat_a_password() -> io::Result<()> {
+        let (machine, _) = server("403 Forbidden\r\n\r\nBearer synthetic").await?;
+        let problem = diagnose(&machine, "synthetic").await;
+        assert!(!format!("{problem:?}").contains("synthetic"));
         Ok(())
     }
 }

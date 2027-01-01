@@ -110,6 +110,9 @@ impl ServerMessage {
             "hello" => Hello::parse(text).map(Self::Hello),
             "ping" => {
                 let stamp = m.s?.get();
+                if stamp.len() > 256 {
+                    return None;
+                }
                 // Never round a timestamp through a floating-point number.
                 let stamp = if stamp.starts_with('"') {
                     serde_json::from_str(stamp).ok()?
@@ -118,7 +121,11 @@ impl ServerMessage {
                 };
                 Some(Self::Ping(stamp))
             }
-            "clip" => Some(Self::Clipboard(serde_json::from_str(m.d?.get()).ok()?)),
+            "clip" => {
+                let text: String = serde_json::from_str(m.d?.get()).ok()?;
+                (text.len() <= crate::clipboard::ClipboardItem::MAX_BYTES)
+                    .then_some(Self::Clipboard(text))
+            }
             "mic" => Some(Self::Microphone(serde_json::from_str(m.on?.get()).ok()?)),
             "close" => Some(Self::Close),
             _ => None,
@@ -129,9 +136,11 @@ impl ServerMessage {
     pub fn parse_binary(b: Bytes) -> Option<Self> {
         match *b.first()? {
             1 => VideoPacket::parse(b).map(Self::Video),
-            2 => Some(Self::Audio(b.slice(1..))),
+            2 if (2..=4001).contains(&b.len()) => Some(Self::Audio(b.slice(1..))),
             3 => CursorImage::parse(b).map(Self::Cursor),
-            4 if b.len() > 1 => Some(Self::ClipboardImage(b.slice(1..))),
+            4 if (2..=crate::clipboard::ClipboardItem::MAX_BYTES + 1).contains(&b.len()) => {
+                Some(Self::ClipboardImage(b.slice(1..)))
+            }
             _ => None,
         }
     }
@@ -151,17 +160,38 @@ impl Hello {
             files: Option<&'a RawValue>,
             mic: Option<bool>,
         }
+        // A hello describes the desktop and is copied into the session and saved library.
+        if text.len() > 64 << 10 {
+            return None;
+        }
         let r: Raw = serde_json::from_str(text).ok()?;
+        if r.w == 0
+            || r.h == 0
+            || r.w > 65535
+            || r.h > 65535
+            || u64::from(r.w) * u64::from(r.h) > 8192 * 8192
+            || r.os
+                .as_ref()
+                .is_some_and(|s| s.len() > 64 || s.contains(char::is_control))
+        {
+            return None;
+        }
         let mut stripes = r.stripes.unwrap_or_default();
         if stripes.is_empty() {
             stripes.push(Stripe { y: 0, height: r.h });
         }
-        // The video header has a one-byte stripe count and a two-byte offset.
-        if stripes.len() > u8::MAX as usize
-            || stripes.iter().any(|s| {
-                s.y > u16::MAX as u32 || s.y.checked_add(s.height).is_none_or(|end| end > r.h)
-            })
-        {
+        // As in the server's stripe_layout: at most 16 adjacent, nonempty bands.
+        if stripes.len() > 16 {
+            return None;
+        }
+        let mut y = 0;
+        for stripe in &stripes {
+            if stripe.y != y || stripe.height == 0 {
+                return None;
+            }
+            y = stripe.y.checked_add(stripe.height)?;
+        }
+        if y != r.h {
             return None;
         }
         let read_only = r.read_only.unwrap_or_default();
@@ -241,7 +271,7 @@ impl CursorImage {
             .checked_mul(height as usize)?
             .checked_mul(4)?
             .checked_add(14)?;
-        (b.len() >= end).then(|| Self {
+        (b.len() == end && width <= 1024 && height <= 1024).then(|| Self {
             width,
             height,
             hot_x: u16_at(&b, 6),
@@ -615,5 +645,24 @@ mod tests {
             }
             let _ = ServerMessage::parse_binary(data.into());
         }
+    }
+
+    #[test]
+    fn hostile_metadata_does_not_reach_the_decoder_or_saved_machines() {
+        for text in [
+            r#"{"t":"hello","w":4294967295,"h":10}"#,
+            r#"{"t":"hello","w":10,"h":10,"stripes":[[0,10],[0,10]]}"#,
+            r#"{"t":"hello","w":10,"h":10,"stripes":[[0,0]]}"#,
+            &format!(
+                r#"{{"t":"hello","w":10,"h":10,"os":"{}"}}"#,
+                "x".repeat(100000)
+            ),
+            &format!(r#"{{"t":"ping","s":"{}"}}"#, "x".repeat(100000)),
+        ] {
+            assert!(ServerMessage::parse_text(text).is_none());
+        }
+        let mut cursor = vec![0; 1024 * 1024];
+        cursor[0] = 3;
+        assert!(ServerMessage::parse_binary(cursor.into()).is_none());
     }
 }

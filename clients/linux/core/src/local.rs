@@ -55,7 +55,7 @@ pub struct ScratchFolder {
 impl ScratchFolder {
     pub fn new(folder: &Path) -> Result<Self, TransferProblem> {
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY;
-        let parent = fs::open(folder, flags, Mode::empty())?;
+        let parent: OwnedFd = crate::upload::open(folder, true)?.into();
         let name = format!(".voxl-{}", Uuid::new_v4());
         fs::mkdirat(&parent, &name, Mode::RWXU)?;
         let dir = match fs::openat(&parent, &name, flags | OFlags::NOFOLLOW, Mode::empty()) {
@@ -65,6 +65,11 @@ impl ScratchFolder {
                 return Err(e.into());
             }
         };
+        // In a shared parent someone can swap the directory between mkdirat and openat.
+        let info = fs::fstat(&dir)?;
+        if info.st_uid != rustix::process::geteuid().as_raw() || info.st_mode & 0o077 != 0 {
+            return Err(TransferProblem::Changed);
+        }
         Ok(Self {
             path: folder.join(&name),
             parent,
@@ -87,10 +92,23 @@ impl ScratchFolder {
     }
 }
 
+// Keep cleanup and publication synchronous with cancellation. On the app's
+// multi-thread runtime let another worker take over while the filesystem blocks.
+fn filesystem<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|rt| rt.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 impl Drop for ScratchFolder {
     fn drop(&mut self) {
-        let _ = fs::unlinkat(&self.dir, PART, AtFlags::empty());
-        let _ = fs::unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR);
+        filesystem(|| {
+            let _ = fs::unlinkat(&self.dir, PART, AtFlags::empty());
+            let _ = fs::unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR);
+        });
     }
 }
 
@@ -98,6 +116,8 @@ pub(crate) struct PartialFile {
     destination: Destination,
     scratch: ScratchFolder,
     file: File,
+    remaining: Option<u64>,
+    available: u64,
 }
 
 impl PartialFile {
@@ -118,7 +138,12 @@ impl PartialFile {
                 origin.as_bytes(),
                 fs::XattrFlags::empty(),
             );
+            let available = fs::fstatvfs(&fd)
+                .map(|disk| disk.f_bavail.saturating_mul(disk.f_frsize))
+                .unwrap_or(u64::MAX);
             Ok(Self {
+                remaining: None,
+                available: available.saturating_sub((available / 100).min(256 << 20)),
                 destination,
                 scratch,
                 file: File::from_std(fd.into()),
@@ -128,16 +153,28 @@ impl PartialFile {
         .map_err(std::io::Error::other)?
     }
 
+    pub fn limit(&mut self, size: u64) {
+        self.remaining = Some(size);
+    }
+
     pub fn reserve(&self, size: u64) -> Result<(), TransferProblem> {
-        if let Ok(disk) = fs::fstatvfs(&self.file)
-            && disk.f_bavail.saturating_mul(disk.f_frsize) < size
-        {
+        if self.remaining.is_some_and(|left| size > left) {
+            return Err(TransferProblem::Changed);
+        }
+        // Leave headroom even for an archive streamed without a Content-Length.
+        if size > self.available {
             return Err(TransferProblem::LocalIsFull);
         }
         Ok(())
     }
 
     pub async fn write(&mut self, data: &[u8]) -> Result<(), TransferProblem> {
+        let size = data.len() as u64;
+        self.reserve(size)?;
+        self.available -= size;
+        if let Some(left) = &mut self.remaining {
+            *left -= size;
+        }
         self.file.write_all(data).await?;
         Ok(())
     }
@@ -145,7 +182,15 @@ impl PartialFile {
     pub async fn finish(mut self) -> Result<PathBuf, TransferProblem> {
         self.file.flush().await?;
         self.file.sync_all().await?;
-        drop(self.file);
+        filesystem(|| self.publish())
+    }
+
+    fn publish(self) -> Result<PathBuf, TransferProblem> {
+        let open = fs::fstat(&self.file)?;
+        let named = fs::statat(&self.scratch.dir, PART, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (open.st_dev, open.st_ino) != (named.st_dev, named.st_ino) {
+            return Err(TransferProblem::Changed);
+        }
         // Keep publication synchronous. A detached blocking task could otherwise
         // finish a rename after cancellation. Never inherit a replaced file's mode.
         let dest = self.destination;
@@ -207,6 +252,20 @@ mod tests {
         assert!(fs::read(one)? == b"one" && fs::read(two)? == b"two");
         assert!(home.path().join("a.txt").is_file() && home.path().join("a 2.txt").is_file());
         assert_eq!(home.path().read_dir()?.count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_swapped_partial_cannot_publish_a_link() -> Result<(), TransferProblem> {
+        let home = tempfile::tempdir()?;
+        let dest = Destination::new(home.path(), "a", Conflict::Replace);
+        let mut part = PartialFile::new(dest, String::new()).await?;
+        part.write(b"complete").await?;
+        let path = part.scratch.path.join(PART);
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink("elsewhere", &path)?;
+        assert!(part.finish().await.is_err());
+        assert_eq!(home.path().read_dir()?.count(), 0);
         Ok(())
     }
 }

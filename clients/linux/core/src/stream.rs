@@ -115,7 +115,7 @@ impl<P> StreamCanvas<P> {
 
     /// Reject late pictures from an old decoder and stripes outside the layout.
     pub fn add(&mut self, picture: P, stripe: usize, stream: u64) -> bool {
-        if self.stream().map(|s| s.id) != Some(stream) {
+        if self.ended || self.stream().map(|s| s.id) != Some(stream) {
             return false;
         }
         let Some(slot) = self.pictures.get_mut(stripe) else {
@@ -267,16 +267,18 @@ pub fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         data.len()
     }
     let mut rest = &data[start_code(data)..];
-    std::iter::from_fn(move || loop {
-        let payload = rest.get(3..)?;
-        let (mut unit, next) = payload.split_at(start_code(payload));
-        rest = next;
-        // A four-byte start code leaves one extra zero on the preceding unit.
-        while let Some(shorter) = unit.strip_suffix(&[0]) {
-            unit = shorter;
-        }
-        if !unit.is_empty() {
-            return Some(unit);
+    std::iter::from_fn(move || {
+        loop {
+            let payload = rest.get(3..)?;
+            let (mut unit, next) = payload.split_at(start_code(payload));
+            rest = next;
+            // A four-byte start code leaves one extra zero on the preceding unit.
+            while let Some(shorter) = unit.strip_suffix(&[0]) {
+                unit = shorter;
+            }
+            if !unit.is_empty() {
+                return Some(unit);
+            }
         }
     })
 }
@@ -363,7 +365,13 @@ mod tests {
         let mut a = FrameAssembler::<String>::new();
         a.expect(7, 2);
         assert!(a.finish(7, None).is_empty());
-        assert_eq!(a.finish(7, None), [Frame { id: 7, parts: vec![] }]);
+        assert_eq!(
+            a.finish(7, None),
+            [Frame {
+                id: 7,
+                parts: vec![]
+            }]
+        );
     }
 
     #[test]
@@ -383,7 +391,13 @@ mod tests {
         a.reset();
         assert!(a.finish(1, Some(1)).is_empty());
         a.expect(2, 1);
-        assert_eq!(a.finish(2, Some(2)), [Frame { id: 2, parts: vec![2] }]);
+        assert_eq!(
+            a.finish(2, Some(2)),
+            [Frame {
+                id: 2,
+                parts: vec![2]
+            }]
+        );
     }
 
     #[test]
@@ -413,14 +427,20 @@ mod tests {
         let padded = [&[7][..], &data].concat();
         for stream in [&data[..], &padded[1..]] {
             assert_eq!(parameter_sets(stream), (Some(sps), Some(pps)));
-            assert_eq!(nal_units(stream).collect::<Vec<_>>(), [sps, pps, slice1, slice2]);
+            assert_eq!(
+                nal_units(stream).collect::<Vec<_>>(),
+                [sps, pps, slice1, slice2]
+            );
             // Recreate the length-prefixed slices expected by the Swift decoder.
             let mut avcc = Vec::new();
             for unit in nal_units(stream).filter(|u| !matches!(u[0] & 31, 7..=9)) {
                 avcc.extend_from_slice(&(unit.len() as u32).to_be_bytes());
                 avcc.extend_from_slice(unit);
             }
-            assert_eq!(avcc, [&[0, 0, 0, 6], slice1, &[0, 0, 0, 2], slice2].concat());
+            assert_eq!(
+                avcc,
+                [&[0, 0, 0, 6], slice1, &[0, 0, 0, 2], slice2].concat()
+            );
         }
         for empty in [&[][..], short, long, &[0, 0, 1, 0, 0, 1, 0, 0]] {
             assert_eq!(nal_units(empty).next(), None);
@@ -639,5 +659,17 @@ mod tests {
         assert_eq!(screen.readiness, ready);
         assert!(screen.retries.is_empty());
         assert_eq!(screen.canvas.picture(), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_late_frame_cannot_replace_the_last_picture_after_disconnect() {
+        let mut canvas = StreamCanvas::new();
+        let video = stream("[]");
+        let id = video.id;
+        canvas.begin(video);
+        assert!(canvas.add("last", 0, id));
+        canvas.end(id);
+        assert!(!canvas.add("late", 0, id));
+        assert_eq!(canvas.picture(), Some(vec!["last"]));
     }
 }

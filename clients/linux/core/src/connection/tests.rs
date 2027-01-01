@@ -76,7 +76,11 @@ impl Client {
         connection.set_video(video);
         connection.send(Command::ReleaseAll); // Dropped before the socket is ready.
         connection.start();
-        Ok(Self { listener, connection, events })
+        Ok(Self {
+            listener,
+            connection,
+            events,
+        })
     }
 
     async fn accept(&self) -> io::Result<Socket> {
@@ -100,7 +104,10 @@ impl Client {
     }
 
     async fn next(&mut self) -> Update {
-        timeout(LIMIT, self.events.recv()).await.expect("event timeout").expect("event")
+        timeout(LIMIT, self.events.recv())
+            .await
+            .expect("event timeout")
+            .expect("event")
     }
 
     async fn state(&mut self, state: ConnectionState) {
@@ -108,7 +115,9 @@ impl Client {
     }
 
     async fn stream(&mut self) -> VideoStream {
-        let Update::Begin(stream) = self.next().await else { panic!("expected stream") };
+        let Update::Begin(stream) = self.next().await else {
+            panic!("expected stream")
+        };
         stream
     }
 
@@ -121,7 +130,10 @@ impl Client {
     async fn connected(&mut self, video: bool) -> io::Result<(Socket, VideoStream)> {
         self.state(ConnectionState::Connecting).await;
         let mut socket = self.accept().await?;
-        assert_eq!(read(&mut socket).await, Message::text(Command::Video(video).text()));
+        assert_eq!(
+            read(&mut socket).await,
+            Message::text(Command::Video(video).text())
+        );
         let stream = self.hello(&mut socket, HELLO).await;
         self.state(ConnectionState::Connected).await;
         Ok((socket, stream))
@@ -153,11 +165,18 @@ async fn upgrade(stream: trust::Stream) -> io::Result<Socket> {
 }
 
 async fn read(socket: &mut Socket) -> Message {
-    timeout(LIMIT, socket.next()).await.expect("read timeout").expect("message").expect("read")
+    timeout(LIMIT, socket.next())
+        .await
+        .expect("read timeout")
+        .expect("message")
+        .expect("read")
 }
 
 async fn send(socket: &mut Socket, message: Message) {
-    timeout(LIMIT, socket.send(message)).await.expect("send timeout").expect("send");
+    timeout(LIMIT, socket.send(message))
+        .await
+        .expect("send timeout")
+        .expect("send");
 }
 
 #[test]
@@ -276,8 +295,13 @@ async fn remote_clipboard_and_audio_arrive_in_order_even_while_hidden() -> io::R
     send(&mut socket, Message::binary(&b"\x02sound"[..])).await;
     send(&mut socket, Message::text(r#"{"t":"mic","on":false}"#)).await;
     assert!(matches!(client.next().await, Update::Event(Event::ClipboardText(t)) if t == "test"));
-    assert!(matches!(client.next().await, Update::Event(Event::ClipboardImage(b)) if b == &b"\x89PNG\r\n\x1a\n"[..]));
-    assert_eq!(client.next().await, Update::Audio(Bytes::from_static(b"sound")));
+    assert!(
+        matches!(client.next().await, Update::Event(Event::ClipboardImage(b)) if b == &b"\x89PNG\r\n\x1a\n"[..])
+    );
+    assert_eq!(
+        client.next().await,
+        Update::Audio(Bytes::from_static(b"sound"))
+    );
     assert_eq!(client.next().await, Update::Event(Event::Microphone(false)));
     Ok(())
 }
@@ -299,17 +323,29 @@ async fn pinned_websocket_sends_commands_from_other_threads_in_order() -> io::Re
         handle.send(Command::Ack(42));
         handle.send_clipboard_image(Bytes::from_static(b"png"));
         handle.send_microphone(Bytes::from_static(b"opus"));
-    }).join().expect("producer");
+    })
+    .join()
+    .expect("producer");
     client.connection.send(Command::ReleaseAll);
     assert_eq!(read(&mut socket).await, Message::text("kf"));
     assert_eq!(read(&mut socket).await, Message::text("a,42"));
     assert!(read(&mut socket).await == Message::binary(&b"\x11png"[..]));
     assert_eq!(read(&mut socket).await, Message::binary(&b"\x12opus"[..]));
     assert_eq!(read(&mut socket).await, Message::text("r"));
-    send(&mut socket, Message::text(r#"{"t":"ping","s":18446744073709551615}"#)).await;
-    assert_eq!(read(&mut socket).await, Message::text("po,18446744073709551615"));
+    send(
+        &mut socket,
+        Message::text(r#"{"t":"ping","s":18446744073709551615}"#),
+    )
+    .await;
+    assert_eq!(
+        read(&mut socket).await,
+        Message::text("po,18446744073709551615")
+    );
     send(&mut socket, Message::Ping(Bytes::from_static(b"hi"))).await;
-    assert_eq!(read(&mut socket).await, Message::Pong(Bytes::from_static(b"hi")));
+    assert_eq!(
+        read(&mut socket).await,
+        Message::Pong(Bytes::from_static(b"hi"))
+    );
     Ok(())
 }
 
@@ -385,7 +421,128 @@ async fn last_handle_dropped_during_handshake_cancels_the_wait() -> io::Result<(
     let (_pending, _) = timeout(LIMIT, client.listener.accept()).await??;
     drop(client.connection);
     let end = timeout(WATCH, client.events.recv()).await?;
-    assert_eq!(end, Some(Update::Event(Event::State(ConnectionState::Disconnected))));
+    assert_eq!(
+        end,
+        Some(Update::Event(Event::State(ConnectionState::Disconnected)))
+    );
     assert!(timeout(WATCH, client.events.recv()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_closes_the_outbox_immediately() -> io::Result<()> {
+    let mut client = Client::new(false, LIMIT).await?;
+    let (_socket, stream) = client.connected(false).await?;
+    client.connection.stop();
+    assert!(client.connection.open.0.lock().is_none());
+    assert_eq!(client.next().await, Update::End(stream.id));
+    client.state(ConnectionState::Disconnected).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_hellos_cannot_postpone_the_first_picture_forever() -> io::Result<()> {
+    let mut client = Client::new(true, WATCH).await?;
+    let (mut socket, _) = client.connected(true).await?;
+    let start = Instant::now();
+    loop {
+        sleep(WATCH / 4).await;
+        if socket.send(Message::text(HELLO)).await.is_err() {
+            break;
+        }
+        if matches!(client.next().await, Update::End(_)) {
+            break;
+        }
+        client.stream().await;
+        assert!(start.elapsed() < WATCH * 2);
+    }
+    client.stats("200 OK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_writer_cannot_accumulate_commands_forever() -> io::Result<()> {
+    let mut client = Client::new(false, LIMIT).await?;
+    let (_socket, stream) = client.connected(false).await?;
+    for _ in 0..10_000 {
+        client.connection.send(Command::Keyframe);
+    }
+    assert_eq!(
+        timeout(WATCH, client.events.recv()).await?,
+        Some(Update::End(stream.id))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_during_tls_prevents_an_upgrade_or_diagnosis() -> io::Result<()> {
+    let (tls, hash) = trust::test_server();
+    let mut client = Client::with_tls(true, LIMIT, Some(hash)).await?;
+    client.state(ConnectionState::Connecting).await;
+    let (tcp, _) = timeout(LIMIT, client.listener.accept()).await??;
+    client.connection.stop();
+    client.state(ConnectionState::Disconnected).await;
+    assert!(timeout(WATCH, tls.accept(tcp)).await?.is_err());
+    assert!(timeout(WATCH, client.listener.accept()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_tls_on_reconnect_refuses_socket_and_diagnosis() -> io::Result<()> {
+    let (tls, hash) = trust::test_server();
+    let mut client = Client::with_tls(true, LIMIT, Some(hash)).await?;
+    client.state(ConnectionState::Connecting).await;
+    let (tcp, _) = timeout(LIMIT, client.listener.accept()).await??;
+    let mut socket = upgrade(Box::new(timeout(LIMIT, tls.accept(tcp)).await??)).await?;
+    let first = client.hello(&mut socket, HELLO).await;
+    client.state(ConnectionState::Connected).await;
+    client.connection.retry_now();
+    assert_eq!(client.next().await, Update::End(first.id));
+    client.state(ConnectionState::Connecting).await;
+    let (changed, pin) = trust::test_server();
+    for _ in 0..2 {
+        let (tcp, _) = timeout(LIMIT, client.listener.accept()).await??;
+        assert!(timeout(LIMIT, changed.accept(tcp)).await?.is_err());
+    }
+    client.state(ConnectionState::UnknownCertificate(pin)).await;
+    drop(client.connection);
+    assert_eq!(
+        timeout(WATCH, client.events.recv()).await?,
+        Some(Update::Event(Event::State(ConnectionState::Disconnected)))
+    );
+    assert!(timeout(WATCH, client.events.recv()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_video_outside_the_current_layout() -> io::Result<()> {
+    let mut client = Client::new(true, LIMIT).await?;
+    let (mut socket, _) = client.connected(true).await?;
+    for (stripe, parts, y) in [(1, 1, 0), (0, 2, 0), (0, 1, 1)] {
+        let mut data = vec![0; VideoPacket::HEADER + 1];
+        data[0] = 1;
+        data[10] = stripe;
+        data[12] = parts;
+        data[15] = y;
+        send(&mut socket, Message::binary(data)).await;
+    }
+    send(&mut socket, Message::text(r#"{"t":"mic","on":false}"#)).await;
+    assert_eq!(client.next().await, Update::Event(Event::Microphone(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_previous_queue_cannot_send_on_the_new_socket() -> io::Result<()> {
+    let mut client = Client::new(true, LIMIT).await?;
+    let (_old, first) = client.connected(true).await?;
+    let queue = client.connection.open.0.lock().clone().expect("connected");
+    client.connection.retry_now();
+    assert_eq!(client.next().await, Update::End(first.id));
+    let (mut socket, second) = client.connected(true).await?;
+    client.connection.presented(first.id);
+    queue.send(Message::text("r"));
+    client.connection.send(Command::Keyframe);
+    assert_eq!(read(&mut socket).await, Message::text("kf"));
+    client.connection.presented(second.id);
     Ok(())
 }

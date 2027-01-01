@@ -42,7 +42,9 @@ pub fn fingerprint(der: &[u8]) -> String {
 #[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    PROVIDER.get_or_init(|| Arc::new(ring::default_provider())).clone()
+    PROVIDER
+        .get_or_init(|| Arc::new(ring::default_provider()))
+        .clone()
 }
 
 // Loading the system store reads the disk. Share only the roots, never a TLS session.
@@ -88,7 +90,9 @@ impl ServerCertVerifier for Trust {
         }
         let verdict = match &self.system {
             Some(system) => system.verify_server_cert(leaf, chain, name, ocsp, now),
-            None => Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)),
+            None => Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            )),
         };
         if verdict.is_err() {
             let _ = self.unknown.set(hash);
@@ -129,7 +133,9 @@ impl ServerCertVerifier for Trust {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        provider().signature_verification_algorithms.supported_schemes()
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -150,6 +156,7 @@ async fn open(
 ) -> Result<(Stream, Option<String>), Error> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid machine address");
     if !matches!(url.scheme(), "http" | "https")
+        || (url.scheme() == "http" && pinned.is_some())
         || !url.username().is_empty()
         || url.password().is_some()
     {
@@ -160,6 +167,10 @@ async fn open(
     let tcp = timeout(Duration::from_secs(8), TcpStream::connect((host, port)))
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    // The form skips the plain HTTP warning for localhost. Check the actual peer too.
+    if host == "localhost" && !tcp.peer_addr()?.ip().is_loopback() {
+        return Err(invalid().into());
+    }
     tcp.set_nodelay(true)?;
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(5))
@@ -184,7 +195,9 @@ async fn open(
         .with_custom_certificate_verifier(trust.clone())
         .with_no_client_auth();
     config.resumption = Resumption::disabled();
-    let result = TlsConnector::from(Arc::new(config)).connect(name, tcp).await;
+    let result = TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await;
     let unknown = trust.unknown.get().cloned();
     match (result, unknown) {
         (Ok(stream), fingerprint) => Ok((Box::new(stream), fingerprint)),
@@ -267,12 +280,24 @@ mod tests {
             io::Result::Ok(())
         });
         for pin in [None, Some("old")] {
-            assert!(matches!(connect(&url, pin).await, Err(Error::UnknownCertificate(h)) if h == hash));
+            assert!(
+                matches!(connect(&url, pin).await, Err(Error::UnknownCertificate(h)) if h == hash)
+            );
         }
         let (_stream, found) = discover(&url).await.expect("discovery");
         assert_eq!(found.as_ref(), Some(&hash));
-        let _accepted = connect(&url, Some(&hash)).await.expect("matching certificate");
+        let _accepted = connect(&url, Some(&hash))
+            .await
+            .expect("matching certificate");
         server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pin_cannot_be_ignored_on_plain_http() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}", listener.local_addr()?)).expect("URL");
+        assert!(connect(&url, Some("OLD")).await.is_err());
         Ok(())
     }
 }

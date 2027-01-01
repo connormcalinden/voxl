@@ -72,6 +72,7 @@ pub struct HttpReply {
     until_closed: bool,
     pending: BytesMut,
     scanned: usize,
+    metadata: usize,
 }
 
 impl HttpReply {
@@ -120,6 +121,9 @@ impl HttpReply {
         let digits = first.next().ok_or_else(bad)?;
         let code = digits.parse::<u16>().map_err(|_| bad())?;
         if digits.len() != 3 || code < 100 {
+            return Err(bad());
+        }
+        if code == 101 {
             return Err(bad());
         }
         if code < 200 {
@@ -183,6 +187,10 @@ impl HttpReply {
                     let Some(raw) = self.through(b"\r\n\r\n")? else {
                         break;
                     };
+                    self.metadata += raw.len() + 4;
+                    if self.metadata > 64 << 10 {
+                        return Err(TransferProblem::malformed());
+                    }
                     self.head(&String::from_utf8_lossy(&raw))?;
                 }
                 Body::Complete => break,
@@ -225,6 +233,12 @@ impl HttpReply {
                         }
                         Body::ChunkEnd => self.body = Body::ChunkSize,
                         Body::Trailer if line.is_empty() => self.body = Body::Complete,
+                        Body::Trailer => {
+                            self.metadata += line.len() + 2;
+                            if self.metadata > 64 << 10 {
+                                return Err(TransferProblem::malformed());
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -262,12 +276,15 @@ impl Exchange<'_> {
                 (None, Some((part, meter, started)), 64 << 10)
             }
         };
-        let receive = receive(reader, download, limit, &last);
+        let receive = receive(reader, download, limit, &last, self.access);
         let send = send(writer, &head, &self.request.body, upload, &last);
         tokio::pin!(receive);
         let watch = async {
             loop {
-                let deadline = *last.lock() + self.patience;
+                let progress = *last.lock();
+                let Some(deadline) = progress.checked_add(self.patience) else {
+                    return std::future::pending::<()>().await;
+                };
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -349,6 +366,7 @@ async fn receive(
     mut download: Option<(&mut PartialFile, &TransferMeter, &mut bool)>,
     limit: usize,
     last: &Mutex<Instant>,
+    access: &MachineAccess,
 ) -> Result<Vec<u8>> {
     let mut reply = HttpReply::default();
     let mut buf = vec![0; PIECE];
@@ -364,8 +382,8 @@ async fn receive(
             }
             break;
         }
-        *last.lock() = Instant::now();
         let data = reply.receive(&buf[..n])?;
+        // A trickle of headers, chunk extensions or trailers isn't progress.
         if let Some((file, meter, started)) = &mut download
             && reply.status == Some(200)
         {
@@ -380,6 +398,7 @@ async fn receive(
                 **started = true;
             }
             if !data.is_empty() {
+                *last.lock() = Instant::now();
                 file.write(&data).await?;
                 meter.add(data.len());
             }
@@ -392,7 +411,7 @@ async fn receive(
     }
     match reply.status {
         Some(200) => Ok(body),
-        Some(status) => Err(TransferProblem::answer(status, &body)),
+        Some(status) => Err(access.refusal(status, &body)),
         None => Err(TransferProblem::LostConnection),
     }
 }
@@ -463,6 +482,21 @@ mod tests {
             for step in [1, 5000, 100_000] {
                 assert!(read(text, step).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn framing_without_a_body_has_a_total_limit() {
+        for text in [
+            "HTTP/1.1 100 Continue\r\n\r\n".repeat(5000),
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{}",
+                "Trailer: x\r\n".repeat(10000)
+            ),
+            "HTTP/1.1 101 Switching Protocols\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                .into(),
+        ] {
+            assert!(read(&text, 127).is_err());
         }
     }
 }

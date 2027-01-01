@@ -83,7 +83,7 @@ impl TransferProblem {
         Self::Refused("The machine’s answer couldn’t be read.".into())
     }
 
-    pub(crate) fn answer(status: u16, body: &[u8]) -> Self {
+    pub(crate) fn answer(status: u16, body: &[u8], password: &str) -> Self {
         #[derive(serde::Deserialize)]
         struct Reason {
             error: String,
@@ -103,7 +103,7 @@ impl TransferProblem {
             {
                 Self::MachineIsFull
             }
-            _ if !said.is_empty() => {
+            _ if !said.is_empty() && (password.is_empty() || !said.contains(password)) => {
                 let reason: String = said
                     .chars()
                     .take(200)
@@ -140,7 +140,7 @@ impl From<io::Error> for TransferProblem {
 
 // Recheck the directories as well as the leaf when opening a planned file. A folder
 // could have been replaced by a link while other uploads were running.
-fn open(path: &Path, directory: bool) -> Result<std::fs::File, TransferProblem> {
+pub(crate) fn open(path: &Path, directory: bool) -> Result<std::fs::File, TransferProblem> {
     let common = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let mut flags = common | OFlags::RDONLY;
     if directory {
@@ -296,7 +296,7 @@ mod tests {
                 Refused("The machine said: a b ".into()),
             ),
         ] {
-            assert_eq!(TransferProblem::answer(code, body.as_bytes()), expected);
+            assert_eq!(TransferProblem::answer(code, body.as_bytes(), ""), expected);
         }
         assert!(MachineIsFull.ends_batch() && !TooLarge.ends_batch());
         assert_eq!(TransferProblem::from(Errno::DQUOT), LocalIsFull);

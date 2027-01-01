@@ -75,6 +75,7 @@ pub struct ProbeResult {
 pub struct MachineForm {
     existing: Option<Machine>,
     saved_password: String,
+    reuse_at: Option<Url>,
     problem: Option<String>,
     phase: Phase,
 }
@@ -84,6 +85,7 @@ impl MachineForm {
         Self {
             existing,
             saved_password: String::new(),
+            reuse_at: None,
             problem: None,
             phase: Phase::Idle,
         }
@@ -170,7 +172,16 @@ impl MachineForm {
         let existing = self.existing.as_ref();
         let offline = result.found.is_none();
         let (url, presented) = match result.found {
-            Some(found) => found,
+            Some((url, pin))
+                if result.address.candidates.contains(&url)
+                    && (pin.is_none() || url.scheme() == "https") =>
+            {
+                (url, pin)
+            }
+            Some(_) => {
+                self.problem = Some("The machine answered at an unexpected address.".into());
+                return None;
+            }
             None if existing.is_some() => (result.address.candidates.into_iter().next()?, None),
             None => {
                 self.problem = Some(format!(
@@ -180,6 +191,18 @@ impl MachineForm {
                 return None;
             }
         };
+        // A pre-filled (or unreadable) password isn't consent to give it to a new host.
+        if password.is_none()
+            && existing.is_some_and(|m| m.url.host() != url.host())
+            && self.reuse_at.take().as_ref() != Some(&url)
+        {
+            self.problem = Some(format!(
+                "The host changed. Save again to use the saved password at {}.",
+                &url[Position::BeforeHost..Position::AfterPort]
+            ));
+            self.reuse_at = Some(url);
+            return None;
+        }
         let known = existing
             .filter(|m| url.scheme() == "https" && url.host() == m.url.host())
             .and_then(|m| m.certificate.clone());
@@ -191,9 +214,7 @@ impl MachineForm {
                 known.clone(),
                 new.clone(),
             )))
-        } else if url.scheme() == "http"
-            && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-        {
+        } else if crate::probe::is_unprotected(&url) {
             Some(Question::Unencrypted {
                 host: url.host_str()?.to_owned(),
             })
@@ -259,6 +280,7 @@ impl MachineForm {
     }
 
     pub fn edited(&mut self) {
+        self.reuse_at = None;
         if matches!(self.phase, Phase::Probing { .. } | Phase::Asking(..)) {
             self.phase = Phase::Idle;
         }
@@ -485,7 +507,7 @@ mod tests {
     async fn a_pin_belongs_only_to_its_host_and_only_while_needed() {
         let mut f = MachineForm::new(Some(machine()));
         let reply = f
-            .submit("10.0.0.3", "", "", async |a| {
+            .submit("10.0.0.3", "", "new", async |a| {
                 Some((a.candidates[0].clone(), Some("OLD".into())))
             })
             .unwrap()
@@ -508,9 +530,38 @@ mod tests {
         for input in ["saved", ""] {
             let mut f = MachineForm::new(Some(machine()));
             f.load_password(Ok(Some("saved".into())));
-            let reply = f.submit("pi", "", input, online).unwrap().await;
+            let reply = f.submit("10.0.0.2", "", input, online).unwrap().await;
             let (_, password) = f.finish(reply).unwrap();
             assert!(password.as_deref() == input.is_empty().then_some(""));
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_cannot_redirect_a_save() {
+        let mut f = MachineForm::new(None);
+        let reply = f
+            .submit("https://pi", "", "synthetic", async |_| {
+                Some((Url::parse("https://other").unwrap(), None))
+            })
+            .unwrap()
+            .await;
+        assert!(f.finish(reply).is_none());
+        assert!(f.problem().is_some());
+    }
+
+    #[tokio::test]
+    async fn moving_a_saved_password_requires_explicit_consent() {
+        let mut f = MachineForm::new(Some(machine()));
+        f.load_password(Ok(Some("saved".into())));
+        for host in ["other", "third"] {
+            let reply = f.submit(host, "", "saved", online).unwrap().await;
+            assert!(f.finish(reply).is_none());
+            assert!(f.problem().is_some_and(|s| s.contains(host)));
+            f.edited();
+        }
+        let reply = f.submit("third", "", "saved", online).unwrap().await;
+        assert!(f.finish(reply).is_none());
+        let reply = f.submit("third", "", "saved", online).unwrap().await;
+        assert!(f.finish(reply).unwrap().1.is_none());
     }
 }
