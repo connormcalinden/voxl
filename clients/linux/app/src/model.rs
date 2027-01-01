@@ -97,7 +97,7 @@ impl AppModel {
     pub fn set_showing_all(&self, on: bool) {
         if self.showing_all.replace(on) != on {
             for s in self.sessions.borrow().values() {
-                s.input.release_all();
+                s.input.set_enabled(!on);
             }
             self.changed.emit(&ModelChange::Overview);
         }
@@ -259,6 +259,7 @@ impl AppModel {
 
     fn start_session(self: &Rc<Self>, machine: Machine) {
         let (id, session) = (machine.id, Session::new(machine));
+        session.input.set_enabled(!self.is_showing_all());
         let (model, weak) = (Rc::downgrade(self), Rc::downgrade(&session));
         session.changed.connect(move |change| {
             let (Some(model), Some(session)) = (model.upgrade(), weak.upgrade()) else {
