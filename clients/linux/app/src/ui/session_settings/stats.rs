@@ -5,7 +5,7 @@ use adw::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::RefCell;
 use std::rc::Rc;
-use voxl_client_core::report::{self, Viewer, ms};
+use voxl_client_core::report::{self, Sample, Viewer, ms};
 use voxl_client_core::timing::Delay;
 
 pub(super) fn page(model: &Rc<AppModel>, session: &Rc<Session>) -> adw::PreferencesPage {
@@ -15,36 +15,26 @@ pub(super) fn page(model: &Rc<AppModel>, session: &Rc<Session>) -> adw::Preferen
         .build();
 
     let metrics = card(&page);
-    let state = cell(&metrics, "State", 0, 0);
-    state.add_css_class("heading");
-    let status = cell(&metrics, "", 2, 0);
+    let samples = Rc::new(RefCell::new(Vec::<Sample>::new()));
+    let status = field(&metrics, "Connection", 0);
     status.add_css_class("heading");
-    cell(&metrics, "Round trip", 0, 1);
-    let rtt = cell(&metrics, "", 2, 1);
-    let samples = Rc::new(RefCell::new(Vec::new()));
-    let graph = history(samples.clone());
-    metrics.attach(&graph, 1, 1, 1, 1);
-    let fields = [
-        "Frame rate",
-        "Bitrate",
-        "Resolution",
-        "Decode",
-        "Host pipeline",
-        "Skipped updates",
-        "Encoder",
-        "Video over",
-    ];
-    let mut values = Vec::new();
-    for (i, name) in fields.into_iter().enumerate() {
-        let row = i as i32 + 2;
+    let mut graphs = Vec::new();
+    let mut graph_row = |name: &str, get: fn(&Sample) -> Option<f64>| {
+        let row = graphs.len() as i32 + 1;
         cell(&metrics, name, 0, row);
-        let value = gtk::Label::builder()
-            .xalign(1.)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .build();
-        metrics.attach(&value, 1, row, 2, 1);
-        values.push(value);
-    }
+        let graph = history(samples.clone(), get);
+        metrics.attach(&graph, 1, row, 1, 1);
+        graphs.push(graph);
+        cell(&metrics, "—", 2, row)
+    };
+    let rtt = graph_row("Round trip", |s| s.rtt);
+    let drawn = graph_row("Frames drawn", |s| Some(s.drawn as f64));
+    let bitrate = graph_row("Video bitrate", |s| Some(s.mbps));
+    let decoded = field(&metrics, "Decoded · limit", 4);
+    let decoder = field(&metrics, "Decoder", 5);
+    let route = field(&metrics, "Video over", 6);
+    let jitter = field(&metrics, "RTT jitter · worst", 7);
+    jitter.set_tooltip_text(Some("Mean change between successive round trips and the longest round trip in the last 30 seconds."));
 
     let delay = card(&page);
     for (column, title) in ["Delay", "Typical", "95% under"].into_iter().enumerate() {
@@ -66,6 +56,20 @@ pub(super) fn page(model: &Rc<AppModel>, session: &Rc<Session>) -> adw::Preferen
     delay.set_tooltip_text(Some(
         "Over the last 10 seconds. The monitor’s own delay isn’t included.",
     ));
+
+    let video = card(&page);
+    let resolution = field(&video, "Remote resolution", 0);
+    let refresh = field(&video, "Screen refresh rate", 1);
+    let encoder = field(&video, "Host encoder", 2);
+    let codec = field(&video, "Codec · stripes", 3);
+    let pipeline = field(&video, "Host pipeline · decode", 4);
+    let queue = field(&video, "Decoder queue", 5);
+    let skipped = field(&video, "Skipped stripe updates", 6);
+    skipped.set_tooltip_text(Some("Updates discarded in the decoder or replaced before drawing. Several stripes can make up one frame."));
+    let volume = field(&video, "Video received · peak", 7);
+    volume.set_tooltip_text(Some("Video packets since connecting and the busiest one-second interval. Excludes audio, files and transport overhead."));
+    let disconnects = field(&video, "Disconnects in this tab", 8);
+
     let copy = adw::PreferencesGroup::new();
     let row = adw::ActionRow::builder()
         .title("Session details for an AI chat")
@@ -85,36 +89,67 @@ pub(super) fn page(model: &Rc<AppModel>, session: &Rc<Session>) -> adw::Preferen
             return;
         };
         let s = stats::snapshot(&session);
-        status.set_label(&s.state);
-        // Only the report keeps figures from before a disconnect.
         let live = session.state() == voxl_client_core::connection::ConnectionState::Connected;
-        rtt.set_label(&if live { s.rtt() } else { "—".into() });
-        for (i, (label, value)) in values
-            .iter()
-            .zip([
-                s.rate(),
-                s.bitrate(),
-                s.resolution,
-                ms(s.decode),
-                ms(s.pipeline),
-                s.dropped.to_string(),
-                s.encoder.unwrap_or_default(),
-                s.transport,
-            ])
-            .enumerate()
-        {
-            label.set_label(
-                if value.is_empty() || (!live && fields[i] != "Resolution") {
-                    "—"
-                } else {
-                    &value
-                },
-            );
+        if live {
+            status.set_label(&format!("{} · {}", s.state, s.uptime()));
+        } else {
+            status.set_label(&s.state);
+        }
+        disconnects.set_label(&s.disconnects.to_string());
+        resolution.set_label(if s.resolution.is_empty() {
+            "—"
+        } else {
+            &s.resolution
+        });
+        // Keep old readings in the report only, never on the live page.
+        for (label, value) in [
+            (&rtt, s.rtt()),
+            (&drawn, format!("{} fps", s.drawn)),
+            (&bitrate, s.bitrate()),
+            (&decoded, format!("{} · {}", s.rate(), s.target_rate())),
+            (&decoder, session.view.decoding().to_owned()),
+            (&jitter, format!("{} · {}", ms(s.jitter), ms(s.worst_rtt))),
+            (&refresh, s.refresh()),
+            (
+                &codec,
+                format!("{} · {}", s.codec.as_deref().unwrap_or("—"), s.stripes),
+            ),
+            (&pipeline, format!("{} · {}", ms(s.pipeline), ms(s.decode))),
+            (
+                &queue,
+                format!(
+                    "{} {}",
+                    s.queue,
+                    if s.queue == 1 { "frame" } else { "frames" }
+                ),
+            ),
+            (
+                &skipped,
+                format!(
+                    "{} decoder · {} display",
+                    s.skipped_decode(),
+                    s.skipped_display
+                ),
+            ),
+            (
+                &volume,
+                format!("{} · {:.2} Mbps", s.received(), s.peak_mbps),
+            ),
+            (&route, s.transport),
+            (&encoder, s.encoder.unwrap_or_default()),
+        ] {
+            label.set_label(if live && !value.is_empty() {
+                &value
+            } else {
+                "—"
+            });
         }
         samples.replace(if live { s.history } else { Vec::new() });
-        graph.queue_draw();
+        for graph in &graphs {
+            graph.queue_draw();
+        }
         for (i, (a, b)) in parts.iter().enumerate() {
-            let p = s.delay.map(|d| d.parts()[i]);
+            let p = s.delay.filter(|_| live).map(|d| d.parts()[i]);
             a.set_label(&ms(p.map(|p| p.p50)));
             b.set_label(&ms(p.map(|p| p.p95)));
         }
@@ -151,27 +186,44 @@ fn cell(grid: &gtk::Grid, text: &str, col: i32, row: i32) -> gtk::Label {
     label
 }
 
-fn history(samples: Rc<RefCell<Vec<f64>>>) -> gtk::DrawingArea {
+fn field(grid: &gtk::Grid, name: &str, row: i32) -> gtk::Label {
+    cell(grid, name, 0, row);
+    let value = gtk::Label::builder()
+        .xalign(1.)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .build();
+    grid.attach(&value, 1, row, 2, 1);
+    value
+}
+
+fn history(samples: Rc<RefCell<Vec<Sample>>>, get: fn(&Sample) -> Option<f64>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder()
-        .content_width(96)
-        .content_height(28)
-        .tooltip_text("Last 30 seconds of round-trip time")
+        .content_width(130)
+        .content_height(24)
+        .tooltip_text("Last 30 seconds, scaled to the highest reading")
         .css_classes(["accent"])
         .build();
     area.set_draw_func(move |area, cr, width, height| {
         let samples = samples.borrow();
-        let max = samples.iter().copied().fold(50_f64, f64::max);
+        let max = samples.iter().filter_map(get).fold(0.01_f64, f64::max);
         cr.set_source_color(&area.color());
         cr.set_line_width(2.);
         cr.set_line_cap(gtk::cairo::LineCap::Round);
         cr.set_line_join(gtk::cairo::LineJoin::Round);
-        for (i, &sample) in samples.iter().rev().enumerate() {
+        let mut previous = None;
+        for (i, point) in samples.iter().rev().enumerate() {
+            let Some(sample) = get(point) else {
+                continue;
+            };
             let x = 1. + (width - 2) as f64 * (1. - i as f64 / 29.);
             let y = 1. + (height - 2) as f64 * (1. - sample / max);
-            if i == 0 {
+            // Pings can straddle second boundaries. Bridge a single empty
+            // bucket, but leave longer interruptions visible.
+            if previous.is_none_or(|last| i - last > 2) {
                 cr.move_to(x, y);
             }
             cr.line_to(x, y);
+            previous = Some(i);
         }
         let _ = cr.stroke();
     });

@@ -69,6 +69,8 @@ with the key in the first column.
 | O | Show all machines |
 | L | Show files |
 | M | Turn the microphone on or off |
+| C | Turn the camera on or off |
+| S | Open Session Settings |
 | U | Sharpen upscaled video |
 | F | Toggle full screen |
 | Return | Move the machine to a window of its own, or back |
@@ -103,3 +105,23 @@ with the key in the first column.
   `--microphone-enabled`. The microphone stays on across tab changes and turns off
   on disconnect. Turn it on again after reconnecting. Use headphones for calls
   because there is no echo cancellation.
+
+## Reading the connection statistics
+
+Press **Ctrl+Alt+S** and choose **Connection**. The three graphs show the last
+30 seconds. Use the overlay to watch key readings while you work.
+
+- **Frames drawn** counts fresh video frames drawn by the app. Compare it
+  with the decoded rate, the requested limit and the local screen refresh rate.
+  A still desktop can send few or no frames. If motion looks uneven, check
+  whether the decoder queue or skipped updates are increasing.
+- **Skipped stripe updates** counts individual parts of a frame. The decoder
+  can discard updates during recovery. The display can replace an update with
+  a newer one before drawing it. Neither count measures network packet loss.
+- **RTT jitter** is the mean absolute change between successive round trips.
+  The worst reading is the longest round trip in the same 30-second window.
+  The delay table uses the last 10 seconds and estimates network time.
+- **Video received** counts H.264 video packets, including Voxl packet headers.
+  Peak bitrate is the busiest full second of the current connection. Audio,
+  file transfers and transport overhead are excluded. Reconnecting resets
+  the video counters and graphs. The disconnect count lasts for the tab.

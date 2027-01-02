@@ -53,7 +53,7 @@ impl Frames for Inbox {
         p.canvas.begin(stream);
         p.paused = false;
         if p.dirty != 0 {
-            self.stats.dropped(p.dirty.count_ones());
+            self.stats.skipped_display(p.dirty.count_ones());
             p.dirty = 0;
         }
         if p.layer.take().is_some() {
@@ -104,12 +104,12 @@ impl Frames for Inbox {
             if i < 16 && pending.canvas.add(Arc::new(picture), i, stream) {
                 let bit = 1 << i;
                 if pending.dirty & bit != 0 {
-                    self.stats.dropped(1);
+                    self.stats.skipped_display(1);
                 }
                 pending.dirty |= bit;
                 changed = true;
             } else {
-                self.stats.dropped(1);
+                self.stats.skipped_display(1);
             }
         }
         if changed {

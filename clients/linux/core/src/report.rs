@@ -8,10 +8,27 @@ use serde_json::{Value, value::RawValue};
 use std::fmt::Write;
 use std::time::Duration;
 
+/// One completed second of the video stream.
+#[derive(Default, Clone, Copy)]
+pub struct Sample {
+    pub rtt: Option<f64>,
+    pub drawn: u32,
+    pub mbps: f64,
+}
+
 #[derive(Default, Clone)]
 pub struct Snapshot {
     pub rtt: Option<f64>,
-    pub history: Vec<f64>,
+    pub history: Vec<Sample>,
+    pub jitter: Option<f64>,
+    pub worst_rtt: Option<f64>,
+    pub drawn: u32,
+    pub target: u32,
+    pub screen_hz: u32,
+    pub elapsed: Duration,
+    pub video_bytes: u64,
+    pub peak_mbps: f64,
+    pub skipped_display: u64,
     pub fps: f64,
     pub mbps: f64,
     pub decode: Option<f64>,
@@ -37,6 +54,46 @@ pub fn ms(v: Option<f64>) -> String {
 }
 
 impl Snapshot {
+    pub fn uptime(&self) -> String {
+        let seconds = self.elapsed.as_secs();
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    }
+
+    pub fn received(&self) -> String {
+        let bytes = self.video_bytes as f64;
+        match self.video_bytes {
+            0..1000 => format!("{} B", self.video_bytes),
+            1000..1_000_000 => format!("{:.1} kB", bytes / 1e3),
+            1_000_000..1_000_000_000 => format!("{:.1} MB", bytes / 1e6),
+            _ => format!("{:.2} GB", bytes / 1e9),
+        }
+    }
+
+    pub fn target_rate(&self) -> String {
+        if self.target == 0 {
+            "—".into()
+        } else {
+            format!("{} fps", self.target)
+        }
+    }
+
+    pub fn refresh(&self) -> String {
+        if self.screen_hz == 0 {
+            "—".into()
+        } else {
+            format!("{} Hz", self.screen_hz)
+        }
+    }
+
+    pub fn skipped_decode(&self) -> u64 {
+        self.dropped.saturating_sub(self.skipped_display)
+    }
+
     pub fn rate(&self) -> String {
         format!("{:.1} fps", self.fps)
     }
@@ -274,6 +331,20 @@ fn make(viewer: Viewer, s: Snapshot, password: &str, remote: Host) -> Report {
         ms(s.decode),
         ms(s.pipeline)
     );
+    let _ = writeln!(
+        text,
+        "- Connection duration: {}. Video received: {}, peak {:.2} Mbps (1 s)\n- Drawn: {} fps, requested limit: {}, screen: {}\n- Round trip over 30 s: mean change {}, worst {}\n- Skipped stripe updates: {} in decoder, {} before drawing",
+        s.uptime(),
+        s.received(),
+        s.peak_mbps,
+        s.drawn,
+        s.target_rate(),
+        s.refresh(),
+        ms(s.jitter),
+        ms(s.worst_rtt),
+        s.skipped_decode(),
+        s.skipped_display
+    );
     if s.state != "Connected" && s.disconnects > 0 {
         text.push_str("- Figures from before the connection dropped.\n");
     }
@@ -323,6 +394,37 @@ fn make(viewer: Viewer, s: Snapshot, password: &str, remote: Host) -> Report {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reports_video_and_display_measurements_separately() {
+        let snapshot = Snapshot {
+            elapsed: Duration::from_secs(3661),
+            fps: 60.,
+            drawn: 48,
+            target: 60,
+            screen_hz: 120,
+            video_bytes: 2_500_000,
+            peak_mbps: 4.75,
+            dropped: 9,
+            skipped_display: 7,
+            jitter: Some(2.5),
+            worst_rtt: Some(8.),
+            ..Snapshot::default()
+        };
+        let report = make(Viewer::default(), snapshot, "", Err("offline"));
+        for reading in [
+            "1:01:01",
+            "2.5 MB",
+            "4.75 Mbps",
+            "48 fps",
+            "60 fps",
+            "120 Hz",
+            "2 in decoder, 7 before drawing",
+            "mean change 2.5 ms, worst 8.0 ms",
+        ] {
+            assert!(report.text.contains(reading), "missing {reading}");
+        }
+    }
 
     #[test]
     fn reports_both_halves_without_private_data_or_early_fences() {

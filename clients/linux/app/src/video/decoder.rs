@@ -135,6 +135,7 @@ impl Inbox {
             self.send(Command::Ack(frame.id));
         }
         self.bytes = 0;
+        self.stats.queue(0);
     }
 
     fn id(&self) -> Option<u64> {
@@ -207,6 +208,12 @@ impl Inbox {
         self.packets.push_back(Job::Exact(b));
     }
 
+    fn report_queue(&self) {
+        // Exclude text patches. They are only waiting for their acknowledgement.
+        self.stats
+            .queue(self.pending.iter().filter(|p| p.parts > 0).count());
+    }
+
     fn push(&mut self, packet: VideoPacket) {
         let id = packet.frame;
         let index = if let Some(i) = self.pending.iter().position(|frame| frame.id == id) {
@@ -231,6 +238,7 @@ impl Inbox {
                 seen: 0,
                 arrived: log::log_enabled!(log::Level::Debug).then(glib::monotonic_time),
             });
+            self.report_queue();
             self.pending.len() - 1
         };
         let frame = &mut self.pending[index];
@@ -497,6 +505,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                     q.pending.pop_front();
                     q.send(Command::Ack(frame.id));
                     q.ack_patches();
+                    q.report_queue();
                 }
             }
         }
