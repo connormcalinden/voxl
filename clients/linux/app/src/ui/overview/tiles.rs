@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use uuid::Uuid;
 use voxl_client_core::grid::{Direction, MachineGrid};
-use voxl_client_core::probe;
+use voxl_client_core::{library::Machine, probe};
 
 #[derive(Clone, Copy)]
 struct Zoom {
@@ -29,7 +29,7 @@ mod imp {
         pub(super) zoom: Cell<Option<Zoom>>,
         pub(super) tick: Cell<Option<gtk::TickCallbackId>>,
         /// What machines without a tab answered, and which round of questions is the last.
-        pub(super) answers: RefCell<HashMap<Uuid, Status>>,
+        pub(super) answers: RefCell<HashMap<Uuid, (Machine, Status)>>,
         pub(super) round: Cell<u64>,
     }
 
@@ -290,6 +290,9 @@ impl Tiles {
         } else {
             old.values().find(|t| t.button.is_focus()).map(|t| t.id)
         };
+        // Keep cached health checks only for machines that still exist at
+        // the same address and with the same certificate.
+        let mut cached = self.imp().answers.take();
         let mut items = Vec::with_capacity(machines.len() + 1);
         for machine in machines {
             let id = Some(machine.id);
@@ -299,7 +302,10 @@ impl Tiles {
                 model.session(machine.id).as_ref(),
                 expanded.contains(&machine.id),
             );
-            tile.answered(self.imp().answers.borrow().get(&machine.id).copied());
+            if let Some(answer) = cached.remove(&machine.id).filter(|(m, _)| m == &machine) {
+                tile.answered(Some(answer.1));
+                self.imp().answers.borrow_mut().insert(machine.id, answer);
+            }
             items.push(tile);
         }
         items.push(old.remove(&None).unwrap_or_else(|| Tile::new(None, model)));
@@ -332,7 +338,7 @@ impl Tiles {
                 model.session(id).as_ref(),
                 model.expanded().iter().any(|s| s.id == id),
             );
-            tile.answered(self.imp().answers.borrow().get(&id).copied());
+            tile.answered(self.imp().answers.borrow().get(&id).map(|a| a.1));
             if tile.aspect != aspect {
                 self.queue_resize();
             }
@@ -350,17 +356,28 @@ impl Tiles {
                 continue;
             }
             let id = machine.id;
-            let asked = model
-                .runtime()
-                .spawn(async move { probe::problem(&machine).await });
+            let asked = model.runtime().spawn(async move {
+                let problem = probe::problem(&machine).await;
+                (machine, problem)
+            });
             let (weak, model) = (self.downgrade(), Rc::downgrade(model));
             glib::spawn_future_local(async move {
-                let Ok(problem) = asked.await else { return };
+                let Ok((machine, problem)) = asked.await else {
+                    return;
+                };
                 let (Some(tiles), Some(model)) = (weak.upgrade(), model.upgrade()) else {
                     return;
                 };
+                if tiles.imp().round.get() != round || model.machine(id).as_ref() != Some(&machine)
+                {
+                    return;
+                }
                 let status = problem.map_or(Status::AVAILABLE, |p| Status::of_state(&p));
-                tiles.imp().answers.borrow_mut().insert(id, status);
+                tiles
+                    .imp()
+                    .answers
+                    .borrow_mut()
+                    .insert(id, (machine, status));
                 tiles.update(&model, id);
             });
         }

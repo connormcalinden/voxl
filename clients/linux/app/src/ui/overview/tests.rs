@@ -122,6 +122,18 @@ fn choose_and_cancel() {
     assert!(model.session(c).is_none());
     assert!(!secrets.0.lock().contains(&c));
 
+    // An edited address keeps its ID but can't inherit the previous host's status.
+    let mut edited = model.machine(c).unwrap();
+    edited.url = "http://127.0.0.1:2".parse().unwrap();
+    model.save(edited.clone(), None, |result| result.unwrap());
+    until(|| model.machine(c).as_ref() == Some(&edited));
+    assert_eq!(
+        saved.tooltip_text().as_deref(),
+        Some("Desktop 0, Not Connected")
+    );
+    grid.ask(&model);
+    until(|| saved.tooltip_text().as_deref() == Some("Desktop 0, voxl Not Running"));
+
     model.expand(a);
     assert!(first.is_focus());
     assert!(first.tooltip_text().unwrap().starts_with("Desktop 2,"));
