@@ -18,6 +18,14 @@ client that decodes with WebCodecs, with input, clipboard, audio, microphone, fi
 folder transfer and dynamic resolution. Where the browser can reach the host directly,
 video and sound can use QUIC instead, which copes better with lost packets.
 
+## Native Linux viewer
+
+[Download the CachyOS x86-64 viewer](https://github.com/connormcalinden/voxl/releases/tag/linux-client-v0.1.0)
+to connect to your Voxl hosts in tabs. The [Linux client guide](clients/linux/README.md)
+covers installation, shortcuts, statistics and building for other distributions.
+The [desktop host packages](https://github.com/connormcalinden/voxl/releases/latest)
+are separate and let you share a computer.
+
 ## Quick start
 
 ```sh

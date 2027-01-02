@@ -5,6 +5,30 @@ them a full-screen window of its own. The app uses Rust, GTK 4 and libadwaita, d
 H.264 with FFmpeg and plays and records sound through PipeWire. It speaks the same
 WebSocket protocol as the browser client.
 
+## Install on CachyOS x86-64
+
+Download `voxl-client-cachyos-x86_64.tar.gz` and `SHA256SUMS` from the
+[Linux viewer release](https://github.com/connormcalinden/voxl/releases/tag/linux-client-v0.1.0).
+In a new directory containing both files, run the following as your desktop user.
+
+```sh
+sha256sum -c SHA256SUMS &&
+tar -xzf voxl-client-cachyos-x86_64.tar.gz &&
+cd voxl-client &&
+./voxl-client --version &&
+./install.sh
+```
+
+Open **voxl** from the applications menu. Add a machine using the address and
+password you use in the browser. The app starts on the machine overview.
+Closing the last tab returns there. To restore open tabs at launch, turn on
+**Reopen Tabs at Start** in the menu.
+
+The download uses CachyOS system libraries including FFmpeg 9, GTK 4,
+libadwaita, PipeWire and Opus. If a required library is missing or you use
+another distribution, build from source below. Updates to the viewer are
+manual. Installing it leaves the Voxl host and its update schedule alone.
+
 ## Building
 
 The client needs GTK 4.14 and libadwaita 1.5 or later. The Rust bindings require

@@ -24,6 +24,11 @@ use gtk::{gio, glib};
 pub const APP_ID: &str = "dev.voxl.Client";
 
 fn main() -> glib::ExitCode {
+    // A package check must also work without a display or an existing session.
+    if std::env::args_os().skip(1).eq(["--version"]) {
+        println!("voxl-client {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
     // GTK can sample the desktop GL texture directly with its GL renderer.
     // The Vulkan path may download and upload the entire picture every paint.
     if std::env::var_os("GSK_RENDERER").is_none() {

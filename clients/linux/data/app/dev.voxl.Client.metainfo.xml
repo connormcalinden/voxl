@@ -5,8 +5,8 @@
   <summary>Connect to remote desktops in tabs</summary>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
-  <developer id="com.tembo">
-    <name>Tembo</name>
+  <developer id="io.github.connormcalinden">
+    <name>Voxl fork contributors</name>
   </developer>
   <description>
     <p>
@@ -14,7 +14,7 @@
       with the keyboard, see all your machines together or move one into a full-screen window.
     </p>
     <p>
-      Listen to the remote desktop, share your microphone for a call and drag
+      Listen to the remote desktop, share your camera and microphone for a call and drag
       files between this computer and the remote machine.
     </p>
   </description>
@@ -22,8 +22,7 @@
   <provides>
     <binary>voxl-client</binary>
   </provides>
-  <url type="homepage">https://github.com/tembo/voxl</url>
-  <url type="bugtracker">https://github.com/tembo/voxl/issues</url>
+  <url type="homepage">https://github.com/connormcalinden/voxl</url>
   <content_rating type="oars-1.1"/>
   <recommends>
     <control>keyboard</control>
