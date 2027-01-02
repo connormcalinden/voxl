@@ -22,6 +22,104 @@ pub struct Source {
     strides: [i32; 4],
     offsets: [usize; 4],
     format: Option<av::AVPixelFormat>,
+    /// Luma from 0 to 255, as in a JPEG, not 16 to 235.
+    full: bool,
+}
+
+/// Webcams send larger pictures at full speed only as JPEGs.
+pub struct Jpeg {
+    ctx: *mut av::AVCodecContext,
+    frame: *mut av::AVFrame,
+    packet: *mut av::AVPacket,
+}
+
+impl Drop for Jpeg {
+    fn drop(&mut self) {
+        unsafe {
+            av::av_packet_free(&mut self.packet);
+            av::av_frame_free(&mut self.frame);
+            av::avcodec_free_context(&mut self.ctx);
+        }
+    }
+}
+
+impl Jpeg {
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let codec = av::avcodec_find_decoder(av::AVCodecID::AV_CODEC_ID_MJPEG);
+            if codec.is_null() {
+                return None;
+            }
+            let jpeg = Self {
+                ctx: av::avcodec_alloc_context3(codec),
+                frame: av::av_frame_alloc(),
+                packet: av::av_packet_alloc(),
+            };
+            let ctx = jpeg.ctx.as_mut()?;
+            if jpeg.frame.is_null() || jpeg.packet.is_null() {
+                return None;
+            }
+            ctx.thread_count = 1;
+            ctx.max_pixels = 4096 * 4096;
+            // Cameras add their own data to every picture. Don't log that each time.
+            ctx.log_level_offset = 32;
+            (av::avcodec_open2(ctx, codec, ptr::null_mut()) >= 0).then_some(jpeg)
+        }
+    }
+
+    /// False: this picture was damaged. That happens over USB, and the next one is fine.
+    pub fn read(&mut self, bytes: &[u8], out: &mut Source) -> Result<bool, &'static str> {
+        unsafe {
+            let Ok(len) = i32::try_from(bytes.len()) else {
+                return Ok(false);
+            };
+            av::av_packet_unref(self.packet);
+            // This adds the padding that the decoder's reads need.
+            if av::av_new_packet(self.packet, len) < 0 {
+                return Err(FAILED);
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), (*self.packet).data, bytes.len());
+            if av::avcodec_send_packet(self.ctx, self.packet) < 0
+                || av::avcodec_receive_frame(self.ctx, self.frame) < 0
+            {
+                return Ok(false);
+            }
+            let f = &*self.frame;
+            let (w, h) = (f.width, f.height);
+            if !(2..=4096).contains(&w) || !(2..=4096).contains(&h) || (w | h) & 1 != 0 {
+                return Err(FAILED);
+            }
+            // The format, and how far the colours are reduced in width and height.
+            let (format, x, y) = [
+                (AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUV422P, 2, 1),
+                (AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUV420P, 2, 2),
+                (AV_PIX_FMT_YUVJ444P, AV_PIX_FMT_YUV444P, 1, 1),
+            ]
+            .into_iter()
+            .find(|&(j, p, ..)| f.format == j as i32 || f.format == p as i32)
+            .map(|(_, p, x, y)| (p, x, y))
+            .ok_or(FAILED)?;
+            out.pixels.clear();
+            out.strides = [0; 4];
+            out.offsets = [0; 4];
+            for i in 0..3 {
+                let (w, h) = if i == 0 { (w, h) } else { (w / x, h / y) };
+                if f.data[i].is_null() || f.linesize[i] < w {
+                    return Err(FAILED);
+                }
+                out.offsets[i] = out.pixels.len();
+                out.strides[i] = w;
+                for row in 0..h as usize {
+                    let line = f.data[i].add(row * f.linesize[i] as usize);
+                    out.pixels
+                        .extend_from_slice(std::slice::from_raw_parts(line, w as usize));
+                }
+            }
+            out.pixels.resize(out.pixels.len() + 64, 0);
+            (out.width, out.height, out.format, out.full) = (w, h, Some(format), true);
+            Ok(true)
+        }
+    }
 }
 
 impl Source {
@@ -57,6 +155,7 @@ impl Source {
         self.width = w as i32;
         self.height = h as i32;
         self.format = Some(format);
+        self.full = false;
         self.strides = [stride as i32, 0, 0, 0];
         self.offsets = [0; 4];
         let mut len = h * stride;
@@ -79,10 +178,18 @@ impl Source {
     }
 }
 
-pub struct Scaler(*mut av::SwsContext);
+type Conversion = (
+    (i32, i32),
+    av::AVPixelFormat,
+    bool,
+    (i32, i32),
+    av::AVPixelFormat,
+);
+
+pub struct Scaler(*mut av::SwsContext, Option<Conversion>);
 impl Default for Scaler {
     fn default() -> Self {
-        Self(ptr::null_mut())
+        Self(ptr::null_mut(), None)
     }
 }
 impl Drop for Scaler {
@@ -102,20 +209,29 @@ impl Scaler {
         lines: &[i32; 4],
     ) -> Result<(), &'static str> {
         let input = src.offsets.map(|i| src.pixels.as_ptr().wrapping_add(i));
+        let from = src.format.ok_or(FAILED)?;
+        let conversion = ((src.width, src.height), from, src.full, size, format);
         unsafe {
-            self.0 = av::sws_getCachedContext(
-                self.0,
-                src.width,
-                src.height,
-                src.format.ok_or(FAILED)?,
-                size.0,
-                size.1,
-                format,
-                2,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null(),
-            );
+            if self.1 != Some(conversion) {
+                av::sws_freeContext(self.0);
+                self.1 = Some(conversion);
+                self.0 = av::sws_getContext(
+                    src.width,
+                    src.height,
+                    from,
+                    size.0,
+                    size.1,
+                    format,
+                    2,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                );
+                if src.full && !self.0.is_null() {
+                    let table = av::sws_getCoefficients(av::SWS_CS_DEFAULT);
+                    av::sws_setColorspaceDetails(self.0, table, 1, table, 0, 0, 1 << 16, 1 << 16);
+                }
+            }
             if self.0.is_null()
                 || av::sws_scale(
                     self.0,
@@ -314,6 +430,72 @@ impl Encoder {
             Ok(data.freeze())
         }
     }
+}
+
+/// A grey JPEG with its darker right half, as a webcam sends it.
+#[cfg(test)]
+pub fn test_jpeg(width: i32, height: i32) -> Vec<u8> {
+    unsafe {
+        let codec = av::avcodec_find_encoder(av::AVCodecID::AV_CODEC_ID_MJPEG);
+        let mut ctx = av::avcodec_alloc_context3(codec);
+        (*ctx).width = width;
+        (*ctx).height = height;
+        (*ctx).pix_fmt = AV_PIX_FMT_YUVJ422P;
+        (*ctx).color_range = av::AVColorRange::AVCOL_RANGE_JPEG;
+        (*ctx).time_base = av::AVRational { num: 1, den: 30 };
+        assert_eq!(av::avcodec_open2(ctx, codec, ptr::null_mut()), 0);
+        let mut frame = av::av_frame_alloc();
+        (*frame).format = AV_PIX_FMT_YUVJ422P as i32;
+        (*frame).width = width;
+        (*frame).height = height;
+        (*frame).color_range = av::AVColorRange::AVCOL_RANGE_JPEG;
+        assert!(av::av_frame_get_buffer(frame, 0) >= 0);
+        for i in 0..3 {
+            let stride = (*frame).linesize[i] as usize;
+            let w = width as usize / if i == 0 { 1 } else { 2 };
+            for y in 0..height as usize {
+                let line = (*frame).data[i].add(y * stride);
+                ptr::write_bytes(line, if i == 0 { 200 } else { 128 }, stride);
+                if i == 0 {
+                    ptr::write_bytes(line.add(w / 2), 40, w / 2);
+                }
+            }
+        }
+        let mut packet = av::av_packet_alloc();
+        assert_eq!(av::avcodec_send_frame(ctx, frame), 0);
+        assert_eq!(av::avcodec_receive_packet(ctx, packet), 0);
+        let data = std::slice::from_raw_parts((*packet).data, (*packet).size as usize).to_vec();
+        av::av_packet_free(&mut packet);
+        av::av_frame_free(&mut frame);
+        av::avcodec_free_context(&mut ctx);
+        data
+    }
+}
+
+#[cfg(test)]
+pub fn assert_test_picture(p: &Preview) {
+    let at = |x: i32| p.pixels[((p.height / 2 * p.width + x) * 4) as usize];
+    // 200 and 40 in full range. Read as 16 to 235 they would be 214 and 28.
+    assert!(at(p.width / 4).abs_diff(200) < 5, "{}", at(p.width / 4));
+    assert!(
+        at(p.width * 3 / 4).abs_diff(40) < 5,
+        "{}",
+        at(p.width * 3 / 4)
+    );
+}
+
+#[test]
+fn jpegs_keep_their_brightness_and_damaged_ones_are_skipped() {
+    let (mut jpeg, mut source) = (Jpeg::new().unwrap(), Source::default());
+    let good = test_jpeg(1280, 720);
+    assert_eq!(jpeg.read(b"not a picture", &mut source), Ok(false));
+    assert_eq!(jpeg.read(&[], &mut source), Ok(false));
+    for _ in 0..2 {
+        assert_eq!(jpeg.read(&good, &mut source), Ok(true));
+    }
+    let picture = Scaler::default().preview(&source).unwrap();
+    assert_eq!((picture.width, picture.height), (384, 216));
+    assert_test_picture(&picture);
 }
 
 #[test]

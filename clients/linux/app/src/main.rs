@@ -58,5 +58,7 @@ fn main() -> glib::ExitCode {
     });
     let status = app.run();
     settings::flush();
-    status
+    // Everything is saved and closed. NVIDIA's EGL driver can crash in its exit handler
+    // while its own threads are still running, so leave without running those.
+    unsafe { libc::_exit(status.get().into()) }
 }
