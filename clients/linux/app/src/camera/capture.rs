@@ -423,10 +423,9 @@ fn private_pipewire_camera() {
 /// Like PipeWire's V4L2 node with a Logitech C920: it allocates the memory itself, of a kind
 /// the other side asked for, and has 720p at 30 pictures a second only as JPEGs.
 #[cfg(test)]
-fn webcam(stop: Arc<std::sync::atomic::AtomicBool>) {
+fn webcam(stop: std::sync::mpsc::Receiver<()>) {
     use spa::sys;
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-    use std::sync::atomic::Ordering;
     const SIZE: usize = 1 << 20;
     let main = pw::main_loop::MainLoopRc::new(None).unwrap();
     let context = pw::context::ContextRc::new(&main, None).unwrap();
@@ -539,7 +538,7 @@ fn webcam(stop: Arc<std::sync::atomic::AtomicBool>) {
         )
         .unwrap();
     let mut next = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    while matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
         main.loop_()
             .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(5)));
         if stream.state() == StreamState::Streaming && Instant::now() >= next {
@@ -547,6 +546,41 @@ fn webcam(stop: Arc<std::sync::atomic::AtomicBool>) {
             stream.trigger_process().unwrap();
         }
     }
+}
+
+#[cfg(test)]
+fn wait_for_frames(
+    rx: &async_channel::Receiver<Update>,
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    let mut frames = 0;
+    while frames < 30 {
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for webcam frames");
+        }
+        match rx.try_recv() {
+            Ok(Update::Frame(..)) => frames += 1,
+            Ok(Update::Ready) => {}
+            Ok(Update::Error(e)) => return Err(e),
+            Err(async_channel::TryRecvError::Closed) => return Err("camera stopped early"),
+            Err(async_channel::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn webcam_wait_ends_on_failure_or_stall() {
+    let (tx, rx) = async_channel::bounded(1);
+    let until = Instant::now() + Duration::from_secs(1);
+    tx.try_send(Update::Error("capture failed")).unwrap();
+    assert_eq!(wait_for_frames(&rx, until), Err("capture failed"));
+    assert_eq!(
+        wait_for_frames(&rx, Instant::now()),
+        Err("timed out waiting for webcam frames")
+    );
+    drop(tx);
+    assert_eq!(wait_for_frames(&rx, until), Err("camera stopped early"));
 }
 
 #[test]
@@ -557,9 +591,9 @@ fn private_pipewire_webcam() {
         std::env::var("XDG_RUNTIME_DIR").unwrap(),
         format!("{root}/run")
     );
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = stop.clone();
-    let device = std::thread::spawn(move || webcam(flag));
+    // Dropping the sender also stops the device if setup panics.
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let device = std::thread::spawn(move || webcam(stopped));
     let name = "voxl-test-webcam";
     let until = Instant::now() + Duration::from_secs(3);
     while !super::sources().is_some_and(|s| s.cameras.iter().any(|(n, _)| n == name)) {
@@ -580,24 +614,22 @@ fn private_pipewire_webcam() {
         flexible: true,
     };
     let handle = std::thread::spawn(move || run(c, Some(name.into()), false, state, tx));
-    let (mut frames, start) = (0, Instant::now());
-    while frames < 30 {
-        match rx.recv_blocking() {
-            Ok(Update::Frame(..)) => frames += 1,
-            Ok(Update::Ready) => {}
-            _ => panic!("{:?}, webcam {:?}", handle.join(), device.join()),
-        }
+    let result = wait_for_frames(&rx, Instant::now() + Duration::from_secs(3));
+    // Stop both loops before waiting for either one, including on capture failure.
+    rx.close();
+    drop(stop);
+    let until = Instant::now() + Duration::from_secs(2);
+    while !handle.is_finished() || !device.is_finished() {
+        assert!(
+            Instant::now() < until,
+            "webcam teardown stalled after {result:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        start.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        start.elapsed()
-    );
+    device.join().unwrap();
+    handle.join().unwrap().unwrap();
+    result.unwrap();
     let picture = control.lock().image.take().unwrap();
     assert_eq!((picture.width, picture.height), (384, 216));
     super::codec::assert_test_picture(&picture);
-    rx.close();
-    handle.join().unwrap().unwrap();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    device.join().unwrap();
 }
