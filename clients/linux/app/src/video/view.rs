@@ -29,6 +29,7 @@ struct Pending {
     failure: Option<Failure>,
     exact_failure: Option<Failure>,
     layer: Option<Arc<Layer>>,
+    paused: bool,
     dirty: u16,
     frame: u32,
 }
@@ -50,6 +51,7 @@ impl Frames for Inbox {
             return;
         }
         p.canvas.begin(stream);
+        p.paused = false;
         if p.dirty != 0 {
             self.stats.dropped(p.dirty.count_ones());
             p.dirty = 0;
@@ -60,8 +62,14 @@ impl Frames for Inbox {
     }
 
     fn ended(&self, stream: u64) {
-        self.pending.lock().canvas.end(stream);
-        self.exact(stream, None);
+        let mut p = self.pending.lock();
+        if p.canvas.stream().is_some_and(|s| s.id == stream) {
+            p.canvas.end(stream);
+            p.paused = true;
+            if p.layer.take().is_some() {
+                let _ = self.wake.try_send(());
+            }
+        }
     }
 
     fn on_exact_failure(&self, notify: Failure) {
@@ -70,7 +78,8 @@ impl Frames for Inbox {
 
     fn exact(&self, stream: u64, layer: Option<Arc<Layer>>) {
         let mut p = self.pending.lock();
-        if p.canvas.stream().is_some_and(|s| s.id == stream)
+        if !p.paused
+            && p.canvas.stream().is_some_and(|s| s.id == stream)
             && (layer.is_some() || p.layer.is_some())
         {
             p.layer = layer;
@@ -604,7 +613,10 @@ impl StreamView {
     pub fn set_shown(&self, on: bool) {
         if self.widget.imp().shown.replace(on) != on {
             if !on {
-                self.inbox.pending.lock().layer = None;
+                let mut p = self.inbox.pending.lock();
+                p.paused = true;
+                p.layer = None;
+                drop(p);
                 self.widget.imp().overlay.take();
             }
             self.widget.redraw();

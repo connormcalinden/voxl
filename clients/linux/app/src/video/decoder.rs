@@ -54,6 +54,9 @@ struct Inbox {
     stats: Arc<Stats>,
     exact: bool,
     bytes: usize,
+    // WebSocket patches and direct video can overtake one another. A
+    // patch must never cause a delayed reference picture to be discarded.
+    last_patch: Option<u32>,
     last: Option<u32>,
     asked: Option<Instant>,
     no_dmabuf: bool,
@@ -108,6 +111,7 @@ impl Inbox {
 
     fn fail_exact(&mut self) {
         if self.exact {
+            log::debug!("Exact text unavailable, requesting fresh video");
             self.exact = false;
             self.send(Command::Exact(false));
             self.asked = None;
@@ -131,17 +135,18 @@ impl Inbox {
                     return self.fail_exact();
                 };
                 if self
-                    .last
+                    .last_patch
                     .is_some_and(|last| id.wrapping_sub(last) as i32 <= 0)
                 {
                     return;
                 }
+                log::debug!("Exact text patch frame={id} bytes={}", b.len());
                 self.send(Command::Received(id));
                 if self.pending.len() == MAX_FRAMES {
                     self.reset();
                     self.request();
                 }
-                self.last = Some(id);
+                self.last_patch = Some(id);
                 self.pending.push_back(Pending {
                     id,
                     parts: 0,
@@ -151,7 +156,10 @@ impl Inbox {
                 self.ack_patches();
                 b
             }
-            ServerMessage::ClearPatches(b) => b,
+            ServerMessage::ClearPatches(b) => {
+                log::debug!("Exact text clear bytes={}", b.len());
+                b
+            }
             _ => return,
         };
         if !self.exact {
@@ -268,6 +276,7 @@ impl Decoder {
         inbox.reset();
         inbox.stream = Some(stream);
         inbox.last = None;
+        inbox.last_patch = None;
         inbox.slow = false;
         let _ = self.wake.try_send(());
     }
@@ -379,12 +388,9 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
                     if generation == q.generation {
                         if !ok {
                             q.fail_exact();
-                        } else if q.exact
-                            && !q
-                                .packets
-                                .iter()
-                                .any(|j| matches!(j, Job::Exact(b) if b.first() == Some(&6)))
-                        {
+                        } else if q.exact && !matches!(q.packets.front(), Some(Job::Exact(_))) {
+                            // Coalesce consecutive patches and clears, but publish
+                            // a clear before decoding the video that replaces it.
                             frames.exact(s.id, layer.clone().filter(|l| !l.is_empty()));
                         }
                     }

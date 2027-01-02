@@ -68,6 +68,43 @@ fn only_one_wakeup_and_latest_of_each_stripe() {
     assert_eq!(rx.len(), 1);
 }
 
+fn patch() -> Arc<Layer> {
+    // A single clipped 8x8 block with RGB (15,125,240).
+    let mut layer = Layer::new(8, 8).unwrap();
+    layer
+        .apply(&[
+            7, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 1, 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0,
+            13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0, 75, 109, 41, 220, 0, 0, 0,
+            17, 73, 68, 65, 84, 120, 156, 99, 224, 175, 253, 128, 21, 49, 12, 45, 9, 0, 230, 164,
+            95, 1, 106, 228, 105, 204, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ])
+        .unwrap();
+    Arc::new(layer)
+}
+
+#[test]
+fn stream_change_and_pause_reject_late_patches() {
+    let (wake, rx) = async_channel::bounded(1);
+    let inbox = Inbox {
+        stats: Arc::default(),
+        pending: Mutex::default(),
+        wake,
+    };
+    inbox.began(stream(1));
+    inbox.exact(1, Some(patch()));
+    assert!(rx.try_recv().is_ok());
+    inbox.began(stream(2));
+    assert!(rx.try_recv().is_ok());
+    inbox.exact(1, Some(patch()));
+    assert!(inbox.pending.lock().layer.is_none());
+    inbox.exact(2, Some(patch()));
+    inbox.ended(1);
+    assert!(inbox.pending.lock().layer.is_some());
+    inbox.ended(2);
+    inbox.exact(2, Some(patch()));
+    assert!(inbox.pending.lock().layer.is_none());
+}
+
 fn pump(until: impl Fn() -> bool) {
     let context = glib::MainContext::default();
     let start = Instant::now();
@@ -177,6 +214,15 @@ fn synthetic_desktop() {
     let snapshot = gtk::Snapshot::new();
     tile.snapshot(&snapshot, 100., 100.);
     assert_eq!(image(), first);
+    // An overlay alone updates the tile and reuses the sharpened video.
+    frames.exact(1, Some(patch()));
+    let snapshot = gtk::Snapshot::new();
+    tile.snapshot(&snapshot, 48., 48.);
+    let node = snapshot.to_node().unwrap();
+    let painted = w.renderer().unwrap().render_texture(&node, None);
+    check_rows(&painted, [15, 125, 240], [15, 125, 240]);
+    assert_eq!(image(), first);
+    frames.exact(1, None);
     frames.frame(
         1,
         vec![(0, stripe(173, 42, 26, Matrix::Bt709, false, true))],

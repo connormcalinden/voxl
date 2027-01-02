@@ -503,3 +503,62 @@ fn import_failure_and_stream_restart_respect_the_keyframe_limit() {
     q.request();
     assert_eq!(received.try_recv(), Ok(Command::Keyframe));
 }
+
+#[test]
+fn patches_are_received_immediately_but_acked_after_older_stripes() {
+    let (decoder, sink, received) = setup(2);
+    let packets = recording(TWO);
+    decoder.decode(7, packets[0].clone());
+    // Even an in-flight patch after opting out needs its ack. Frame 1
+    // still lacks a stripe when 2 and 3 arrive.
+    for id in [2, 3] {
+        let patch = ServerMessage::Patch(Bytes::from(vec![7, 0, 0, 0, 0, id]));
+        decoder.exact(7, patch);
+        expect(&received, Command::Received(id.into()));
+    }
+    decoder.decode(7, packets[1].clone());
+    for id in 1..=3 {
+        expect(&received, Command::Ack(id));
+    }
+    assert_eq!(sink.frames.lock().len(), 1);
+    decoder.exact(7, ServerMessage::ClearPatches(Bytes::from_static(&[6, 0])));
+    decoder.exact(
+        7,
+        ServerMessage::Patch(Bytes::from_static(&[7, 0, 0, 0, 0, 4])),
+    );
+    expect(&received, Command::Received(4));
+    expect(&received, Command::Ack(4));
+}
+
+#[test]
+fn bad_patch_falls_back_once_and_does_not_interrupt_video() {
+    let (decoder, sink, received) = setup(1);
+    decoder.inbox.lock().exact = true;
+    let broken = ServerMessage::Patch(Bytes::from_static(&[7, 0, 0, 0, 0, 1]));
+    decoder.exact(6, broken.clone());
+    decoder.exact(7, broken);
+    expect(&received, Command::Received(1));
+    expect(&received, Command::Ack(1));
+    expect(&received, Command::Exact(false));
+    expect(&received, Command::Keyframe);
+    decoder.exact(7, ServerMessage::ClearPatches(Bytes::from_static(&[6])));
+    let mut packet = recording(ONE).remove(0);
+    packet.frame = 2;
+    decoder.decode(7, packet);
+    expect(&received, Command::Ack(2));
+    assert_eq!(sink.frames.lock().len(), 1);
+}
+
+#[test]
+fn a_patch_on_the_socket_cannot_discard_an_earlier_direct_keyframe() {
+    let (decoder, sink, received) = setup(1);
+    decoder.exact(
+        7,
+        ServerMessage::Patch(Bytes::from_static(&[7, 0, 0, 0, 0, 2])),
+    );
+    expect(&received, Command::Received(2));
+    expect(&received, Command::Ack(2));
+    decoder.decode(7, recording(ONE).remove(0));
+    expect(&received, Command::Ack(1));
+    assert_eq!(sink.frames.lock().len(), 1);
+}

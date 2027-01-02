@@ -166,7 +166,12 @@ impl Layer {
             let to = &mut pixels[start..start + 4 * width];
             if let Some((rgb, pitch)) = src {
                 let from = &rgb[row * pitch..][..3 * width];
-                for (d, s) in to.chunks_exact_mut(4).zip(from.chunks_exact(3)) {
+                for (d, s) in to
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(from.as_chunks::<3>().0)
+                {
                     d.copy_from_slice(&[s[0], s[1], s[2], 255]);
                 }
             } else {
@@ -211,12 +216,12 @@ mod tests {
         layer.apply(&[6, 0, 0, 0, 0, 12, 0, 2]).unwrap();
         for (layer, kept) in [(&old, true), (&layer, false)] {
             let band = layer.bands()[0].as_ref().unwrap();
-            for (i, p) in band.chunks_exact(4).enumerate() {
+            for (i, p) in band.as_chunks::<4>().0.iter().enumerate() {
                 let block = i / 200 / 16 * 13 + i % 200 / 16;
                 if matches!(block, 0 | 77) || kept && matches!(block, 12 | 13) {
-                    assert_eq!(p, [7, 90 ^ (i as u8 & 3), 90, 255]);
+                    assert_eq!(*p, [7, 90 ^ (i as u8 & 3), 90, 255]);
                 } else {
-                    assert_eq!(p, [0; 4]);
+                    assert_eq!(*p, [0; 4]);
                 }
             }
         }
