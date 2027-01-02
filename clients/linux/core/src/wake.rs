@@ -3,8 +3,8 @@
 
 use crate::files::FileClient;
 use crate::upload::TransferProblem;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, de::IgnoredAny};
+use serde_json::{Value, json, value::RawValue};
 use url::Url;
 
 pub const MAX_PEERS: usize = 32;
@@ -121,7 +121,12 @@ pub fn changed(
 }
 
 pub async fn list(client: &FileClient) -> Result<Machines, TransferProblem> {
-    checked(client.call("GET", "/peers", None).await?)
+    let raw: Box<RawValue> = client.call("GET", "/peers", None).await?;
+    // Bound the allocation before expanding arbitrary arrays into Rust structs.
+    if raw.get().len() > 256 << 10 {
+        return Err(TransferProblem::malformed());
+    }
+    checked(serde_json::from_str(raw.get()).map_err(|_| TransferProblem::malformed())?)
 }
 
 // Peer edits replace the entire list. Never silently drop entries before a PUT.
@@ -137,10 +142,14 @@ fn checked(mut machines: Machines) -> Result<Machines, TransferProblem> {
         }
         parse_mac(s).map_err(|_| bad())
     };
+    // Wake, edit and remove identify a peer by name alone.
+    let mut names = std::collections::HashSet::new();
     for peer in &mut machines.peers {
-        if peer.name.is_empty()
+        if peer.name.trim().is_empty()
             || peer.name.chars().count() > 64
-            || peer.name.contains(char::is_control)
+            || peer.name.chars().any(|c| c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+            || !names.insert(peer.name.trim().to_lowercase())
             || peer
                 .url
                 .as_ref()
@@ -184,7 +193,7 @@ pub async fn change(
         })
         .collect();
     client
-        .call::<Value>("PUT", "/peers", Some(Value::Array(peers)))
+        .call::<IgnoredAny>("PUT", "/peers", Some(Value::Array(peers)))
         .await
         .map(drop)
         .map_err(|e| e.to_string())
@@ -192,7 +201,7 @@ pub async fn change(
 
 pub async fn wake(client: &FileClient, name: &str) -> Result<(), TransferProblem> {
     client
-        .call::<Value>("POST", "/wake", Some(json!({"name": name})))
+        .call::<IgnoredAny>("POST", "/wake", Some(json!({"name": name})))
         .await
         .map(drop)
 }
@@ -237,6 +246,11 @@ mod tests {
             checked(list.clone()).unwrap().about.macs[0].mac,
             "3c:22:fb:01:9a:7e"
         );
+        let mut duplicate = list.peers[0].clone();
+        duplicate.name = duplicate.name.to_uppercase();
+        list.peers.push(duplicate);
+        assert!(checked(list.clone()).is_err());
+        list.peers.pop();
         list.peers[0].name.push('\0');
         assert!(checked(list).is_err());
     }
