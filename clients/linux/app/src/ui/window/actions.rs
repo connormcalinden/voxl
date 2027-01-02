@@ -108,6 +108,7 @@ pub(super) fn menu(
     app.append(Some("Show in System Tray"), Some("win.tray"));
     app.append(Some("Reopen Tabs at Start"), Some("win.reopen"));
     app.append(Some("Hide voxl"), Some("win.hide"));
+    app.append(Some("Software Updates…"), Some("win.updates"));
     app.append(Some("About voxl"), Some("win.about"));
     app.append(Some("Quit voxl"), Some("app.quit"));
     menu.append_section(None, &app);
@@ -126,6 +127,7 @@ impl Window {
             "tray",
             "reopen",
             "hide",
+            "updates",
             "about",
             "stats",
         ]) {
@@ -255,6 +257,7 @@ impl Window {
         set("reopen", true, Some(settings::reopen_tabs()));
         set("add", true, None);
         set("hide", visible, None);
+        set("updates", visible, None);
         set("about", visible, None);
     }
 
@@ -324,6 +327,7 @@ impl Window {
                     }
                 }
             }
+            "updates" => updates::present(&self.win),
             "about" => adw::AboutDialog::builder()
                 .application_name("voxl")
                 .application_icon(crate::APP_ID)

@@ -124,6 +124,44 @@ fn selection_visibility_and_window_moves() {
     wait_for("dialog returns to grid", || {
         main.visible_dialog().is_none() && tile.is_focus() && model.is_showing_all()
     });
+    WidgetExt::activate_action(main, "win.updates", None).unwrap();
+    wait_for("update dialog", || main.visible_dialog().is_some());
+    let updates = main
+        .visible_dialog()
+        .unwrap()
+        .downcast::<adw::AlertDialog>()
+        .unwrap();
+    wait_for("update status", || !updates.body().starts_with("Reading"));
+    let controls = updates.extra_child().unwrap();
+    // An installed test binary uses a fake helper inside the private desktop.
+    if std::env::current_exe().unwrap().parent()
+        == Some(std::path::Path::new(&root).join(".local/bin").as_path())
+    {
+        let toggle = controls
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let apply = controls
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert!(updates.body().contains("updates are off"));
+        toggle.emit_clicked();
+        wait_for("enabled", || updates.body().contains("every three hours"));
+        toggle.emit_clicked();
+        wait_for("disabled", || updates.body().contains("updates are off"));
+        apply.emit_clicked();
+        wait_for("upgrade", || updates.body().contains("Quit and reopen"));
+    } else {
+        assert!(updates.body().contains("CachyOS package"));
+        assert!(!controls.is_visible());
+    }
+    updates.force_close();
+    wait_for("updates dismissed", || {
+        main.visible_dialog().is_none() && tile.is_focus()
+    });
     app.activate_action("show-machine", Some(&two.id.to_string().to_variant()));
     assert!(two.is_visible());
     WidgetExt::activate_action(main, "win.expand", None).unwrap();

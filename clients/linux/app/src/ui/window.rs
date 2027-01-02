@@ -6,6 +6,7 @@ mod geometry;
 mod reveal;
 #[cfg(test)]
 mod tests;
+mod updates;
 
 use super::{editor, files_panel, machine_view, overview, session_settings, switcher, tabs};
 use crate::{

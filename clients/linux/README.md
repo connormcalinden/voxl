@@ -7,16 +7,22 @@ WebSocket protocol as the browser client.
 
 ## Install on CachyOS x86-64
 
-Download `voxl-client-cachyos-x86_64.tar.gz` and `SHA256SUMS` from the
-[Linux viewer release](https://github.com/connormcalinden/voxl/releases/tag/linux-client-v0.1.0).
-In a new directory containing both files, run the following as your desktop user.
+Download `voxl-client-cachyos-x86_64.tar.gz`, `SHA256SUMS` and `SHA256SUMS.sig` from the
+[Linux viewer release](https://github.com/connormcalinden/voxl/releases/tag/linux-client-v0.1.1).
+In a new directory containing all three files, run the following as your desktop user.
 
 ```sh
+cat >viewer.pub <<'EOF'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEANZ9VdWoENdV3rH+rEOQNvz0KNGWeaj1RBRdgEytfkSM=
+-----END PUBLIC KEY-----
+EOF
+openssl pkeyutl -verify -pubin -inkey viewer.pub -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig &&
 sha256sum -c SHA256SUMS &&
 tar -xzf voxl-client-cachyos-x86_64.tar.gz &&
 cd voxl-client &&
 ./voxl-client --version &&
-./install.sh
+./install.sh --auto-update
 ```
 
 Open **voxl** from the applications menu. Add a machine using the address and
@@ -26,8 +32,35 @@ Closing the last tab returns there. To restore open tabs at launch, turn on
 
 The download uses CachyOS system libraries including FFmpeg 9, GTK 4,
 libadwaita, PipeWire and Opus. If a required library is missing or you use
-another distribution, build from source below. Updates to the viewer are
-manual. Installing it leaves the Voxl host and its update schedule alone.
+another distribution, build from source below.
+
+## Software updates
+
+On CachyOS x86-64, `./install.sh --auto-update` enables a systemd user timer.
+It needs Python 3.10+, OpenSSL 3 and the default `~/.local` installation.
+To keep a new install manual, use `./install.sh`. You can change the schedule
+setting or choose **Update Now** in **Software Updates…**. If you have 0.1.0,
+install this package once to get the updater.
+
+Every three hours the timer checks this fork for stable `linux-client-vX.Y.Z`
+releases, even when the viewer is closed. A missed check runs at the next login.
+The updater verifies GitHub digests, the Ed25519 signature and signed checksum,
+then checks that the executable reports the expected version. It replaces just
+the viewer executable. Quit and reopen voxl to use it. Existing sessions keep
+running, and the host has its own update schedule.
+
+```sh
+~/.local/bin/voxl-client-update status
+~/.local/bin/voxl-client-update check     # report availability
+~/.local/bin/voxl-client-update apply     # check and install
+~/.local/bin/voxl-client-update disable   # use enable to resume
+~/.local/bin/voxl-client-update rollback  # restore the previous automatic install
+journalctl --user -u voxl-client-update.service
+```
+
+Rollback skips the rejected version until a newer release arrives. You can
+reinstall a package manually to restore that version or refresh the helper,
+icons and launcher. Other distributions and custom prefixes use manual updates.
 
 ## Building
 
@@ -65,9 +98,21 @@ the unpacked folder. It needs neither Rust nor the checkout. Build on the system
 you'll run it on if the two have different versions of FFmpeg or GTK.
 
 Run the installer again to upgrade. A running copy keeps working until you quit it.
-`./install.sh --uninstall` removes the program, launcher, icons and app metadata.
+`./install.sh --uninstall` removes the program, launcher, icons, app metadata,
+viewer timer, updater and its backup.
 Your machines, settings and passwords stay put. Both commands accept `PREFIX`
 (default `~/.local`). The server's `voxl` command, service and settings are separate.
+
+### Publishing a viewer release
+
+Bump the workspace version and lockfile, then run `./build.sh --sign` on
+CachyOS x86-64. Keep the release key in `~/.config/voxl-signing/linux-client.pem`
+outside the checkout. The build verifies the signature with the public key in the
+updater. Publish the three named files from `dist/` together under the printed
+tag. Use `--latest=false` so the host updater still sees the desktop release.
+Run `python3 -B tests/client_update.py` for offline update tests. To exercise
+the menu, run `./test-desktop.sh tests/update_dialog.sh <test-binary>` with
+the voxl-client test executable from `cargo test --no-run`.
 
 ## Layout
 

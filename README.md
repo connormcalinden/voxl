@@ -20,9 +20,9 @@ video and sound can use QUIC instead, which copes better with lost packets.
 
 ## Native Linux viewer
 
-[Download the CachyOS x86-64 viewer](https://github.com/connormcalinden/voxl/releases/tag/linux-client-v0.1.0)
+[Download the CachyOS x86-64 viewer](https://github.com/connormcalinden/voxl/releases/tag/linux-client-v0.1.1)
 to connect to your Voxl hosts in tabs. The [Linux client guide](clients/linux/README.md)
-covers installation, shortcuts, statistics and building for other distributions.
+covers installation, automatic updates, shortcuts, statistics and building for other distributions.
 The [desktop host packages](https://github.com/connormcalinden/voxl/releases/latest)
 are separate and let you share a computer.
 
