@@ -84,6 +84,9 @@ pub fn overlay(model: &Rc<AppModel>, session: &Rc<Session>) -> gtk::Widget {
     problem.set_can_target(false);
     display(&problem, session);
     layer.append(&problem);
+    let back = capsule(Align::Start);
+    resume(&back, model, session);
+    layer.append(&back);
     let bottom = capsule(Align::End);
     layer.append(&bottom);
     watch(&bottom, &session.transfers, Some(model));
@@ -370,6 +373,88 @@ fn devices(row: &gtk::Box, model: &Rc<AppModel>) {
         move |_| {
             model.microphone.changed.disconnect(mic);
             model.camera.changed.disconnect(camera);
+        }
+    ));
+}
+
+/// The camera and microphone go off with the connection, and only the user turns them on.
+fn resume(row: &gtk::Box, model: &Rc<AppModel>, session: &Rc<Session>) {
+    let text = label("", 2);
+    row.append(&text);
+    let on = gtk::Button::with_label("Resume");
+    on.add_css_class("suggested-action");
+    let off = gtk::Button::with_label("Keep Off");
+    row.append(&on);
+    row.append(&off);
+    let id = session.id;
+    let update = glib::clone!(
+        #[weak]
+        row,
+        #[weak]
+        text,
+        #[weak]
+        model,
+        #[weak]
+        session,
+        move || {
+            let camera = session.takes_camera() && model.camera.was_sharing(id);
+            let mic = session.takes_microphone() && model.microphone.was_sharing(id);
+            let what = match (camera, mic) {
+                (true, true) => "Camera and microphone",
+                (true, false) => "Camera",
+                _ => "Microphone",
+            };
+            text.set_label(&format!("Reconnected. {what} off."));
+            row.set_visible((camera || mic) && session.is_live());
+        }
+    );
+    on.connect_clicked(glib::clone!(
+        #[weak]
+        model,
+        #[weak]
+        session,
+        #[strong]
+        update,
+        move |_| {
+            if session.takes_camera() {
+                model.camera.resume(&session);
+            }
+            if session.takes_microphone() {
+                model.microphone.resume(&session);
+            }
+            update();
+            session.view.widget().grab_focus();
+        }
+    ));
+    off.connect_clicked(glib::clone!(
+        #[weak]
+        model,
+        #[weak]
+        session,
+        #[strong]
+        update,
+        move |_| {
+            model.camera.keep_off(id);
+            model.microphone.keep_off(id);
+            update();
+            session.view.widget().grab_focus();
+        }
+    ));
+    let (a, b) = (update.clone(), update.clone());
+    let changes = model.changed.connect(move |change| {
+        if *change == ModelChange::Session(id) {
+            update();
+        }
+    });
+    let camera = model.camera.changed.connect(move |_| a());
+    let mic = model.microphone.changed.connect(move |_| b());
+    row.connect_destroy(glib::clone!(
+        #[weak]
+        model,
+        move |_| {
+            model.changed.disconnect(changes);
+            model.camera.changed.disconnect(camera);
+            model.microphone.changed.disconnect(mic);
         }
     ));
 }

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
+use voxl_client_core::connection::ConnectionState;
 use voxl_client_core::library::{Library, Machine, MachineStore};
 use voxl_client_core::secrets::{SecretError, SecretStore};
 
@@ -190,6 +191,12 @@ impl AppModel {
     pub fn selected(&self) -> Option<Rc<Session>> {
         let id = self.library.borrow().selected?;
         self.session(id)
+    }
+
+    pub fn set_direct(&self, on: bool) {
+        for s in self.sessions.borrow().values() {
+            s.set_direct(on);
+        }
     }
 
     pub fn is_showing_all(&self) -> bool {
@@ -438,8 +445,16 @@ impl AppModel {
                 SessionChange::Status => model.changed.emit(&ModelChange::Session(id)),
                 SessionChange::MicrophoneLost(loss) => {
                     model.microphone.lost(&session, *loss);
-                    // Losing the microphone to another client says nothing about the camera.
-                    if *loss != MicrophoneLoss::Taken && !session.takes_camera() {
+                    // The machine may only have stopped taking the microphone.
+                    let closed = || {
+                        session.state() == ConnectionState::Disconnected
+                            || session.hello().is_some_and(|h| h.camera.is_none())
+                    };
+                    if match loss {
+                        MicrophoneLoss::Disconnected => true,
+                        MicrophoneLoss::Closed => closed(),
+                        MicrophoneLoss::Taken => false,
+                    } {
                         model.camera.lost(&session, *loss);
                     }
                 }
@@ -522,7 +537,6 @@ impl AppModel {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use voxl_client_core::connection::ConnectionState;
 
     #[test]
     fn quick_tab_changes_save_the_last_selection_before_quit() {

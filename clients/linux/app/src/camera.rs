@@ -288,6 +288,12 @@ impl Camera {
         }
     }
 
+    /// The user doesn't want it on again after a reconnect.
+    pub fn keep_off(&self, id: Uuid) {
+        if self.was_sharing(id) {
+            self.previous.set(None);
+        }
+    }
     pub fn was_sharing(&self, id: Uuid) -> bool {
         self.previous.get() == Some(id)
     }

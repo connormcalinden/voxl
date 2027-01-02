@@ -22,13 +22,17 @@ pub fn present(model: &Rc<AppModel>, parent: &gtk::Widget, session: &Rc<Session>
     devices.set_title("Devices");
     dialog.add(&devices);
     let connection = stats::page(model, session);
-    connection.add(&options(session, &dialog));
+    connection.add(&options(model, session, &dialog));
     dialog.add(&connection);
     dialog.add(&machines::page(model, session));
     dialog.present(Some(parent));
 }
 
-fn options(session: &Rc<Session>, dialog: &adw::PreferencesDialog) -> adw::PreferencesGroup {
+fn options(
+    model: &Rc<AppModel>,
+    session: &Rc<Session>,
+    dialog: &adw::PreferencesDialog,
+) -> adw::PreferencesGroup {
     let saved = settings::session();
     let group = adw::PreferencesGroup::builder().title("Options").build();
     let direct = adw::SwitchRow::builder()
@@ -38,9 +42,11 @@ fn options(session: &Rc<Session>, dialog: &adw::PreferencesDialog) -> adw::Prefe
         )
         .active(!saved.direct_off)
         .build();
-    direct.connect_active_notify(|row| {
-        let off = !row.is_active();
-        settings::change_session(|s| s.direct_off = off);
+    let all = model.clone();
+    direct.connect_active_notify(move |row| {
+        let on = row.is_active();
+        settings::change_session(|s| s.direct_off = !on);
+        all.set_direct(on);
     });
     group.add(&direct);
     let overlay = adw::SwitchRow::builder()
@@ -50,6 +56,7 @@ fn options(session: &Rc<Session>, dialog: &adw::PreferencesDialog) -> adw::Prefe
     overlay.connect_active_notify(|row| {
         let on = row.is_active();
         settings::change_session(|s| s.show_stats = on);
+        crate::stats::refresh_overlays();
     });
     group.add(&overlay);
 

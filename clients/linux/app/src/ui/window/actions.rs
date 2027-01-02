@@ -298,6 +298,7 @@ impl Window {
             },
             "stats" => {
                 settings::change_session(|s| s.show_stats = !s.show_stats);
+                crate::stats::refresh_overlays();
                 windows.refresh_commands();
             }
             "fullscreen" => {

@@ -341,6 +341,13 @@ impl Session {
         }
     }
 
+    /// Whether video and sound may go over UDP.
+    pub fn set_direct(&self, on: bool) {
+        if let Some(c) = &*self.connection.borrow() {
+            c.set_direct(on);
+        }
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible.get()
     }
@@ -387,6 +394,7 @@ impl Session {
             sink.clone(),
         );
         let _ = sink.connection.set(connection.clone());
+        connection.set_direct(!crate::settings::session().direct_off);
         let commands = connection.clone();
         decoder.set_commands(move |c| commands.send(c));
         self.transfers.connect(rt, machine, password);

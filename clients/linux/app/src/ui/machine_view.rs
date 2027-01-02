@@ -130,6 +130,7 @@ pub fn machine(model: &Rc<AppModel>, session: &Rc<Session>) -> gtk::Widget {
                 .vexpand(true)
                 .build();
             state::attach(&page, model, session);
+            page.add_overlay(&crate::stats::overlay(session));
             page.add_overlay(&super::notices::overlay(model, session));
             page.upcast()
         });
