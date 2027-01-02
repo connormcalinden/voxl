@@ -89,6 +89,29 @@ const NOT_PEOPLE: [&str; 11] = [
     "Windows",
 ];
 
+/// What the name of a JSON field says about its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Field {
+    Plain,
+    Maybe,
+    Secret,
+}
+
+/// The lists above, for values the rules for a line of text can't follow: lists and objects.
+pub(crate) fn field(name: &str) -> Field {
+    let name = name.to_lowercase();
+    let is = |word: &str| {
+        name.ends_with(word) || name.strip_suffix('s').is_some_and(|n| n.ends_with(word))
+    };
+    if is("authorization") || is("cookie") || SECRET.iter().any(|s| is(s)) {
+        Field::Secret
+    } else if MAYBE.iter().any(|s| is(s)) {
+        Field::Maybe
+    } else {
+        Field::Plain
+    }
+}
+
 /// `line` without passwords, tokens, addresses, host and user names or home folders.
 /// `names` are this machine's own host and user names, taken out wherever they stand as a
 /// word of their own.

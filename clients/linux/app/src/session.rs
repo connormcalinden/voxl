@@ -20,7 +20,8 @@ use uuid::Uuid;
 use voxl_client_core::clipboard::ClipboardItem;
 use voxl_client_core::connection::{Connection, ConnectionState, Event, Sink};
 use voxl_client_core::library::Machine;
-use voxl_client_core::protocol::{Command, FileAccess, Hello, VideoPacket};
+use voxl_client_core::protocol::{Command, FileAccess, Hello, Ping, VideoPacket};
+use voxl_client_core::report::hide_password;
 use voxl_client_core::stream::{StreamReadiness, VideoStream};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +129,21 @@ struct AppSink {
     pending: Arc<Mutex<Pending>>,
     wake: async_channel::Sender<()>,
     connection: OnceLock<Connection>,
+    password: String,
+}
+
+/// The statistics outlive the password, so a host's words lose it on the way in.
+fn kept_state(state: &ConnectionState, password: &str) -> ConnectionState {
+    match state {
+        ConnectionState::Refused(why) => ConnectionState::Refused(hide_password(why, password)),
+        _ => state.clone(),
+    }
+}
+
+fn kept_ping(ping: &Ping, password: &str) -> Ping {
+    let mut ping = ping.clone();
+    ping.encoder = ping.encoder.map(|e| hide_password(&e, password));
+    ping
 }
 
 impl AppSink {
@@ -145,7 +161,7 @@ impl Sink for AppSink {
     fn event(&self, event: Event) {
         match &event {
             Event::State(state) if *state != ConnectionState::Connected => {
-                self.stats.state(state);
+                self.stats.state(&kept_state(state, &self.password));
                 self.player.set_audible(false)
             }
             Event::ClipboardText(s)
@@ -154,8 +170,8 @@ impl Sink for AppSink {
                 return;
             }
             Event::ClipboardImage(png) if !ClipboardItem::Png(png.clone()).is_valid() => return,
-            Event::Ping(ping) => self.stats.ping(ping),
-            Event::State(state) => self.stats.state(state),
+            Event::Ping(ping) => self.stats.ping(&kept_ping(ping, &self.password)),
+            Event::State(state) => self.stats.state(&kept_state(state, &self.password)),
             _ => {}
         }
         self.queue(Update::Event(event));
@@ -391,6 +407,7 @@ impl Session {
             pending: pending.clone(),
             wake,
             connection: OnceLock::new(),
+            password: password.clone(),
         });
         let connection = Connection::new(
             rt,
@@ -609,6 +626,21 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use voxl_client_core::protocol::CursorImage;
+
+    #[test]
+    fn statistics_never_keep_an_echoed_password() {
+        let ping = Ping {
+            encoder: Some("nvenc pa ss".into()),
+            ..Ping::default()
+        };
+        let kept = kept_ping(&ping, "pa ss");
+        assert_eq!(kept.encoder.as_deref(), Some("nvenc <secret>"));
+        let refused = ConnectionState::Refused("no pa%20ss".into());
+        assert_eq!(
+            kept_state(&refused, "pa ss"),
+            ConnectionState::Refused("no <secret>".into())
+        );
+    }
 
     #[test]
     #[ignore = "requires ./test-desktop.sh"]

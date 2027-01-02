@@ -2,7 +2,7 @@
 
 use crate::files::{FileClient, TransferProblem};
 use crate::library::Machine;
-use crate::redact::redact;
+use crate::redact::{Field, field, redact};
 use crate::timing::Delay;
 use serde_json::{Value, value::RawValue};
 use std::fmt::Write;
@@ -119,6 +119,25 @@ fn block(text: &str, kind: &str) -> String {
     format!("{fence}{kind}\n{text}\n{fence}")
 }
 
+/// The password as it is and as it looks in an address, longest first.
+fn spellings(password: &str) -> Vec<String> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(password.as_bytes()).collect();
+    let mut all = vec![encoded.replace('+', "%20"), encoded, password.into()];
+    all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    all.dedup();
+    all
+}
+
+/// For text from a host that is kept longer than the password is.
+pub fn hide_password(text: &str, password: &str) -> String {
+    spellings(password)
+        .iter()
+        .fold(text.to_owned(), |text, s| text.replace(s, "<secret>"))
+}
+
 struct Privacy {
     names: Vec<String>,
     secrets: Vec<String>,
@@ -132,14 +151,7 @@ impl Privacy {
             .collect();
         names.sort();
         names.dedup();
-        let mut secrets = Vec::new();
-        if !password.is_empty() {
-            let encoded: String =
-                url::form_urlencoded::byte_serialize(password.as_bytes()).collect();
-            secrets.extend([encoded.replace('+', "%20"), encoded, password.into()]);
-            secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-            secrets.dedup();
-        }
+        let secrets = spellings(password);
         Self { names, secrets }
     }
 
@@ -158,7 +170,9 @@ impl Privacy {
 // A host may be newer than this client, or may not be voxl at all. Keep
 // arbitrary responses out of the report and clean string values before JSON
 // quoting can change a password.
-fn clean_json(v: &mut Value, privacy: &Privacy, depth: usize) -> Option<()> {
+//
+// `hidden`: texts in a list under a name such as "keys".
+fn clean_json(v: &mut Value, privacy: &Privacy, depth: usize, hidden: bool) -> Option<()> {
     if depth > 12 {
         return None;
     }
@@ -171,7 +185,13 @@ fn clean_json(v: &mut Value, privacy: &Privacy, depth: usize) -> Option<()> {
                 if key.len() > 256 {
                     return None;
                 }
-                clean_json(&mut value, privacy, depth + 1)?;
+                let field = field(&key);
+                if field == Field::Secret && !value.is_boolean() && !value.is_null() {
+                    value = "<secret>".into();
+                } else {
+                    let list = field == Field::Maybe && value.is_array();
+                    clean_json(&mut value, privacy, depth + 1, list)?;
+                }
                 map.insert(privacy.clean(&key), value);
             }
         }
@@ -180,16 +200,22 @@ fn clean_json(v: &mut Value, privacy: &Privacy, depth: usize) -> Option<()> {
                 return None;
             }
             for value in a {
-                clean_json(value, privacy, depth + 1)?;
+                clean_json(value, privacy, depth + 1, hidden)?;
             }
         }
+        Value::String(s) if hidden => *s = "<secret>".into(),
         Value::String(s) => {
             if s.len() > 2048 {
                 return None;
             }
             *s = privacy.clean(s);
         }
-        _ => {}
+        // A password can be a number.
+        _ => {
+            if privacy.secrets.contains(&v.to_string()) {
+                *v = "<secret>".into();
+            }
+        }
     }
     Some(())
 }
@@ -209,7 +235,7 @@ fn host(raw: &RawValue, privacy: &Privacy) -> Option<String> {
             recent.push(privacy.clean(text));
         }
     }
-    clean_json(&mut response, privacy, 0)?;
+    clean_json(&mut response, privacy, 0, false)?;
     let json = serde_json::to_string_pretty(&response).ok()?;
     if json.len() > 256 * 1024 {
         return None;
@@ -331,6 +357,39 @@ mod tests {
         }
         assert!(r.text.contains("`````\n"));
         assert!(r.text.contains("0.4.1"));
+    }
+
+    #[test]
+    fn nested_and_numeric_secrets_stay_out() {
+        let body = json!({
+            "token": ["leak-a"], "password": {"data": "leak-b"}, "accessTokens": [["leak-c"]],
+            "pass_token": 99887766, "keys": ["leak-d", {"note": "kept-a"}], "port": 24681357,
+            "deep": [{"api-key": {"x": ["leak-e"]}}], "Cookie": ["leak-f"],
+            "session": {"width": 1920}, "has_password": true, "frame_rate": 120,
+            "log": ["fine"]
+        });
+        let r = make(
+            Viewer::default(),
+            Snapshot::default(),
+            "24681357",
+            Ok(serde_json::value::to_raw_value(&body).unwrap()),
+        );
+        assert!(r.whole);
+        for secret in ["leak-", "99887766", "24681357"] {
+            assert!(!r.text.contains(secret), "{secret} in {}", r.text);
+        }
+        for kept in ["kept-a", "1920", "\"has_password\": true", "120"] {
+            assert!(r.text.contains(kept), "{kept} not in {}", r.text);
+        }
+    }
+
+    #[test]
+    fn kept_text_loses_every_spelling_of_the_password() {
+        assert_eq!(
+            hide_password("x a b&c a+b%26c a%20b%26c y", "a b&c"),
+            "x <secret> <secret> <secret> y"
+        );
+        assert_eq!(hide_password("nvenc", ""), "nvenc");
     }
 
     #[test]
