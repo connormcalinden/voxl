@@ -308,6 +308,29 @@ async fn remote_clipboard_and_audio_arrive_in_order_even_while_hidden() -> io::R
 }
 
 #[tokio::test]
+async fn clipboard_parts_end_only_with_a_bounded_final_chunk() -> io::Result<()> {
+    let mut client = Client::new(false, LIMIT).await?;
+    let (mut socket, stream) = client.connected(false).await?;
+    for valid in [true, false] {
+        let mut part = vec![0; PART_BYTES + 1];
+        part[0] = CLIPBOARD_PART;
+        send(&mut socket, Message::binary(part)).await;
+        assert_eq!(read(&mut socket).await, Message::text("cc"));
+        let mut last = vec![0; if valid { 2 } else { PART_BYTES + 2 }];
+        last[0] = 4;
+        send(&mut socket, Message::binary(last)).await;
+        if valid {
+            assert!(
+                matches!(client.next().await, Update::Event(Event::ClipboardImage(b)) if b.len() == PART_BYTES + 1)
+            );
+        } else {
+            assert_eq!(client.next().await, Update::End(stream.id));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pinned_websocket_sends_commands_from_other_threads_in_order() -> io::Result<()> {
     let (tls, hash) = trust::test_server();
     let mut client = Client::with_tls(true, LIMIT, Some(hash)).await?;

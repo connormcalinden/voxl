@@ -212,6 +212,15 @@ async fn dial(addr: SocketAddr, cfg: quinn::ClientConfig) -> Option<Link> {
     })
 }
 
+// The configured host can be anywhere. Extra candidates from the server
+// are only for its LAN and VPN interfaces (src/quic/addresses.rs).
+fn alternative(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => v.is_private() || matches!(v.octets(), [100, 64..=127, _, _]),
+        IpAddr::V6(v) => v.is_unique_local(),
+    }
+}
+
 impl Link {
     async fn introduce(&mut self, key: &str) -> Option<()> {
         let (mut tx, mut rx) = self.conn.open_bi().await.ok()?;
@@ -233,10 +242,10 @@ impl Link {
         {
             addresses.extend(resolved.take(4));
         }
-        for s in offer.addrs.iter().take(16) {
+        for s in offer.addrs.iter().take(6) {
             if let Ok(ip) = s.trim_matches(['[', ']']).parse::<IpAddr>() {
                 let addr = SocketAddr::new(ip, offer.port);
-                if !addresses.contains(&addr) && !ip.is_multicast() && !ip.is_unspecified() {
+                if alternative(ip) && !addresses.contains(&addr) {
                     addresses.push(addr)
                 }
             }
@@ -317,6 +326,33 @@ fn provider() -> rustls::crypto::CryptoProvider {
 mod tests {
     use super::*;
     use rcgen::{CertificateParams, KeyPair, date_time_ymd};
+
+    #[test]
+    fn alternative_routes_are_limited_to_the_hosts_private_networks() {
+        for ip in [
+            "192.168.1.1",
+            "10.0.0.2",
+            "100.64.0.1",
+            "100.127.0.1",
+            "fd00::1",
+        ] {
+            assert!(alternative(ip.parse().unwrap()));
+        }
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "169.254.1.1",
+            "100.128.0.1",
+            "192.0.2.1",
+            "::ffff:192.0.2.1",
+            "2001:db8::1",
+            "fe80::1",
+            "255.255.255.255",
+        ] {
+            assert!(!alternative(ip.parse().unwrap()));
+        }
+    }
 
     #[test]
     fn only_the_offered_short_lived_leaf_is_trusted() {

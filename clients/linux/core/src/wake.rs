@@ -121,10 +121,51 @@ pub fn changed(
 }
 
 pub async fn list(client: &FileClient) -> Result<Machines, TransferProblem> {
-    let mut machines: Machines = client.call("GET", "/peers", None).await?;
-    machines.peers.truncate(MAX_PEERS);
+    checked(client.call("GET", "/peers", None).await?)
+}
+
+// Peer edits replace the entire list. Never silently drop entries before a PUT.
+// Bound what goes into GTK and only offer an actual address on Copy MAC Address.
+fn checked(mut machines: Machines) -> Result<Machines, TransferProblem> {
+    let bad = TransferProblem::malformed;
+    if machines.peers.len() > MAX_PEERS {
+        return Err(bad());
+    }
+    let address = |s: &str| {
+        if s.len() > 32 {
+            return Err(bad());
+        }
+        parse_mac(s).map_err(|_| bad())
+    };
+    for peer in &mut machines.peers {
+        if peer.name.is_empty()
+            || peer.name.chars().count() > 64
+            || peer.name.contains(char::is_control)
+            || peer
+                .url
+                .as_ref()
+                .is_some_and(|s| s.len() > 512 || s.contains(char::is_control))
+        {
+            return Err(bad());
+        }
+        peer.mac = address(&peer.mac)?;
+    }
     machines.about.macs.truncate(16);
+    for card in &mut machines.about.macs {
+        if card.name.len() > 512 || card.name.contains(char::is_control) {
+            return Err(bad());
+        }
+        card.mac = address(&card.mac)?;
+    }
     machines.about.warnings.truncate(8);
+    if machines
+        .about
+        .warnings
+        .iter()
+        .any(|s| s.len() > 4096 || s.contains('\0'))
+    {
+        return Err(bad());
+    }
     Ok(machines)
 }
 
@@ -174,6 +215,30 @@ mod tests {
         ] {
             assert!(parse_mac(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn never_edit_a_truncated_list_or_offer_arbitrary_clipboard_data() {
+        let peer = Peer::new("example", "3c22fb019a7e", "").unwrap();
+        let mut list = Machines {
+            peers: vec![peer; MAX_PEERS + 1],
+            about: About::default(),
+        };
+        assert!(checked(list.clone()).is_err());
+        list.peers.truncate(1);
+        list.about.macs.push(Card {
+            name: "eth0".into(),
+            mac: "3c:22:fb:01:9a:7e\nother text".into(),
+            wired: true,
+        });
+        assert!(checked(list.clone()).is_err());
+        list.about.macs[0].mac = "3C22FB019A7E".into();
+        assert_eq!(
+            checked(list.clone()).unwrap().about.macs[0].mac,
+            "3c:22:fb:01:9a:7e"
+        );
+        list.peers[0].name.push('\0');
+        assert!(checked(list).is_err());
     }
 
     #[test]

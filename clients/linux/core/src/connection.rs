@@ -354,9 +354,11 @@ pub(crate) async fn connect(machine: &Machine, password: &str, path: &str) -> Op
     let stream = trust::connect(&machine.url, machine.certificate.as_deref())
         .await
         .ok()?;
+    // Media sockets only ever receive "ready", short ACKs and control frames.
+    let limit = if path == "/ws" { 64 << 20 } else { 256 };
     let config = WebSocketConfig::default()
-        .max_message_size(Some(64 << 20))
-        .max_frame_size(Some(64 << 20));
+        .max_message_size(Some(limit))
+        .max_frame_size(Some(limit));
     let (socket, _) = client_async_with_config(request, stream, Some(config))
         .await
         .ok()?;
@@ -591,7 +593,13 @@ impl Worker {
                                 None
                             }
                             Some(&kind @ (4 | 8)) if !clipboard.is_empty() => {
-                                let mut whole = vec![kind];
+                                if !(2..=PART_BYTES + 1).contains(&data.len())
+                                    || clipboard.len() + data.len() > ClipboardItem::MAX_BYTES + 1
+                                {
+                                    return Ok(());
+                                }
+                                let mut whole = Vec::with_capacity(clipboard.len() + data.len());
+                                whole.push(kind);
                                 whole.append(&mut clipboard);
                                 whole.extend_from_slice(&data[1..]);
                                 ServerMessage::parse_binary(whole.into())

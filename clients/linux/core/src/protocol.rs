@@ -280,7 +280,13 @@ impl ServerMessage {
                     error: String,
                 }
                 let raw: Raw = serde_json::from_str(text).ok()?;
-                Some(Self::DisplayError(raw.error.chars().take(200).collect()))
+                Some(Self::DisplayError(
+                    raw.error
+                        .chars()
+                        .take(200)
+                        .filter(|c| !c.is_control())
+                        .collect(),
+                ))
             }
             "quic" => {
                 #[derive(Deserialize)]
@@ -718,6 +724,14 @@ mod tests {
                 Some(ServerMessage::Microphone(on))
             );
         }
+    }
+
+    #[test]
+    fn display_error_is_safe_for_a_desktop_label() {
+        assert_eq!(
+            ServerMessage::parse_text(r#"{"t":"vdisp","error":"bad\u0000display"}"#),
+            Some(ServerMessage::DisplayError("baddisplay".into()))
+        );
     }
 
     #[test]
