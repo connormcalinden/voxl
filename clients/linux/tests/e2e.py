@@ -145,7 +145,7 @@ def main():
     (config / "machines.json").write_text(json.dumps({
         "version": 1, "machines": [machine], "tabs": [ident], "selected": ident}))
     (config / "settings.json").write_text('{"tray":false,"reopen_tabs":true}')
-    launch(os.getenv("VOXL_CLIENT", "target/debug/voxl-client"))
+    client = launch(os.getenv("VOXL_CLIENT", "target/debug/voxl-client"))
     if not real:
         wait_for("a WebSocket connection", lambda: any(r.get("event") == "connected" for r in records()))
         wait_for("frame acknowledgement", lambda: any("ack_us" in r for r in records()))
@@ -171,6 +171,13 @@ def main():
                 r.get("cmd") == cmd and (args is None or r["args"] == args) for r in records()), 4)
         wait_for("clipboard", lambda: any(r.get("cmd") == "c" and r["bytes"] == 10 for r in records()), 4)
     print("PASS mouse, keyboard, scroll and bidirectional clipboard")
+    # Quit while frames are arriving. SIGTERM in the cleanup below skips driver teardown.
+    sp.run(["voxl-input", "down", "29", "down", "56", "key", "16",
+            "up", "56", "up", "29"], check=True, timeout=4)
+    status = client.wait(timeout=8)
+    if status:
+        sys.exit(f"Client exited with {status} on quit")
+    print("PASS normal shutdown with an active stream")
 
 
 try:

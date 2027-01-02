@@ -401,6 +401,7 @@ fn decoded_desktop() {
         decoder.inbox.lock().no_dmabuf
     );
     window.close();
+    shutdown();
 }
 
 #[test]
@@ -561,4 +562,16 @@ fn a_patch_on_the_socket_cannot_discard_an_earlier_direct_keyframe() {
     decoder.decode(7, recording(ONE).remove(0));
     expect(&received, Command::Ack(1));
     assert_eq!(sink.frames.lock().len(), 1);
+}
+
+#[test]
+fn shutdown_joins_even_with_live_connections_and_recently_closed_tabs() {
+    let (open, first, _) = setup(1);
+    let (closed, second, _) = setup(1);
+    drop(closed);
+    shutdown();
+    assert!(open.wake.is_closed());
+    assert_eq!(Arc::strong_count(&first), 1);
+    assert_eq!(Arc::strong_count(&second), 1);
+    shutdown();
 }

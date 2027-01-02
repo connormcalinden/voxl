@@ -9,7 +9,7 @@ use crate::stats::Stats;
 use codec::Codec;
 use gtk::glib;
 use parking_lot::Mutex;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +28,38 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub struct Decoder {
     inbox: Arc<Mutex<Inbox>>,
     wake: async_channel::Sender<()>,
+}
+
+// Decoders are created on the GTK thread. Keep the join handles there, including
+// workers from recently closed tabs that may still be releasing VAAPI surfaces.
+// A weak sender lets the last connection handle shut down its worker as usual.
+struct Worker {
+    wake: async_channel::WeakSender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+thread_local! {
+    static WORKERS: RefCell<Vec<Worker>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Called after GTK's main loop has stopped. A decoder's thread-local EGL
+/// destructors must finish before the process unloads the NVIDIA driver.
+pub fn shutdown() {
+    let workers = WORKERS.take();
+    for worker in &workers {
+        if let Some(wake) = worker.wake.upgrade() {
+            wake.close();
+        }
+    }
+    join(workers);
+}
+
+fn join(workers: Vec<Worker>) {
+    for worker in workers {
+        if worker.thread.join().is_err() {
+            log::error!("video decoder panicked");
+        }
+    }
 }
 
 enum Job {
@@ -259,10 +291,24 @@ impl Decoder {
         }));
         let (wake, calls) = async_channel::bounded(1);
         let worker = inbox.clone();
-        std::thread::Builder::new()
+        // is_finished can become true before native thread-local destructors
+        // have run. Join even those workers, away from GTK.
+        let finished = WORKERS.with_borrow_mut(|workers| {
+            workers.extract_if(.., |w| w.thread.is_finished()).collect()
+        });
+        let thread = std::thread::Builder::new()
             .name("voxl.decode".into())
-            .spawn(move || run(worker, calls, frames))
+            .spawn(move || {
+                join(finished);
+                run(worker, calls, frames);
+            })
             .expect("video decoder thread");
+        WORKERS.with_borrow_mut(|workers| {
+            workers.push(Worker {
+                wake: wake.downgrade(),
+                thread,
+            });
+        });
         Self { inbox, wake }
     }
 
@@ -330,7 +376,7 @@ fn run(inbox: Arc<Mutex<Inbox>>, calls: async_channel::Receiver<()>, frames: Sha
     let mut assembler = FrameAssembler::new();
     let mut layer: Option<Arc<Layer>> = None;
     while calls.recv_blocking().is_ok() {
-        loop {
+        while !calls.is_closed() {
             let mut q = inbox.lock();
             if generation != q.generation {
                 generation = q.generation;
