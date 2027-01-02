@@ -15,6 +15,8 @@ pub(super) struct Tile {
     name: gtk::Label,
     dot: gtk::Label,
     status: gtk::Label,
+    /// In place of a picture, for a machine without a tab.
+    closed: gtk::Image,
 }
 
 impl Tile {
@@ -25,8 +27,15 @@ impl Tile {
             .overflow(gtk::Overflow::Hidden)
             .vexpand(true)
             .build();
+        let closed = gtk::Image::builder()
+            .icon_name("computer-symbolic")
+            .pixel_size(48)
+            .css_classes(["dim-label"])
+            .visible(false)
+            .build();
         if id.is_some() {
             card.add_overlay(&picture);
+            card.add_overlay(&closed);
         } else {
             let plus = gtk::Image::from_icon_name("list-add-symbolic");
             plus.set_pixel_size(36);
@@ -86,6 +95,7 @@ impl Tile {
             name,
             dot,
             status,
+            closed,
         }
     }
 
@@ -101,6 +111,7 @@ impl Tile {
         {
             self.aspect = f64::from(w) / f64::from(h);
         }
+        self.closed.set_visible(session.is_none());
         let connected = session.is_some_and(|s| s.state() == ConnectionState::Connected);
         let status = Status::of(session.map(Rc::as_ref));
         status.show(&self.dot);
@@ -122,6 +133,21 @@ impl Tile {
         });
         self.picture.set_paintable(paintable.as_ref());
         self.picture.set_opacity(if connected { 1.0 } else { 0.35 });
+    }
+
+    /// For a machine without a tab: whether it can be opened now.
+    pub fn answered(&self, status: Option<Status>) {
+        if self.session.upgrade().is_some() {
+            return;
+        }
+        let status = status.unwrap_or_else(|| Status::of(None));
+        status.show(&self.dot);
+        let text = status.label;
+        self.status.set_label(text);
+        let label = format!("{}, {text}", self.name.label());
+        self.button
+            .update_property(&[gtk::accessible::Property::Label(&label)]);
+        self.button.set_tooltip_text(Some(&label));
     }
 
     pub fn preview(&self, on: bool) {

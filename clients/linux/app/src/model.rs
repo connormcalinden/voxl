@@ -195,7 +195,13 @@ impl AppModel {
     pub fn is_showing_all(&self) -> bool {
         self.showing_all.get()
     }
+    /// Nothing is open, so the overview is where a machine gets chosen.
+    pub fn is_home(&self) -> bool {
+        self.sessions.borrow().is_empty() && !self.library.borrow().machines.is_empty()
+    }
+    /// It stays while nothing is open.
     pub fn set_showing_all(&self, on: bool) {
+        let on = on || self.is_home();
         if self.showing_all.replace(on) != on {
             for s in self.sessions.borrow().values() {
                 s.input.set_enabled(!on);
@@ -210,6 +216,19 @@ impl AppModel {
         if self.showing_files.replace(on) != on {
             self.changed.emit(&ModelChange::Files);
         }
+    }
+
+    /// Starts with every machine to choose from, and connects to none.
+    pub fn start(&self) {
+        {
+            let mut l = self.library.borrow_mut();
+            for id in std::mem::take(&mut l.tabs) {
+                l.close(id);
+            }
+            l.selected = None;
+        }
+        self.changed.emit(&ModelChange::Library);
+        self.set_showing_all(self.is_home());
     }
 
     /// Reopens the tabs of the last launch.
@@ -245,12 +264,16 @@ impl AppModel {
                 return;
             }
         }
+        let home = self.is_home();
         if !open {
             self.start_session(machine);
             self.library.borrow_mut().tabs.push(id);
         }
         self.library.borrow_mut().selected = Some(id);
         self.write();
+        if home {
+            self.set_showing_all(false);
+        }
     }
 
     /// The tab this many places further on, going around at the ends.
@@ -275,6 +298,9 @@ impl AppModel {
             s.stop();
         }
         self.write();
+        if self.is_home() {
+            self.set_showing_all(true);
+        }
     }
 
     pub fn move_tab(&self, id: Uuid, to: usize) {
@@ -371,6 +397,11 @@ impl AppModel {
                 model.write();
             } else if result.is_ok() {
                 model.changed.emit(&ModelChange::Library);
+            }
+            if model.is_home() {
+                model.set_showing_all(true);
+            } else if model.machines().is_empty() {
+                model.set_showing_all(false);
             }
             done(result);
         });

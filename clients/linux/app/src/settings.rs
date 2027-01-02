@@ -20,6 +20,7 @@ pub fn directory() -> PathBuf {
 #[derive(Clone, Serialize)]
 struct Settings {
     tray: bool,
+    reopen_tabs: bool,
     sharpening: BTreeSet<Uuid>,
     #[serde(flatten)]
     session: SessionSettings,
@@ -86,6 +87,7 @@ impl Settings {
         let json = Self::read(directory).unwrap_or_default();
         Self {
             tray: json["tray"].as_bool().unwrap_or(true),
+            reopen_tabs: json["reopen_tabs"].as_bool().unwrap_or(false),
             sharpening: json["sharpening"]
                 .as_array()
                 .into_iter()
@@ -136,6 +138,15 @@ pub fn tray() -> bool {
 
 pub fn set_tray(on: bool) {
     Settings::update(|settings| std::mem::replace(&mut settings.tray, on) != on);
+}
+
+/// Connect to the machines of the last time at start, instead of showing all to choose from.
+pub fn reopen_tabs() -> bool {
+    SETTINGS.lock().reopen_tabs
+}
+
+pub fn set_reopen_tabs(on: bool) {
+    Settings::update(|settings| std::mem::replace(&mut settings.reopen_tabs, on) != on);
 }
 
 pub fn session() -> SessionSettings {

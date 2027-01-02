@@ -24,6 +24,12 @@ GTK 4.14 and libadwaita 1.5, so don't raise those feature versions.
 - Never log or print passwords, clipboard contents or file contents.
 - `cargo fmt`, `cargo clippy --all-targets` without new warnings in your files, `cargo test`.
 
+## Home
+
+The app starts on the overview with no machine open, and closing the last tab goes back there
+(`AppModel::is_home`). Unlike the Mac app, it only reopens the last tabs if the user turns that
+on in the menu (`reopen_tabs`).
+
 ## Shortcuts
 
 Linux has no Command key to keep for the app, and everything typed belongs to the machine. So

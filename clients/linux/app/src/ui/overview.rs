@@ -115,6 +115,18 @@ pub fn overlay(model: &Rc<AppModel>) -> gtk::Widget {
             tiles.clear();
         }
     ));
+    // Closing the window leaves the overview open if there's nothing else to show.
+    panel.connect_map(glib::clone!(
+        #[weak]
+        model,
+        #[weak]
+        tiles,
+        move |panel| {
+            if model.is_showing_all() && !panel.reveals_child() {
+                show(&model, panel, &tiles);
+            }
+        }
+    ));
     panel.connect_child_revealed_notify(glib::clone!(
         #[weak]
         tiles,
@@ -179,6 +191,7 @@ fn show(model: &Rc<AppModel>, panel: &gtk::Revealer, tiles: &Tiles) {
     if open {
         panel.set_reveal_child(true);
         tiles.refresh(model, true);
+        tiles.ask(model);
     } else {
         if !zoom {
             panel.set_reveal_child(false);

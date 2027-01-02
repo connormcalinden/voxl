@@ -144,7 +144,7 @@ def main():
     machine = dict(address, id=ident, name="Test desktop")
     (config / "machines.json").write_text(json.dumps({
         "version": 1, "machines": [machine], "tabs": [ident], "selected": ident}))
-    (config / "settings.json").write_text('{"tray":false}')
+    (config / "settings.json").write_text('{"tray":false,"reopen_tabs":true}')
     launch(os.getenv("VOXL_CLIENT", "target/debug/voxl-client"))
     if not real:
         wait_for("a WebSocket connection", lambda: any(r.get("event") == "connected" for r in records()))

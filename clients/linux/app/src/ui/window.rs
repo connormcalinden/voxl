@@ -82,7 +82,11 @@ struct Windows {
 
 impl Windows {
     fn open(app: &adw::Application, model: Rc<AppModel>) -> Rc<Self> {
-        model.restore();
+        if settings::reopen_tabs() {
+            model.restore();
+        } else {
+            model.start();
+        }
         let main = Window::new(app, &model, None);
         geometry::style(&main.win);
         let windows = Rc::new(Windows {

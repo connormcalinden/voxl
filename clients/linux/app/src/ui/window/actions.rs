@@ -106,6 +106,7 @@ pub(super) fn menu(
 
     let app = gio::Menu::new();
     app.append(Some("Show in System Tray"), Some("win.tray"));
+    app.append(Some("Reopen Tabs at Start"), Some("win.reopen"));
     app.append(Some("Hide voxl"), Some("win.hide"));
     app.append(Some("About voxl"), Some("win.about"));
     app.append(Some("Quit voxl"), Some("app.quit"));
@@ -123,13 +124,16 @@ impl Window {
             "reconnect",
             "remove",
             "tray",
+            "reopen",
             "hide",
             "about",
             "stats",
         ]) {
             let action = match name {
                 "microphone" | "camera" | "keyboard" | "sharpen" | "fullscreen" | "tray"
-                | "stats" => gio::SimpleAction::new_stateful(name, None, &false.to_variant()),
+                | "reopen" | "stats" => {
+                    gio::SimpleAction::new_stateful(name, None, &false.to_variant())
+                }
                 _ => gio::SimpleAction::new(name, None),
             };
             let (this, weak) = (Rc::downgrade(self), Rc::downgrade(windows));
@@ -248,6 +252,7 @@ impl Window {
         );
         set("fullscreen", visible, Some(self.win.is_fullscreen()));
         set("tray", true, Some(settings::tray()));
+        set("reopen", true, Some(settings::reopen_tabs()));
         set("add", true, None);
         set("hide", visible, None);
         set("about", visible, None);
@@ -281,7 +286,7 @@ impl Window {
                 model.select_offset(if name == "next-tab" { 1 } else { -1 });
                 model.set_showing_all(false);
             }
-            "close-tab" if self.machine.is_some() || model.tabs().len() <= 1 => self.win.close(),
+            "close-tab" if self.machine.is_some() || model.tabs().is_empty() => self.win.close(),
             "files" => model.set_showing_files(!model.is_showing_files()),
             "microphone" => match session {
                 Some(s) => model.microphone.toggle(&s),
@@ -305,6 +310,10 @@ impl Window {
             "tray" => {
                 settings::set_tray(!settings::tray());
                 windows.tray.apply();
+                windows.refresh_commands();
+            }
+            "reopen" => {
+                settings::set_reopen_tabs(!settings::reopen_tabs());
                 windows.refresh_commands();
             }
             "hide" => {

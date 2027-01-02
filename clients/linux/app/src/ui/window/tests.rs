@@ -56,6 +56,7 @@ fn selection_visibility_and_window_moves() {
     library.selected = Some(library.tabs[0]);
     store.save(&library).expect("test machines");
     let model = AppModel::new(store, Arc::new(Locked));
+    settings::set_reopen_tabs(true);
     let windows = Windows::open(&app, model.clone());
     let main = &windows.main.win;
     let tabs = model.tabs();
@@ -197,6 +198,28 @@ fn selection_visibility_and_window_moves() {
     assert!(!main.is_visible() && !one.is_visible());
     model.close(two.id);
     wait_for("remaining tab", || main.is_active() && one.is_visible());
+    // Closing the last tab leaves every machine to choose from, with nothing open.
+    let id = one.id;
+    WidgetExt::activate_action(main, "win.close-tab", None).unwrap();
+    wait_for("home", || main.is_visible() && model.is_showing_all());
+    assert!(model.tab_order().is_empty() && model.selected().is_none());
+    let _ = WidgetExt::activate_action(main, "overview.cancel", None);
+    main.set_visible(false);
+    app.activate_action("show", None);
+    wait_for("home again", || {
+        main.is_active() && model.is_showing_all() && GtkWindowExt::focus(main).is_some()
+    });
+    app.activate_action("show-machine", Some(&id.to_string().to_variant()));
+    wait_for("opened from home", || {
+        !model.is_showing_all()
+            && model
+                .selected()
+                .is_some_and(|s| s.id == id && s.is_visible())
+    });
     windows.shutdown();
-    assert!(!one.is_visible());
+    // The next launch connects to nothing by itself.
+    let next = AppModel::new(MachineStore::new(settings::directory()), Arc::new(Locked));
+    assert_eq!(next.tab_order(), [id]);
+    next.start();
+    assert!(next.tab_order().is_empty() && next.selected().is_none() && next.is_showing_all());
 }

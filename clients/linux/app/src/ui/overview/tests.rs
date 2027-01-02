@@ -117,10 +117,8 @@ fn choose_and_cancel() {
     let second = first.next_sibling().unwrap();
     let saved = second.next_sibling().unwrap();
     assert!(first.is_focus());
-    assert_eq!(
-        saved.tooltip_text().as_deref(),
-        Some("Desktop 0, Not Connected")
-    );
+    // Nothing listens there, and asking it needs no password.
+    until(|| saved.tooltip_text().as_deref() == Some("Desktop 0, voxl Not Running"));
     assert!(model.session(c).is_none());
     assert!(!secrets.0.lock().contains(&c));
 
@@ -169,7 +167,7 @@ fn choose_and_cancel() {
             .unwrap()
             .tooltip_text()
             .as_deref(),
-        Some("Desktop 0, Not Connected")
+        Some("Desktop 0, voxl Not Running")
     );
     input("key 108 key 108 key 108 key 108");
     until(|| scroll.vadjustment().value() > 0.0);

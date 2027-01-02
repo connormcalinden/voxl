@@ -199,7 +199,7 @@ impl Tab {
         let app = model.clone();
         expand.connect_clicked(move |_| app.expand(id));
         let app = model.clone();
-        close.connect_clicked(move |button| close_tab(&app, id, button.upcast_ref()));
+        close.connect_clicked(move |_| app.close(id));
         let motion = gtk::EventControllerMotion::new();
         let hover = move |motion: &gtk::EventControllerMotion| {
             let active = motion
@@ -237,7 +237,7 @@ impl Tab {
                 }
                 gdk::BUTTON_MIDDLE => {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
-                    close_tab(&app, id, &widget);
+                    app.close(id);
                 }
                 gdk::BUTTON_SECONDARY => {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -305,17 +305,6 @@ pub(super) fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
 fn select(model: &Rc<AppModel>, id: Uuid) {
     model.select(id);
     model.set_showing_all(false);
-}
-
-fn close_tab(model: &AppModel, id: Uuid, widget: &gtk::Widget) {
-    // The last tab closes its window. Keep it in the library for the next launch.
-    if model.tabs().len() == 1
-        && let Some(window) = widget.root().and_downcast::<gtk::Window>()
-    {
-        window.close();
-    } else {
-        model.close(id);
-    }
 }
 
 fn install_drag(button: &gtk::Button, root: &gtk::Box, model: &Rc<AppModel>, id: Uuid) {
@@ -420,7 +409,7 @@ fn menu(model: &Rc<AppModel>, id: Uuid, root: &gtk::Widget, x: i32, y: i32) {
                         session.retry();
                     }
                 }
-                "close" => close_tab(&app, id, &root),
+                "close" => app.close(id),
                 "others" => {
                     select(&app, id);
                     for other in app.tabs().iter().filter(|s| s.id != id) {

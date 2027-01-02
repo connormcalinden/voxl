@@ -11,9 +11,19 @@ pub(crate) struct Status {
 }
 
 impl Status {
+    /// Not open, and voxl answers.
+    pub const AVAILABLE: Self = Self {
+        label: "Available",
+        color: "#2da44e",
+    };
+
     pub fn of(session: Option<&Session>) -> Self {
+        Self::of_state(&session.map(Session::state).unwrap_or_default())
+    }
+
+    pub fn of_state(state: &ConnectionState) -> Self {
         use ConnectionState::*;
-        let (label, color) = match session.map(Session::state).unwrap_or_default() {
+        let (label, color) = match state {
             Disconnected => ("Not Connected", "#929292"),
             Connecting => ("Connecting…", "#e5b012"),
             Connected => ("Connected", "#2da44e"),

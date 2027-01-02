@@ -1,10 +1,13 @@
 use super::tile::{CAPTION, Tile};
 use crate::model::AppModel;
+use crate::ui::tabs::Status;
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 use uuid::Uuid;
 use voxl_client_core::grid::{Direction, MachineGrid};
+use voxl_client_core::probe;
 
 #[derive(Clone, Copy)]
 struct Zoom {
@@ -25,6 +28,9 @@ mod imp {
         pub(super) pointer: Cell<Option<(f64, f64)>>,
         pub(super) zoom: Cell<Option<Zoom>>,
         pub(super) tick: Cell<Option<gtk::TickCallbackId>>,
+        /// What machines without a tab answered, and which round of questions is the last.
+        pub(super) answers: RefCell<HashMap<Uuid, Status>>,
+        pub(super) round: Cell<u64>,
     }
 
     #[glib::object_subclass]
@@ -293,6 +299,7 @@ impl Tiles {
                 model.session(machine.id).as_ref(),
                 expanded.contains(&machine.id),
             );
+            tile.answered(self.imp().answers.borrow().get(&machine.id).copied());
             items.push(tile);
         }
         items.push(old.remove(&None).unwrap_or_else(|| Tile::new(None, model)));
@@ -325,10 +332,48 @@ impl Tiles {
                 model.session(id).as_ref(),
                 model.expanded().iter().any(|s| s.id == id),
             );
+            tile.answered(self.imp().answers.borrow().get(&id).copied());
             if tile.aspect != aspect {
                 self.queue_resize();
             }
         }
+    }
+
+    /// Asks the machines without a tab whether they answer, and again while the overview is
+    /// open. As in the tray's menu: no password, and nothing that wakes a display.
+    pub fn ask(&self, model: &Rc<AppModel>) {
+        const AGAIN: Duration = Duration::from_secs(10);
+        let round = self.imp().round.get() + 1;
+        self.imp().round.set(round);
+        for machine in model.machines() {
+            if model.session(machine.id).is_some() {
+                continue;
+            }
+            let id = machine.id;
+            let asked = model
+                .runtime()
+                .spawn(async move { probe::problem(&machine).await });
+            let (weak, model) = (self.downgrade(), Rc::downgrade(model));
+            glib::spawn_future_local(async move {
+                let Ok(problem) = asked.await else { return };
+                let (Some(tiles), Some(model)) = (weak.upgrade(), model.upgrade()) else {
+                    return;
+                };
+                let status = problem.map_or(Status::AVAILABLE, |p| Status::of_state(&p));
+                tiles.imp().answers.borrow_mut().insert(id, status);
+                tiles.update(&model, id);
+            });
+        }
+        let (weak, model) = (self.downgrade(), Rc::downgrade(model));
+        glib::timeout_add_local_once(AGAIN, move || {
+            if let (Some(tiles), Some(model)) = (weak.upgrade(), model.upgrade())
+                && tiles.imp().round.get() == round
+                && tiles.is_mapped()
+                && model.is_showing_all()
+            {
+                tiles.ask(&model);
+            }
+        });
     }
 
     pub fn preview(&self, on: bool) {
