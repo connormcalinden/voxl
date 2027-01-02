@@ -195,7 +195,11 @@ fn unpunctuated(t: &Text, start: usize, mut end: usize) -> usize {
 fn value(t: &Text, start: usize) -> usize {
     let end = run(t, start, |c| !c.is_whitespace());
     let mut trimmed = end;
-    while trimmed > start && (quote(t[trimmed - 1]) || unpunctuated(t, start, trimmed) < trimmed) {
+    loop {
+        trimmed = unpunctuated(t, start, trimmed);
+        if trimmed == start || !quote(t[trimmed - 1]) {
+            break;
+        }
         trimmed -= 1;
     }
     if trimmed > start { trimmed } else { end }
@@ -281,13 +285,17 @@ fn secret(t: &Text, i: usize) -> Option<(usize, String)> {
     let spaced = run(t, end, blank);
     if spaced > end && (name == "bearer" || name == "basic") {
         let to = value(t, spaced);
-        // Not "basic login".
-        let coded = t[spaced..to].iter().any(|c| !c.is_ascii_lowercase());
-        return if to - spaced >= 8 && coded {
-            hide(spaced, to)
-        } else {
-            None
-        };
+        // Bearer tokens can be short or entirely lowercase. Leave ordinary
+        // descriptions of Basic authentication alone.
+        if name == "basic"
+            && matches!(
+                lower(&t[spaced..to]).as_str(),
+                "auth" | "authentication" | "login"
+            )
+        {
+            return None;
+        }
+        return hide(spaced, to);
     }
     let whole = name.ends_with("authorization") || name.ends_with("cookie");
     let sure = whole || SECRET.iter().any(|s| name.ends_with(s));
@@ -348,7 +356,8 @@ fn secret(t: &Text, i: usize) -> Option<(usize, String)> {
 }
 
 fn address(t: &Text, i: usize) -> Option<(usize, String)> {
-    if alnum(before(t, i)) {
+    // Don't rescan a whole run of punctuation at each dot.
+    if t[i] == '.' || alnum(before(t, i)) {
         return None;
     }
     mac(t, i).or_else(|| ipv6(t, i)).or_else(|| ipv4(t, i))
@@ -519,11 +528,14 @@ fn home(t: &Text, i: usize) -> Option<(usize, String)> {
     let mut end = i + 1;
     if t[i] != '~' || alnum(prev) || slash(prev) {
         let drive = t[i].is_ascii_alphabetic() && at(t, i + 1) == ':' && !alnum(prev);
+        if !drive && (!slash(t[i]) || slash(prev)) {
+            return None;
+        }
         let root = if drive { i + 2 } else { i };
         let folder = run(t, root, slash);
         let after = run(t, folder, |c| c.is_ascii_alphabetic());
         let user = run(t, after, slash);
-        if folder == root || user == after || (!drive && slash(prev)) {
+        if folder == root || user == after {
             return None;
         }
         let name = text(&t[folder..after]);
@@ -750,6 +762,24 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         serde_json::from_str(&data).unwrap()
+    }
+
+    #[test]
+    fn short_and_lowercase_authorization_values_are_still_credentials() {
+        for s in [
+            "Bearer abcdefgh",
+            "Bearer Ab123",
+            "Basic YTpi",
+            "Basic djpv",
+        ] {
+            let cleaned = redact(s, &[]);
+            assert!(cleaned.ends_with(" <secret>"));
+            assert_eq!(redact(&cleaned, &[]), cleaned);
+        }
+        assert_eq!(
+            redact("basic authentication is on", &[]),
+            "basic authentication is on"
+        );
     }
 
     #[test]
