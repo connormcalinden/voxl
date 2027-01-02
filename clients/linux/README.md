@@ -19,7 +19,7 @@ On Ubuntu 24.04, use
 
 ```sh
 sudo apt install build-essential pkg-config rustup clang libclang-dev libgtk-4-dev \
-    libadwaita-1-dev libavcodec-dev libavutil-dev libopus-dev libpipewire-0.3-dev \
+    libadwaita-1-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev libpipewire-0.3-dev \
     libwayland-dev libegl-dev
 ```
 
