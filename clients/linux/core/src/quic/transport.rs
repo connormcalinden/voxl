@@ -264,44 +264,75 @@ impl Link {
     }
 
     pub(super) async fn next(&mut self) -> Option<(Bytes, bool)> {
+        let mut byte = [0];
         loop {
-            let mut byte = [0];
             tokio::select! {
-                _=self.response.read(&mut byte)=>return None,
-                d=self.conn.read_datagram()=>{
-                    let mut d=d.ok()?;
-                    if d.get_var().ok()==Some(0) && d.len()<=1200 {
-                        return Some((d,false))
+                _ = self.response.read(&mut byte) => return None,
+                d = self.conn.read_datagram() => {
+                    let mut d = d.ok()?;
+                    if d.get_var().ok() == Some(0) && d.len() <= 1200 {
+                        return Some((d, false));
                     }
                 }
-                s=self.conn.accept_uni(), if self.streams.len()<8=>{
-                    let mut s=s.ok()?;
+                s = self.conn.accept_uni(), if self.streams.len() < 8 => {
+                    let read = incoming(s.ok()?);
                     self.streams.push(Box::pin(async move {
-                        let data=async {
-                            match number(&mut s).await? {
-                                0|2|3 => return Some(Incoming::Critical(s)),
-                                0x54 if number(&mut s).await?==0 => (),
-                                _ => return None,
-                            }
-                            // The host resends at most three datagrams this way.
-                            Some(Incoming::Resent(Bytes::from(s.read_to_end(64<<10).await.ok()?)))
-                        };
-                        timeout(Duration::from_secs(3),data).await.ok()?
+                        timeout(Duration::from_secs(3), read).await.ok()?
                     }));
                 }
-                Some(result)=self.streams.next(), if !self.streams.is_empty()=>{
+                Some(result) = self.streams.next(), if !self.streams.is_empty() => {
                     match result {
-                        Some(Incoming::Resent(d)) => return Some((d,true)),
-                        Some(Incoming::Critical(s)) if self.critical.len()<3 => self.critical.push(s),
-                        _=>()
+                        Some(Incoming::Resent(d)) => return Some((d, true)),
+                        Some(Incoming::Critical(s)) if self.critical.len() < 3 => self.critical.push(s),
+                        _ => ()
                     }
                 }
             }
+            // A stream flood or malformed datagrams must not starve the WebSocket.
+            tokio::task::yield_now().await;
         }
+    }
+}
+
+async fn incoming(mut s: RecvStream) -> Option<Incoming> {
+    match number(&mut s).await? {
+        // HTTP/3 control and the two QPACK streams must remain open.
+        0 | 2 | 3 => Some(Incoming::Critical(s)),
+        0x54 if number(&mut s).await? == 0 => {
+            // The host resends at most three datagrams this way.
+            Some(Incoming::Resent(Bytes::from(
+                s.read_to_end(64 << 10).await.ok()?,
+            )))
+        }
+        _ => None,
     }
 }
 
 #[allow(deprecated)]
 fn provider() -> rustls::crypto::CryptoProvider {
     ring::default_provider()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{CertificateParams, KeyPair, date_time_ymd};
+
+    #[test]
+    fn only_the_offered_short_lived_leaf_is_trusted() {
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_767_312_000)); // 2026-01-02
+        let name = ServerName::try_from("unrelated.example").unwrap();
+        let key = KeyPair::generate().unwrap();
+        for (start, end, ok) in [(1, 15, true), (1, 16, false), (3, 4, false)] {
+            let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+            params.not_before = date_time_ymd(2026, 1, start);
+            params.not_after = date_time_ymd(2026, 1, end);
+            let cert = params.self_signed(&key).unwrap();
+            let der = cert.der();
+            let hash = Sha256::digest(der).into();
+            let verify = |pins: Pins| pins.verify_server_cert(der, &[], &name, &[], now).is_ok();
+            assert!(!verify(Pins(vec![[0; 32]])));
+            assert_eq!(verify(Pins(vec![[0; 32], hash])), ok);
+        }
+    }
 }

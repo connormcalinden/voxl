@@ -82,7 +82,7 @@ impl Header {
     pub fn key(self) -> bool {
         self.shape.key
     }
-    pub fn size(self) -> usize {
+    pub fn total(self) -> usize {
         self.shape.total
     }
 }
@@ -249,6 +249,10 @@ impl Lane {
         if s.done || count > k {
             return false;
         }
+        if h.shape.shards() == 1 && h.index == 0 {
+            self.finish(seq, h.key(), Bytes::copy_from_slice(&d[HEAD..]));
+            return true;
+        }
         if g.shards.is_empty() {
             g.shards.resize(k + h.m, None)
         }
@@ -277,5 +281,39 @@ impl Lane {
         bytes.truncate(h.shape.total);
         self.finish(seq, h.key(), bytes.into());
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_and_inconsistent_datagrams_cannot_grow_the_lane() {
+        let mut lane = Lane::new(1024);
+        let mut d = [0; 1200];
+        d[0] = VIDEO;
+        d[11] = 32;
+        d[14..18].copy_from_slice(&(9u32 << 20).to_be_bytes());
+        for seq in 0u32..3000 {
+            d[2..6].copy_from_slice(&seq.to_be_bytes());
+            assert!(!lane.add(Header::read(&d, false).unwrap(), &d));
+            assert!(lane.memory <= MEMORY);
+        }
+        assert!(lane.memory > 0);
+        for len in 0..=HEAD {
+            assert!(Header::read(&d[..len], false).is_none())
+        }
+        d[14..18].fill(255);
+        assert!(Header::read(&d, false).is_none());
+        // A single-shard message still fits and comes out once.
+        d[2..6].copy_from_slice(&3000u32.to_be_bytes());
+        d[11] = 1;
+        d[14..18].copy_from_slice(&1u32.to_be_bytes());
+        let d = &d[..HEAD + 1];
+        let h = Header::read(d, false).unwrap();
+        assert!(lane.add(h, d));
+        assert!(!lane.add(h, d));
+        assert_eq!(lane.take(3000).unwrap().as_ref(), &[0]);
     }
 }

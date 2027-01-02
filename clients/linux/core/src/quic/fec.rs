@@ -95,21 +95,17 @@ pub fn reconstruct(shards: &mut [Option<Vec<u8>>], k: usize) -> bool {
         return false;
     }
     // What the missing shards alone add up to in each parity shard.
-    let sums: Vec<Vec<u8>> = rows
-        .iter()
-        .map(|&row| {
-            let mut sum = shards[row].clone()?;
-            for (j, shard) in shards[..k].iter().enumerate() {
-                if let Some(shard) = shard {
-                    add_scaled(&mut sum, shard, weight(k, row - k, j));
-                }
+    let mut sums = Vec::with_capacity(n);
+    for &row in &rows {
+        let Some(mut sum) = shards[row].take() else {
+            return false;
+        };
+        for (j, shard) in shards[..k].iter().enumerate() {
+            if let Some(shard) = shard {
+                add_scaled(&mut sum, shard, weight(k, row - k, j));
             }
-            Some(sum)
-        })
-        .collect::<Option<_>>()
-        .unwrap_or_default();
-    if sums.len() != n {
-        return false;
+        }
+        sums.push(sum);
     }
     // Gauss-Jordan on [weights | identity]; the right half becomes the inverse.
     let mut m: Vec<Vec<u8>> = (0..n)
@@ -180,7 +176,6 @@ pub mod tests {
         product as u8
     }
 
-    #[allow(dead_code)]
     pub fn weights(k: usize, parity: usize) -> Vec<Vec<u8>> {
         (0..parity)
             .map(|i| (0..k).map(|j| weight(k, i, j)).collect())

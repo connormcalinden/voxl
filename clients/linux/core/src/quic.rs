@@ -20,7 +20,9 @@ pub enum Transport {
     #[default]
     Websocket,
     Quic {
+        /// Percentage of datagrams lost over the most recent second.
         loss_pct: f64,
+        /// Data shards reconstructed since this direct connection opened.
         recovered: u64,
     },
 }
@@ -46,8 +48,13 @@ pub(crate) struct Session {
     behind: Option<u64>,
     nudged: bool,
     checked: u64,
+    samples: [(u64, u64); 10],
+    sample: usize,
+    loss_pct: f64,
     #[cfg(test)]
-    pub(crate) drop_one: bool,
+    drop_one: bool,
+    #[cfg(test)]
+    drop_all: bool,
 }
 
 impl Session {
@@ -68,9 +75,19 @@ impl Session {
             behind: None,
             nudged: false,
             checked: 0,
+            samples: [(0, 0); 10],
+            sample: 0,
+            loss_pct: 0.,
             #[cfg(test)]
             drop_one: false,
+            #[cfg(test)]
+            drop_all: false,
         }
+    }
+    #[cfg(test)]
+    pub fn lose_video(&mut self, all: bool) {
+        self.drop_one = !all;
+        self.drop_all = all;
     }
     fn now(&self) -> u64 {
         self.since.elapsed().as_millis() as u64
@@ -79,10 +96,9 @@ impl Session {
         if self.link.is_none() || self.sent.is_none() {
             return Transport::Websocket;
         }
-        let c = &self.order.totals;
         Transport::Quic {
-            loss_pct: 100. * c.lost as f64 / (c.received + c.lost).max(1) as f64,
-            recovered: c.recovered,
+            loss_pct: self.loss_pct,
+            recovered: self.order.totals.recovered,
         }
     }
     fn send(&mut self, text: &str) {
@@ -134,11 +150,13 @@ impl Session {
         self.behind = None;
         self.nudged = false;
         self.order = Order::default();
+        self.samples.fill((0, 0));
+        self.loss_pct = 0.;
         if tell {
             self.send("qt,0")
         }
     }
-    pub fn failed(&mut self) {
+    fn failed(&mut self) {
         if self.link.is_some() && self.now() > 60000 {
             self.failed_once = false
         }
@@ -194,6 +212,12 @@ impl Session {
     fn check(&mut self, now: u64) {
         let busy = now > self.checked + 300;
         self.checked = now;
+        let c = &self.order.totals;
+        let (received, lost) = self.samples[self.sample];
+        self.samples[self.sample] = (c.received, c.lost);
+        self.sample = (self.sample + 1) % self.samples.len();
+        let lost = c.lost - lost;
+        self.loss_pct = 100. * lost as f64 / (c.received - received + lost).max(1) as f64;
         let Some(sent) = self.sent else { return };
         if self.heard.is_some_and(|h| distance(h, sent) >= 0) {
             self.behind = None;
@@ -237,20 +261,20 @@ impl Session {
         };
         let due = self.order.due().min(self.checked + 100);
         tokio::select! {
-            _=sleep_until(self.since+Duration::from_millis(due))=>{}
-            packet=link.next()=>{
-                let Some((d,resent))=packet else{return self.failed()};
-                if let Some(h)=Header::read(&d,resent) {
+            _ = sleep_until(self.since + Duration::from_millis(due)) => {}
+            packet = link.next() => {
+                let Some((data, resent)) = packet else { return self.failed() };
+                if let Some(h) = Header::read(&data, resent) {
                     #[cfg(test)]
-                    if self.drop_one && h.kind==VIDEO && h.key() && d[10] == 0 && !resent {
-                        self.drop_one=false;
-                        return
+                    if h.kind == VIDEO && (self.drop_all || (self.drop_one && h.key() && data[10] == 0 && !resent)) {
+                        self.drop_one = false;
+                        return;
                     }
-                    if h.kind==VIDEO && self.heard.is_none_or(|high|distance(h.seq,high)>0){
-                        self.heard=Some(h.seq);
-                        self.behind=None;
+                    if h.kind == VIDEO && self.heard.is_none_or(|high| distance(h.seq, high) > 0) {
+                        self.heard = Some(h.seq);
+                        self.behind = None;
                     }
-                    self.order.datagram(h,d,resent,self.now());
+                    self.order.datagram(h, data, resent, self.now());
                 }
             }
         }
@@ -261,3 +285,6 @@ impl Session {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

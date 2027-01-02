@@ -116,7 +116,9 @@ pub struct Connection {
 
 enum Control {
     #[cfg(test)]
-    LoseOne,
+    LoseVideo {
+        all: bool,
+    },
     Start,
     Retry,
     Video(bool),
@@ -560,7 +562,7 @@ impl Worker {
                 _ = &mut overflowed => return Ok(()),
                 input = self.inbox.recv() => match input {
                     #[cfg(test)]
-                    Some(Control::LoseOne) => direct.drop_one = true,
+                    Some(Control::LoseVideo { all }) => direct.lose_video(all),
                     input => self.control(input)?,
                 },
                 _ = &mut write => return Ok(()),
@@ -570,7 +572,7 @@ impl Worker {
                     self.start_preview();
                 }
                 changed = self.wanted.changed() => {
-                    if changed.is_err() {return Err(Interrupt::Stop)}
+                    if changed.is_err() { return Err(Interrupt::Stop); }
                     direct.allow(*self.wanted.borrow_and_update());
                 }
                 _ = direct.next() => {}
@@ -602,16 +604,21 @@ impl Worker {
                     if !matches!(self.stopped.has_changed(), Ok(false)) {
                         return Err(Interrupt::Stop);
                     }
-                    if let Some(message) = parsed {
-                        match &message {
-                            ServerMessage::Hello(_) => direct.hello(),
-                            ServerMessage::QuicOffer(offer) => direct.offer(machine.url.host_str().unwrap_or_default(),offer.clone()),
-                            ServerMessage::QuicEpoch(seq) => direct.epoch(*seq),
-                            ServerMessage::Ping(ping) => direct.ping(ping),
-                            ServerMessage::Video(_) => direct.websocket(),
-                            _ => {}
+                    match parsed {
+                        Some(ServerMessage::QuicOffer(offer)) => {
+                            direct.offer(machine.url.host_str().unwrap_or_default(), offer);
                         }
-                        if !self.receive(message) { return Ok(()); }
+                        Some(ServerMessage::QuicEpoch(seq)) => direct.epoch(seq),
+                        Some(message) => {
+                            match &message {
+                                ServerMessage::Hello(_) => direct.hello(),
+                                ServerMessage::Ping(ping) => direct.ping(ping),
+                                ServerMessage::Video(_) => direct.websocket(),
+                                _ => {}
+                            }
+                            if !self.receive(message) { return Ok(()); }
+                        }
+                        None => {}
                     }
                 }
             }

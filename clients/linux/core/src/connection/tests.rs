@@ -297,7 +297,7 @@ async fn remote_clipboard_and_audio_arrive_in_order_even_while_hidden() -> io::R
     send(&mut socket, Message::text(r#"{"t":"mic","on":false}"#)).await;
     assert!(matches!(client.next().await, Update::Event(Event::ClipboardText(t)) if t == "test"));
     assert!(
-        matches!(client.next().await, Update::Event(Event::ClipboardImage(b)) if b == &b"\x89PNG\r\n\x1a\n"[..])
+        matches!(client.next().await, Update::Event(Event::ClipboardImage(b)) if b == b"\x89PNG\r\n\x1a\n"[..])
     );
     assert_eq!(
         client.next().await,
@@ -576,10 +576,13 @@ async fn real_direct() {
     c.set_video(true);
     c.start();
     let mut began = None;
-    for phase in 0..4 {
+    for phase in 0..5 {
         match phase {
-            1 => {
-                c.control.send(Control::LoseOne).unwrap();
+            // First lose one data shard, then simulate a broken UDP link.
+            1 | 4 => {
+                c.control
+                    .send(Control::LoseVideo { all: phase == 4 })
+                    .unwrap();
                 sleep(Duration::from_millis(100)).await;
                 c.send(Command::Keyframe);
             }
@@ -605,7 +608,8 @@ async fn real_direct() {
                         if parts == p.parts {
                             c.send(Command::Ack(p.frame));
                             if p.keyframe
-                                && (phase == 2) == matches!(c.transport(), Transport::Websocket)
+                                && matches!(phase, 2 | 4)
+                                    == matches!(c.transport(), Transport::Websocket)
                             {
                                 break;
                             }
@@ -617,11 +621,47 @@ async fn real_direct() {
         })
         .await
         .unwrap_or_else(|_| panic!("no complete keyframe in phase {phase}"));
-        sleep(Duration::from_millis(120)).await;
+        sleep(Duration::from_millis(250)).await;
         eprintln!("phase {phase} {:?}", c.transport());
         if phase == 1 {
-            assert!(matches!(c.transport(),Transport::Quic{recovered,..} if recovered>0))
+            assert!(
+                matches!(c.transport(), Transport::Quic { recovered, loss_pct } if recovered > 0 && loss_pct > 0.)
+            )
         }
     }
     c.stop();
+}
+
+#[tokio::test]
+async fn acknowledges_each_whole_frame_once_and_keeps_the_socket_after_a_bad_offer()
+-> io::Result<()> {
+    let mut client = Client::new(true, LIMIT).await?;
+    let (mut socket, _) = client.connected(true).await?;
+    let hello = r#"{"t":"hello","w":640,"h":480,"stripes":[[0,240],[240,240]]}"#;
+    let stream = client.hello(&mut socket, hello).await;
+    send(
+        &mut socket,
+        Message::text(r#"{"t":"quic","port":0,"key":"","hashes":[],"addrs":[]}"#),
+    )
+    .await;
+    assert_eq!(read(&mut socket).await, Message::text("qt,0"));
+    for stripe in [0, 0, 1, 1] {
+        let mut d = [0; 17];
+        d[0] = 1;
+        d[5] = 42;
+        d[10] = stripe;
+        d[11] = 2;
+        d[12] = 2;
+        d[15] = 240 * stripe;
+        send(&mut socket, Message::binary(d.to_vec())).await;
+        assert!(matches!(client.next().await,Update::Video(id,_) if id==stream.id));
+        if stripe == 0 {
+            client.connection.send(Command::ReleaseAll);
+            assert_eq!(read(&mut socket).await, Message::text("r"));
+        }
+    }
+    client.connection.send(Command::ReleaseAll);
+    assert_eq!(read(&mut socket).await, Message::text("g,42"));
+    assert_eq!(read(&mut socket).await, Message::text("r"));
+    Ok(())
 }

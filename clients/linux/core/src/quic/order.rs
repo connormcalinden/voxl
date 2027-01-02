@@ -176,7 +176,7 @@ impl Order {
         self.last = now;
         self.report_at = self.report_at.min(now + 50);
         if h.kind == AUDIO {
-            if h.size() <= 4001 {
+            if h.total() <= 4001 {
                 self.audio(h, &d, now)
             }
             return;
@@ -214,7 +214,6 @@ impl Order {
             self.v.finish(h.seq, h.key(), d.slice(HEAD..));
         } else {
             if ahead >= WINDOW as i32 {
-                v.next = h.seq.wrapping_sub(LOOK_BACK);
                 self.lost = true;
                 self.needs.fill(true);
                 self.key_at = self.key_at.min(now);
@@ -227,7 +226,12 @@ impl Order {
                 v.next = floor;
             }
             v.advance(&mut self.v, h.seq, now);
+            let before = self.v.received;
             let whole = self.v.add(h, &d);
+            // Duplicates cannot keep an incomplete last frame alive indefinitely.
+            if self.v.received == before {
+                return;
+            }
             let slot = self.v.slot(h.seq);
             slot.touched = Some(now);
             self.check_at = self.check_at.min(now + patience);
@@ -299,6 +303,9 @@ impl Order {
             }
             let Some(s) = self.v.peek(v.next) else { return };
             if s.data.is_none() {
+                if s.asked.is_some() {
+                    self.check_at = self.check_at.min(now)
+                }
                 return;
             }
             let key = s.key;
