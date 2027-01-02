@@ -205,12 +205,12 @@ fn value(t: &Text, start: usize) -> usize {
 /// where they end.
 fn files(line: &str) -> String {
     for (start, end) in [("uploaded ", " ("), ("zipping ", ": ")] {
-        if let Some(i) = line.find(start).map(|i| i + start.len()) {
-            if let Some(n) = line[i..].rfind(end) {
-                let path = &line[i..i + n];
-                if path.contains(['/', '\\']) {
-                    return format!("{}<path>{}", &line[..i], &line[i + n..]);
-                }
+        if let Some(i) = line.find(start).map(|i| i + start.len())
+            && let Some(n) = line[i..].rfind(end)
+        {
+            let path = &line[i..i + n];
+            if path.contains(['/', '\\']) {
+                return format!("{}<path>{}", &line[..i], &line[i + n..]);
             }
         }
     }

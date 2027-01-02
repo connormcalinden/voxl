@@ -29,6 +29,7 @@ struct Pending {
     first: f64,
     pipeline: f64,
     missing: usize,
+    seen: u16,
 }
 
 struct Event {
@@ -42,6 +43,7 @@ struct Data {
     second: u64,
     period: Period,
     timing: FrameTiming,
+    last_shown: Option<(f64, SystemTime)>,
     pending: VecDeque<Pending>,
     latest: Snapshot,
     max_rate: u32,
@@ -57,6 +59,7 @@ impl Default for Data {
             second: 0,
             period: Period::default(),
             timing: FrameTiming::default(),
+            last_shown: None,
             pending: VecDeque::new(),
             latest: Snapshot {
                 since: clock(),
@@ -71,7 +74,11 @@ impl Default for Data {
 }
 
 fn clock() -> String {
-    let t = SystemTime::now()
+    utc(SystemTime::now())
+}
+
+fn utc(time: SystemTime) -> String {
+    let t = time
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
@@ -143,20 +150,21 @@ impl Stats {
         let mut d = self.0.lock();
         let connected = *state == ConnectionState::Connected;
         if d.connected != connected {
-            d.latest.since = clock();
             if connected {
                 d.start = Instant::now();
                 d.second = 0;
                 d.period = Period::default();
-                d.latest.history.clear();
-                d.latest.rtt = None;
-                d.latest.dropped = 0;
-                d.latest.encoder = None;
-                d.latest.codec = None;
+                d.latest = Snapshot {
+                    since: clock(),
+                    disconnects: d.latest.disconnects,
+                    ..Snapshot::default()
+                };
             } else {
+                d.latest.since = clock();
                 d.latest.disconnects = d.latest.disconnects.saturating_add(1);
             }
             d.pending.clear();
+            d.last_shown = None;
             d.timing.reset();
             d.connected = connected;
         }
@@ -237,11 +245,15 @@ impl Stats {
                 first: now,
                 pipeline,
                 missing: packet.parts,
+                seen: 0,
             });
         }
         if let Some(p) = d.pending.back_mut()
             && p.missing > 0
+            && packet.stripe < 16
+            && p.seen & (1 << packet.stripe) == 0
         {
+            p.seen |= 1 << packet.stripe;
             p.missing -= 1;
             if p.missing == 0 {
                 d.timing.arrived(id, pipeline, now);
@@ -267,6 +279,7 @@ impl Stats {
         let mut d = self.0.lock();
         let now = d.tick();
         d.timing.shown(frame, now);
+        d.last_shown = Some((now, SystemTime::now()));
     }
     pub fn dropped(&self, updates: u32) {
         let mut d = self.0.lock();
@@ -275,7 +288,7 @@ impl Stats {
 }
 
 pub fn snapshot(session: &Session) -> Snapshot {
-    let (mut s, timing, now) = {
+    let (mut s, timing, now, last_shown) = {
         let mut d = session.stats.0.lock();
         let now = d.tick();
         let mut s = d.latest.clone();
@@ -291,11 +304,19 @@ pub fn snapshot(session: &Session) -> Snapshot {
                 }
             })
             .collect();
-        (s, d.timing.clone(), now)
+        (s, d.timing.clone(), now, d.last_shown)
     };
     s.delay = timing.report(now);
     if let Some(delay) = s.delay {
         s.measured = Some((clock(), delay));
+    } else if let Some((when, at)) = last_shown
+        && let Some(delay) = timing.report(when)
+    {
+        // The desktop may already have been still for a while on opening
+        // settings. Keep the table empty but include the last sample in a report.
+        s.measured = Some((utc(at), delay));
+    }
+    if s.measured.is_some() {
         session.stats.0.lock().latest.measured = s.measured.clone();
     }
     s.state = status(&session.state()).into();
@@ -396,4 +417,95 @@ pub fn overlay(session: &Rc<Session>) -> gtk::Widget {
         ));
     });
     label.upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn multi_stripe_frames_count_once_and_start_delay_at_the_last_stripe() {
+        let stats = Stats::default();
+        stats.state(&ConnectionState::Connected);
+        let mut packet = VideoPacket {
+            keyframe: true,
+            frame: 0,
+            pipeline: 70,
+            stripe: 0,
+            parts: 2,
+            y: 0,
+            payload: Bytes::from_static(&[0, 0, 0, 1, 0x67, 100, 0, 52]),
+        };
+        stats.ping(&Ping {
+            stamp: "1".into(),
+            rtt: Some(4.),
+            encoder: None,
+            microphone_used: None,
+            quic: None,
+        });
+        for id in 0..20 {
+            packet.frame = id;
+            packet.stripe = 0;
+            stats.arrived(&packet);
+            stats.arrived(&packet); // A duplicate is not the whole frame.
+            assert_eq!(stats.0.lock().pending[0].missing, 1);
+            packet.stripe = 1;
+            stats.arrived(&packet);
+            stats.decoded(id);
+            stats.shown(id);
+        }
+        stats.dropped(3);
+        let mut d = stats.0.lock();
+        assert!(d.pending.is_empty());
+        assert_eq!(d.period.frames, 20);
+        assert_eq!(d.period.bytes, 20 * 3 * (16 + 8));
+        assert_eq!(d.latest.codec.as_deref(), Some("avc1.640034"));
+        assert_eq!(d.latest.dropped, 3);
+        assert_eq!(d.timing.report(1.).unwrap().host.p95, 7.);
+        d.start -= Duration::from_secs(1);
+        d.tick();
+        d.tick();
+        assert_eq!(d.latest.fps, 20.);
+        assert_eq!(d.latest.pipeline, Some(7.));
+        assert_eq!(d.latest.history, [4.]);
+    }
+
+    #[test]
+    fn abandoned_frames_history_and_errors_are_bounded() {
+        let stats = Stats::default();
+        stats.state(&ConnectionState::Connected);
+        for frame in 0..1000 {
+            stats.arrived(&VideoPacket {
+                keyframe: false,
+                frame,
+                pipeline: 0,
+                stripe: 0,
+                parts: 1,
+                y: 0,
+                payload: Default::default(),
+            });
+        }
+        {
+            let mut d = stats.0.lock();
+            assert_eq!(d.pending.len(), 256);
+            for i in 0..100 {
+                d.latest.rtt = Some(i as f64);
+                d.start -= Duration::from_secs(1);
+                d.tick();
+                d.note(i.to_string());
+            }
+            assert_eq!(d.latest.history.len(), 30);
+            assert_eq!(d.latest.history[0], 70.);
+            assert_eq!(d.events.len(), 50);
+        }
+        stats.state(&ConnectionState::Reconnecting);
+        stats.state(&ConnectionState::Reconnecting);
+        stats.state(&ConnectionState::Connected);
+        let d = stats.0.lock();
+        assert_eq!(d.latest.disconnects, 1);
+        assert!(d.pending.is_empty());
+        assert!(d.latest.history.is_empty());
+        assert_eq!(d.events[d.events.len() - 2].times, 2);
+    }
 }

@@ -211,7 +211,7 @@ fn connect_copy(
         });
         let (row, button) = (row.downgrade(), button.downgrade());
         glib::spawn_future_local(async move {
-            let result = task.await;
+            let result = task.await.ok().flatten();
             let (Some(row), Some(button)) = (row.upgrade(), button.upgrade()) else {
                 return;
             };
@@ -221,7 +221,7 @@ fn connect_copy(
                 return;
             }
             match result {
-                Ok(report) => {
+                Some(report) => {
                     button.clipboard().set_text(&report.text);
                     row.set_title(if report.whole {
                         "Copied"
@@ -229,7 +229,7 @@ fn connect_copy(
                         "Copied, without the host’s part"
                     });
                 }
-                Err(_) => row.set_title("Couldn’t collect the diagnostics"),
+                None => row.set_title("Couldn’t collect the diagnostics"),
             }
         });
     });

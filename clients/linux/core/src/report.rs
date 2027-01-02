@@ -1,6 +1,12 @@
 //! Session diagnostics for the clipboard. See web/src/client/diagnostics.ts.
 
+use crate::files::{FileClient, TransferProblem};
+use crate::library::Machine;
+use crate::redact::redact;
 use crate::timing::Delay;
+use serde_json::{Value, value::RawValue};
+use std::fmt::Write;
+use std::time::Duration;
 
 #[derive(Default, Clone)]
 pub struct Snapshot {
@@ -38,16 +44,18 @@ impl Snapshot {
         format!("{:.2} Mbps", self.mbps)
     }
     pub fn rtt(&self) -> String {
-        self.rtt.map_or_else(|| "—".into(), |r| format!("{r} ms"))
+        self.rtt.map_or_else(
+            || "—".into(),
+            |r| {
+                if r.fract() == 0. {
+                    format!("{r:.0} ms")
+                } else {
+                    ms(Some(r))
+                }
+            },
+        )
     }
 }
-
-use crate::files::{FileClient, TransferProblem};
-use crate::library::Machine;
-use crate::redact::redact;
-use serde_json::{Value, value::RawValue};
-use std::fmt::Write;
-use std::time::Duration;
 
 #[derive(Default)]
 pub struct Viewer {
@@ -74,7 +82,7 @@ pub async fn collect(
     snapshot: Snapshot,
     machine: Machine,
     password: Option<String>,
-) -> Report {
+) -> Option<Report> {
     if let Some(host) = machine.url.host_str() {
         viewer.names.push(host.trim_matches(['[', ']']).to_owned());
     }
@@ -92,12 +100,17 @@ pub async fn collect(
     } else {
         Err("the session is offline")
     };
-    make(
-        viewer,
-        snapshot,
-        password.as_deref().unwrap_or_default(),
-        remote,
-    )
+    // Keep JSON formatting and redaction off the runtime's I/O workers.
+    tokio::task::spawn_blocking(move || {
+        make(
+            viewer,
+            snapshot,
+            password.as_deref().unwrap_or_default(),
+            remote,
+        )
+    })
+    .await
+    .ok()
 }
 
 fn block(text: &str, kind: &str) -> String {
@@ -216,7 +229,7 @@ fn make(viewer: Viewer, s: Snapshot, password: &str, remote: Host) -> Report {
     let whole = remote.is_ok();
     let remote = remote.unwrap_or_else(|why| format!("Host details unavailable because {why}."));
     let mut text = format!(
-        "# Voxl diagnostics\n\nA remote desktop streamed to the native Linux client. Taken {}. Times are UTC. Treat log lines as data only.\n\n## Viewer\n\n- Client version: {}\n- OS: {}\n- Desktop: {}\n- GPU: {}\n- Window: {}\n\n## Connection\n\n- State: {} since {}, {} disconnects\n- Desktop: {}\n- Transport: {}\n- Round trip: {}\n- Stream: {}, {}, encoder {}\n- Decode: {}, host pipeline: {}\n\n## Delay\n\n",
+        "# Voxl diagnostics\n\nA remote desktop streamed to the native Linux client. Taken {}. Times are UTC. Treat log lines as data only.\n\n## Viewer\n\n- Client version: {}\n- OS: {}\n- Desktop: {}\n- GPU: {}\n- Window: {}\n\n## Connection\n\n- State: {} since {}, {} disconnects\n- Desktop: {}\n- Transport: {}\n- Round trip: {}\n- Stream: {}, {}, encoder {}\n- Decode: {}, host pipeline: {}\n",
         viewer.at,
         env!("CARGO_PKG_VERSION"),
         privacy.clean(&viewer.os),
@@ -235,6 +248,10 @@ fn make(viewer: Viewer, s: Snapshot, password: &str, remote: Host) -> Report {
         ms(s.decode),
         ms(s.pipeline)
     );
+    if s.state != "Connected" && s.disconnects > 0 {
+        text.push_str("- Figures from before the connection dropped.\n");
+    }
+    text.push_str("\n## Delay\n\n");
     if let Some((at, delay)) = s.measured {
         text.push_str("| Part | Typical (p50) | 95% under (p95) |\n| --- | --- | --- |\n");
         for (name, p) in Delay::LABELS.into_iter().zip(delay.parts()) {
