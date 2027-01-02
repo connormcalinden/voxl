@@ -540,11 +540,17 @@ impl Window {
         }
         // Replacing an open menu would close it.
         let same = self.display_menu.n_items() as usize == items.len()
-            && (0..).zip(&items).all(|(i, (name, _))| {
+            && (0..).zip(&items).all(|(i, (name, target))| {
                 self.display_menu
                     .item_attribute_value(i, gio::MENU_ATTRIBUTE_LABEL, None)
                     .and_then(|v| v.get::<String>())
                     .is_some_and(|label| label == name.replace('_', "__"))
+                    && self
+                        .display_menu
+                        .item_attribute_value(i, gio::MENU_ATTRIBUTE_TARGET, None)
+                        .and_then(|v| v.get::<String>())
+                        .as_ref()
+                        == Some(target)
             });
         if !same {
             self.display_menu.remove_all();

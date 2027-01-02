@@ -142,6 +142,11 @@ impl Window {
         let Some(session) = self.session(model).filter(|s| s.is_live()) else {
             return;
         };
+        // A resize made by another client brings a new desktop to everyone.
+        // Fitting this window to that size would send a resize straight back.
+        if session.display.follows_window() {
+            return;
+        }
         let desktop = session.desktop();
         let Some(monitor) = win
             .surface()

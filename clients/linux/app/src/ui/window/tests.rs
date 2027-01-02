@@ -216,10 +216,57 @@ fn selection_visibility_and_window_moves() {
                 .selected()
                 .is_some_and(|s| s.id == id && s.is_visible())
     });
+    // Two hosts (or one reconfigured display) can use the same names with
+    // different IDs. An unchanged label must still get the new action target.
+    let current = model.selected().unwrap();
+    for first in [11, 22] {
+        use voxl_client_core::protocol::{Display, Displays, Hello};
+        current.display.hello(&Hello {
+            displays: Some(Displays {
+                selected: first,
+                available: [first, 33]
+                    .map(|id| Display {
+                        id,
+                        name: "Monitor".into(),
+                    })
+                    .to_vec(),
+                matching: None,
+            }),
+            ..Hello::default()
+        });
+        windows.main.refresh_displays(Some(&current));
+        let target =
+            windows
+                .main
+                .display_menu
+                .item_attribute_value(0, gio::MENU_ATTRIBUTE_TARGET, None);
+        assert_eq!(
+            target.and_then(|v| v.get::<String>()),
+            Some(first.to_string())
+        );
+    }
+    // Neither the settings pages nor the notices should keep a closed tab alive.
+    WidgetExt::activate_action(main, "win.settings", None).unwrap();
+    wait_for("settings", || main.visible_dialog().is_some());
+    let dialog = main.visible_dialog().unwrap().downgrade();
+    main.visible_dialog().unwrap().force_close();
+    wait_for("settings released", || dialog.upgrade().is_none());
+    let closed = Rc::downgrade(&current);
+    drop(current);
+    model.close(id);
+    wait_for("session released", || closed.upgrade().is_none());
+    model.select(id);
     windows.shutdown();
     // The next launch connects to nothing by itself.
     let next = AppModel::new(MachineStore::new(settings::directory()), Arc::new(Locked));
     assert_eq!(next.tab_order(), [id]);
     next.start();
     assert!(next.tab_order().is_empty() && next.selected().is_none() && next.is_showing_all());
+    let home = Window::new(&app, &next, None);
+    home.present();
+    wait_for("first tile focused on launch", || {
+        home.win.is_active()
+            && GtkWindowExt::focus(&home.win).is_some_and(|w| w.has_css_class("voxl-tile"))
+    });
+    home.win.destroy();
 }

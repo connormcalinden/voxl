@@ -226,6 +226,7 @@ impl DisplayControl {
             }
         }
         if !session.is_visible() {
+            self.state.borrow_mut().active = false;
             return;
         }
         let widget = session.view.widget();
@@ -243,10 +244,14 @@ impl DisplayControl {
             let mut state = self.state.borrow_mut();
             // Coming back to this window takes the size from another client that set it since.
             let active = window.is_active();
-            if active && !state.active {
-                state.last = None;
+            if !active {
+                state.active = false;
+                return;
             }
-            state.active = active;
+            if !state.active {
+                state.last = None;
+                state.active = true;
+            }
             if state.seen.replace(view) != Some(view) {
                 return;
             }
@@ -280,6 +285,12 @@ impl DisplayControl {
             state.last = None;
         }
         self.changed.emit(&DisplayChange::Updated);
+    }
+
+    /// Avoid resizing the window in response to a desktop that follows it.
+    pub fn follows_window(&self) -> bool {
+        let state = self.state.borrow();
+        state.wanted || state.hello.resize.is_some()
     }
 
     /// The machine resizes its desktop to this window.
@@ -416,6 +427,22 @@ mod tests {
         assert_eq!(s.next(view(800., 600., 1.), None, now), None);
         let double = s.next(view(800., 600., 1.), Some(200), now);
         assert_eq!(text(double).as_deref(), Some("sz,1600,1200"));
+    }
+
+    #[test]
+    fn only_a_fixed_desktop_should_change_the_window_shape() {
+        let display = DisplayControl::default();
+        display.hello(&Hello {
+            resize: Some(1.),
+            ..Hello::default()
+        });
+        assert!(display.follows_window());
+        display.hello(&mac(1, false));
+        assert!(!display.follows_window());
+        display.match_window();
+        assert!(display.follows_window());
+        display.hello(&mac(9, true));
+        assert!(display.follows_window());
     }
 
     #[test]
