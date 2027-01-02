@@ -52,7 +52,7 @@ impl Device {
                 .label("Share")
                 .valign(gtk::Align::Center)
                 .build(),
-            state: adw::ActionRow::builder().title("Off").build(),
+            state: adw::ActionRow::new(),
         });
         let weak = Rc::downgrade(&this);
         this.chooser.connect_selected_notify(move |row| {
@@ -197,8 +197,11 @@ impl Device {
                 None => "Sharing",
             }
         };
-        self.state.set_title(status);
         self.test.set_visible(owner.is_none());
+        if self.state.title() == status {
+            return testing || sharing;
+        }
+        self.state.set_title(status);
         self.test.set_label(if testing {
             "Stop test"
         } else {
@@ -340,4 +343,104 @@ pub(super) fn page(model: &Rc<AppModel>, session: &Rc<Session>) -> adw::Preferen
         });
     });
     page
+}
+
+#[test]
+#[ignore = "private desktop, fake-server --offers and synthetic PipeWire nodes"]
+fn private_pipewire_tests_stop_on_close_but_shares_continue() {
+    use std::sync::Arc;
+    use voxl_client_core::{
+        connection::Event,
+        library::{Library, Machine, MachineStore},
+        secrets::MemorySecrets,
+    };
+    let root = std::env::var("VOXL_TEST_ROOT").unwrap();
+    assert_eq!(
+        std::env::var("XDG_RUNTIME_DIR").unwrap(),
+        format!("{root}/run")
+    );
+    assert_eq!(std::env::var("HOME").unwrap(), root);
+    let server: serde_json::Value =
+        serde_json::from_str(&std::env::var("VOXL_TEST_SERVER").unwrap()).unwrap();
+    let url = server["url"].as_str().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    let list = camera::sources().unwrap();
+    assert_eq!(list.cameras.len(), 1);
+    assert_eq!(list.cameras[0].0, "voxl-test-camera");
+    assert_eq!(list.microphones.len(), 1);
+    assert_eq!(list.microphones[0].0, "voxl-test-audio");
+    adw::init().unwrap();
+    let store = MachineStore::new(settings::directory());
+    let mut library = Library::default();
+    let id = uuid::Uuid::new_v4();
+    library.machines.push(Machine {
+        id,
+        name: "Synthetic".into(),
+        url: url.parse().unwrap(),
+        certificate: None,
+        os: None,
+    });
+    library.tabs.push(id);
+    store.save(&library).unwrap();
+    let model = AppModel::new(store, Arc::new(MemorySecrets::default()));
+    let context = glib::MainContext::default();
+    context
+        .block_on(glib::future_with_timeout(Duration::from_secs(12), async {
+            model.restore();
+            let s = model.session(id).unwrap();
+            while !s.takes_camera() || !s.takes_microphone() {
+                glib::timeout_future(Duration::from_millis(30)).await
+            }
+            let (c, m) = (&model.camera, &model.microphone);
+            for test in [true, false] {
+                let window = gtk::Window::builder()
+                    .default_width(680)
+                    .default_height(640)
+                    .child(&page(&model, &s))
+                    .build();
+                window.present();
+                glib::timeout_future(Duration::from_millis(250)).await;
+                if test {
+                    c.test(&s);
+                    m.test(&s)
+                } else {
+                    c.toggle(&s);
+                    m.toggle(&s)
+                }
+                glib::timeout_future(Duration::from_millis(750)).await;
+                if test {
+                    assert!(c.testing(id) && m.testing(id));
+                    assert!(c.user().is_none() && m.user().is_none());
+                    let events = std::fs::read_to_string(format!("{root}/server.log")).unwrap();
+                    assert!(!events.contains("\"binary\""));
+                } else {
+                    assert_eq!(c.sending_to(), Some(id));
+                    assert_eq!(m.sending_to(), Some(id));
+                    c.server(
+                        &s,
+                        &Event::Camera {
+                            on: true,
+                            want: true,
+                        },
+                    );
+                }
+                window.close();
+                glib::timeout_future(Duration::from_millis(350)).await;
+                assert!(!c.testing(id) && !m.testing(id));
+            }
+            assert_eq!(c.sending_to(), Some(id));
+            assert_eq!(m.sending_to(), Some(id));
+            use crate::session::MicrophoneLoss;
+            c.lost(&s, MicrophoneLoss::Disconnected);
+            m.lost(&s, MicrophoneLoss::Disconnected);
+            assert!(c.user().is_none() && m.user().is_none());
+            assert!(c.was_sharing(id) && m.was_sharing(id));
+            c.resume(&s);
+            m.resume(&s);
+            assert_eq!(c.user(), Some(id));
+            assert_eq!(m.user(), Some(id));
+            model.close(id);
+            assert!(c.user().is_none() && m.user().is_none());
+        }))
+        .unwrap();
 }

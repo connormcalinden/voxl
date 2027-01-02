@@ -265,7 +265,9 @@ impl Uplink {
     }
 
     pub fn attach(&mut self, machine: Machine, password: String, key: String) {
-        if !self.supported {
+        // There is only one outstanding ticket. Never let unsolicited keys
+        // pile up connection attempts or displace a working route.
+        if !self.supported || self.route.is_some() {
             return;
         }
         let Some(rt) = &self.media.rt else { return };
@@ -330,7 +332,8 @@ impl Uplink {
         let mut request = false;
         let mut failed = false;
         if let Some(r) = &mut self.route {
-            loop {
+            // Bound work on the calling thread even if a peer floods us.
+            for _ in 0..64 {
                 match r.replies.try_recv() {
                     Ok(Reply::Ready) => {
                         r.ready = true;
@@ -341,8 +344,6 @@ impl Uplink {
                         r.queued = r.queued.saturating_sub(len);
                         if r.queued == 0 && r.due.is_none() {
                             r.deadline = None;
-                        } else if self.camera {
-                            r.deadline = Some(now + WAIT)
                         }
                     }
                     Ok(Reply::Ack(at, sent, count)) => {
@@ -421,6 +422,8 @@ impl Uplink {
                 self.request_key(now);
                 return;
             }
+            // The frame in hand may already repair the gap.
+            self.key = false;
             self.blocked = false;
             if queued < 4096 {
                 rate.adapt(now, Signal::Clear)

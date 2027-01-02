@@ -98,12 +98,30 @@ async fn media_falls_back_without_replaying_a_ticket_or_restarting_the_share() {
                 link.poll(Instant::now());
             }
             assert!(link.quality() < 1.);
-            drop(media);
-            while link.route.is_some() {
-                tokio::task::yield_now().await;
-                link.poll(Instant::now());
+            let mut now = Instant::now();
+            if camera {
+                // A writable camera route can still stop returning ACKs. No
+                // watchdog for a partial batch. The sixth packet starts one.
+                for i in 2..=6 {
+                    link.send(payload.clone(), Instant::now());
+                    read(&mut media).await;
+                    while link.route.as_ref().unwrap().queued > 0 {
+                        tokio::task::yield_now().await;
+                        link.poll(Instant::now());
+                    }
+                    assert_eq!(link.route.as_ref().unwrap().due.is_some(), i == 6);
+                }
+                now += WAIT + Duration::from_millis(100);
+                link.poll(now);
+                assert!(link.route.is_none());
+            } else {
+                drop(media);
+                while link.route.is_some() {
+                    tokio::task::yield_now().await;
+                    link.poll(Instant::now());
+                }
             }
-            link.poll(Instant::now() + Duration::from_secs(1));
+            link.poll(now + Duration::from_secs(1));
             assert_eq!(
                 read(&mut main).await,
                 Message::text(if camera { "cr" } else { "vr" })
@@ -115,4 +133,26 @@ async fn media_falls_back_without_replaying_a_ticket_or_restarting_the_share() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn voice_slowdown_pauses_camera_then_recovers_on_a_new_baseline() {
+    let media = Media::default();
+    let mut rate = media.rate.lock();
+    let mut voice = Timing::new();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    voice.voice(&mut rate, start, 15, false);
+    voice.voice(&mut rate, at(100), 950, false);
+    assert!(rate.pause.is_none());
+    voice.voice(&mut rate, at(200), 970, false);
+    assert_eq!(rate.pause, Some(at(1000)));
+    assert!(!rate.healthy && rate.quality < 1.);
+    let reduced = rate.quality;
+    voice.voice(&mut rate, at(1500), 970, false);
+    assert!(rate.healthy);
+    rate.adapt(at(3000), Signal::Clear);
+    assert_eq!(rate.quality, reduced);
+    rate.adapt(at(6000), Signal::Clear);
+    assert!(rate.quality > reduced);
 }

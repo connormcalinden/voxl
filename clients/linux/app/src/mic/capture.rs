@@ -382,3 +382,27 @@ mod tests {
         Ok(())
     }
 }
+
+#[test]
+#[ignore = "private desktop with PipeWire audiotestsrc and policy-only WirePlumber"]
+fn private_pipewire_microphone() {
+    let root = std::env::var("VOXL_TEST_ROOT").unwrap();
+    assert_eq!(
+        std::env::var("XDG_RUNTIME_DIR").unwrap(),
+        format!("{root}/run")
+    );
+    let sources = crate::camera::sources().unwrap();
+    assert_eq!(sources.microphones.len(), 1);
+    assert_eq!(sources.microphones[0].0, "voxl-test-audio");
+    for name in ["voxl-test-audio", "missing"] {
+        let (input, tx, stop) = channel();
+        let level = input.level.clone();
+        let handle = std::thread::spawn(move || run(tx, stop, level, Some(name.into())));
+        if input.packets.recv_blocking().is_err() {
+            panic!("{:?}", handle.join())
+        }
+        assert!(input.level.load(Ordering::Relaxed) > 0);
+        input.stop();
+        handle.join().unwrap().unwrap();
+    }
+}

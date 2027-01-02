@@ -288,3 +288,53 @@ pub fn run(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "private desktop with PipeWire videotestsrc and policy-only WirePlumber"]
+fn private_pipewire_camera() {
+    let root = std::env::var("VOXL_TEST_ROOT").unwrap();
+    assert_eq!(
+        std::env::var("XDG_RUNTIME_DIR").unwrap(),
+        format!("{root}/run")
+    );
+    let sources = super::sources().unwrap();
+    assert_eq!(sources.cameras.len(), 1);
+    assert_eq!(sources.cameras[0].0, "voxl-test-camera");
+    let control = Arc::new(Mutex::new(Control {
+        quality: 1.,
+        ..Control::default()
+    }));
+    let state = control.clone();
+    let (tx, rx) = async_channel::bounded(2);
+    let handle = std::thread::spawn(move || {
+        run(
+            CameraFormat {
+                width: 854,
+                height: 480,
+                fps: 30,
+                flexible: true,
+            },
+            Some("voxl-test-camera".into()),
+            false,
+            state,
+            tx,
+        )
+    });
+    if !matches!(rx.recv_blocking(), Ok(Update::Ready)) {
+        panic!("{:?}", handle.join())
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(rx.is_empty());
+    {
+        let mut state = control.lock();
+        assert!(state.image.take().is_some());
+        state.want = true;
+        state.key = true;
+    }
+    let Update::Frame(bytes, _, _) = rx.recv_blocking().unwrap() else {
+        panic!()
+    };
+    assert_eq!(&bytes[..6], &[0x14, 1, 0, 0, 0, 0]);
+    rx.close();
+    handle.join().unwrap().unwrap();
+}
