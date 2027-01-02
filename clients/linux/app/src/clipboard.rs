@@ -43,6 +43,7 @@ impl ClipboardBridge {
         let ready = enabled && s.is_visible() && s.takes_input();
         let focused = ready && widget.has_focus();
         if !focused {
+            self.applied.set(None);
             self.pastes.cancel();
         }
         // Switching apps leaves the view as the focus of its window. Covering it
@@ -73,7 +74,9 @@ impl ClipboardBridge {
 
     /// The plain text of it came just before.
     pub fn receive_rich(&self, rich: RichText) {
-        if let Some(selection) = self.selection.get()
+        if let Some(session) = self.session.get().and_then(Weak::upgrade)
+            && self.update_focus(&session)
+            && let Some(selection) = self.selection.get()
             && self.applied.take() == Some(selection.count())
         {
             selection.write_rich(rich, &mut self.gate.borrow_mut());
@@ -90,10 +93,11 @@ impl ClipboardBridge {
         self.applied.set(None);
         let focused = self.update_focus(&session);
         let mut gate = self.gate.borrow_mut();
-        if gate.should_apply(&item, focused, false, selection.count(), Instant::now()) {
-            if selection.write(&item, &mut gate) {
-                self.applied.set(Some(selection.count()));
-            }
+        if gate.should_apply(&item, focused, false, selection.count(), Instant::now())
+            && selection.write(&item, &mut gate)
+            && focused
+        {
+            self.applied.set(Some(selection.count()));
         }
     }
 

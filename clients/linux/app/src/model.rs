@@ -3,7 +3,7 @@
 use crate::camera::Camera;
 use crate::mic::Microphone;
 use crate::notify::Notifier;
-use crate::session::{MicrophoneLoss, Session, SessionChange};
+use crate::session::{Session, SessionChange};
 use gtk::{gio, glib};
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
+#[cfg(test)]
 use voxl_client_core::connection::ConnectionState;
 use voxl_client_core::library::{Library, Machine, MachineStore};
 use voxl_client_core::secrets::{SecretError, SecretStore};
@@ -257,6 +258,7 @@ impl AppModel {
             self.library.borrow_mut().selected = first;
         }
         self.changed.emit(&ModelChange::Library);
+        self.set_showing_all(self.is_home());
     }
 
     /// Shows a machine, in a new tab if it isn't open.
@@ -443,21 +445,8 @@ impl AppModel {
             };
             match change {
                 SessionChange::Status => model.changed.emit(&ModelChange::Session(id)),
-                SessionChange::MicrophoneLost(loss) => {
-                    model.microphone.lost(&session, *loss);
-                    // The machine may only have stopped taking the microphone.
-                    let closed = || {
-                        session.state() == ConnectionState::Disconnected
-                            || session.hello().is_some_and(|h| h.camera.is_none())
-                    };
-                    if match loss {
-                        MicrophoneLoss::Disconnected => true,
-                        MicrophoneLoss::Closed => closed(),
-                        MicrophoneLoss::Taken => false,
-                    } {
-                        model.camera.lost(&session, *loss);
-                    }
-                }
+                SessionChange::MicrophoneLost(loss) => model.microphone.lost(&session, *loss),
+                SessionChange::CameraLost(loss) => model.camera.lost(&session, *loss),
                 SessionChange::Server(event) => {
                     model.microphone.server(&session, event);
                     model.camera.server(&session, event);
@@ -646,6 +635,11 @@ mod tests {
             certificate: None,
             os: None,
         });
+        store.save(&library).unwrap();
+        let home = AppModel::new(store.clone(), Arc::new(Locked(send.clone())));
+        home.restore();
+        assert!(home.is_home() && home.is_showing_all());
+        assert!(reads.is_empty());
         library.tabs = vec![id, Uuid::new_v4(), id];
         store.save(&library).unwrap();
         let model = AppModel::new(store, Arc::new(Locked(send)));

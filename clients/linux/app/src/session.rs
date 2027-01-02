@@ -37,6 +37,7 @@ pub enum SessionChange {
     Status,
     Platform(String),
     MicrophoneLost(MicrophoneLoss),
+    CameraLost(MicrophoneLoss),
     /// A camera, media key, ping or display error event: `AppModel` and the settings window
     /// hand it to whoever it's for.
     Server(Event),
@@ -82,7 +83,12 @@ impl Pending {
         if matches!(self.0.back(), Some(Update::Overflow)) {
             return true;
         }
-        if update.clipboard() {
+        if matches!(update, Update::Event(Event::ClipboardRich(_))) {
+            // Rich text supplements the preceding plain copy. GTK must decide
+            // whether to accept that copy first, even in a single dispatch.
+            self.0
+                .retain(|u| !matches!(u, Update::Event(Event::ClipboardRich(_))));
+        } else if update.clipboard() {
             self.0.retain(|u| !u.clipboard());
         } else if update.cursor() {
             self.0.retain(|u| !u.cursor());
@@ -93,7 +99,7 @@ impl Pending {
         let too_large = matches!(&update, Update::Event(Event::Hello(h))
             if h.os.as_ref().is_some_and(|s| s.len() > 256)
                 || h.files.as_ref().is_some_and(|f| f.folder.len() > 65536));
-        // Reserve one slot each for the latest cursor and clipboard in addition
+        // Reserve slots for the latest cursor, ping and clipboard pair in addition
         // to the control events. Neither can displace an accepted transition.
         let full = !update.cursor()
             && !update.clipboard()
@@ -427,6 +433,8 @@ impl Session {
         self.password.take();
         self.changed
             .emit(&SessionChange::MicrophoneLost(MicrophoneLoss::Closed));
+        self.changed
+            .emit(&SessionChange::CameraLost(MicrophoneLoss::Closed));
         self.player.take().set_audible(false);
         self.transfers.stop(None);
         self.input.release_all();
@@ -516,6 +524,8 @@ impl Session {
             self.display.disconnected();
             self.changed
                 .emit(&SessionChange::MicrophoneLost(MicrophoneLoss::Disconnected));
+            self.changed
+                .emit(&SessionChange::CameraLost(MicrophoneLoss::Disconnected));
         }
         self.update();
     }
@@ -543,9 +553,14 @@ impl Session {
                 self.view.set_desktop(hello.width, hello.height);
                 self.transfers.connected(&hello);
                 self.stats.hello(&hello);
+                let (os, mic, camera) = (hello.os.clone(), hello.microphone, hello.camera);
+                // Display listeners read this hello for the new frame rate limit.
+                *self.hello.borrow_mut() = Some(hello.clone());
                 self.display.hello(&hello);
-                let (os, mic) = (hello.os.clone(), hello.microphone);
-                *self.hello.borrow_mut() = Some(hello);
+                if camera.is_none() {
+                    self.changed
+                        .emit(&SessionChange::CameraLost(MicrophoneLoss::Closed));
+                }
                 if !mic {
                     self.changed
                         .emit(&SessionChange::MicrophoneLost(MicrophoneLoss::Closed));
@@ -624,6 +639,24 @@ mod tests {
         s.enter(ConnectionState::Connected);
         s.readiness.borrow_mut().presented(1);
         assert!(s.takes_input() && s.takes_microphone());
+        let lost = Rc::new(Cell::new(false));
+        let check = lost.clone();
+        s.changed.connect(move |change| {
+            if *change == SessionChange::CameraLost(MicrophoneLoss::Closed) {
+                check.set(true);
+            }
+        });
+        hello.camera = Some(voxl_client_core::protocol::CameraFormat {
+            width: 640,
+            height: 480,
+            fps: 30,
+            flexible: false,
+        });
+        s.handle(Update::Event(Event::Hello(hello.clone())));
+        assert!(s.takes_camera() && !lost.get());
+        hello.camera = None;
+        s.handle(Update::Event(Event::Hello(hello.clone())));
+        assert!(lost.get() && s.takes_microphone());
         hello.width = 800;
         hello.os = None;
         hello.microphone = false;
@@ -663,6 +696,32 @@ mod tests {
             Update::Began(7),
             Update::Event(Event::ClipboardImage(image))
         ] if image.as_ref() == b"latest"));
+    }
+
+    #[test]
+    fn rich_clipboard_keeps_its_plain_copy_until_the_next_copy() {
+        let mut pending = Pending::default();
+        pending.push(Update::Event(Event::ClipboardText("one".into())));
+        for _ in 0..100 {
+            pending.push(Update::Event(Event::ClipboardRich(
+                voxl_client_core::protocol::RichText {
+                    text: "one".into(),
+                    html: "<b>one</b>".into(),
+                    png: bytes::Bytes::new(),
+                },
+            )));
+        }
+        assert!(matches!(
+            pending.0.make_contiguous(),
+            [
+                Update::Event(Event::ClipboardText(_)),
+                Update::Event(Event::ClipboardRich(_))
+            ]
+        ));
+        pending.push(Update::Event(Event::ClipboardText("two".into())));
+        assert!(
+            matches!(pending.0.make_contiguous(), [Update::Event(Event::ClipboardText(t))] if t == "two")
+        );
     }
 
     #[test]
