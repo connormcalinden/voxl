@@ -19,6 +19,9 @@ struct Device {
     test: gtk::Button,
     share: gtk::Button,
     state: adw::ActionRow,
+    // A Stop or Cancel click between refreshes must never start capture.
+    shown_testing: Cell<bool>,
+    shown_sharing: Cell<bool>,
 }
 
 impl Device {
@@ -53,6 +56,8 @@ impl Device {
                 .valign(gtk::Align::Center)
                 .build(),
             state: adw::ActionRow::new(),
+            shown_testing: Cell::new(false),
+            shown_sharing: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
         this.chooser.connect_selected_notify(move |row| {
@@ -72,14 +77,18 @@ impl Device {
         let weak = Rc::downgrade(&this);
         this.test.connect_clicked(move |_| {
             if let Some(d) = weak.upgrade() {
-                d.test();
+                if d.shown_testing.get() == d.testing() {
+                    d.test();
+                }
                 d.refresh();
             }
         });
         let weak = Rc::downgrade(&this);
         this.share.connect_clicked(move |_| {
             if let Some(d) = weak.upgrade() {
-                d.toggle();
+                if d.shown_sharing.get() == d.sharing() {
+                    d.toggle();
+                }
                 d.refresh();
             }
         });
@@ -201,6 +210,8 @@ impl Device {
         if self.state.title() == status {
             return testing || sharing;
         }
+        self.shown_testing.set(testing);
+        self.shown_sharing.set(sharing);
         self.state.set_title(status);
         self.test.set_label(if testing {
             "Stop test"
@@ -431,8 +442,20 @@ fn private_pipewire_tests_stop_on_close_but_shares_continue() {
             assert_eq!(c.sending_to(), Some(id));
             assert_eq!(m.sending_to(), Some(id));
             use crate::session::MicrophoneLoss;
+            // The server can end a share between refreshes. Clicking a
+            // still-visible Stop button must never start another one.
+            let page = adw::PreferencesPage::new();
+            let camera = Device::new(&page, &model, &s, true);
+            let mic = Device::new(&page, &model, &s, false);
+            for device in [&camera, &mic] {
+                device.refresh();
+                assert_eq!(device.share.label().as_deref(), Some("Stop"));
+            }
             c.lost(&s, MicrophoneLoss::Disconnected);
             m.lost(&s, MicrophoneLoss::Disconnected);
+            assert!(c.user().is_none() && m.user().is_none());
+            camera.share.emit_clicked();
+            mic.share.emit_clicked();
             assert!(c.user().is_none() && m.user().is_none());
             assert!(c.was_sharing(id) && m.was_sharing(id));
             c.resume(&s);
