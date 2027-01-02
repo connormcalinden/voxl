@@ -86,20 +86,32 @@ pub(super) fn page(model: &Rc<AppModel>, session: &Rc<Session>) -> adw::Preferen
         };
         let s = stats::snapshot(&session);
         status.set_label(&s.state);
-        rtt.set_label(&s.rtt());
-        for (label, value) in values.iter().zip([
-            s.rate(),
-            s.bitrate(),
-            s.resolution,
-            ms(s.decode),
-            ms(s.pipeline),
-            s.dropped.to_string(),
-            s.encoder.unwrap_or_default(),
-            s.transport,
-        ]) {
-            label.set_label(if value.is_empty() { "—" } else { &value });
+        // Only the report keeps figures from before a disconnect.
+        let live = session.state() == voxl_client_core::connection::ConnectionState::Connected;
+        rtt.set_label(&if live { s.rtt() } else { "—".into() });
+        for (i, (label, value)) in values
+            .iter()
+            .zip([
+                s.rate(),
+                s.bitrate(),
+                s.resolution,
+                ms(s.decode),
+                ms(s.pipeline),
+                s.dropped.to_string(),
+                s.encoder.unwrap_or_default(),
+                s.transport,
+            ])
+            .enumerate()
+        {
+            label.set_label(
+                if value.is_empty() || (!live && fields[i] != "Resolution") {
+                    "—"
+                } else {
+                    &value
+                },
+            );
         }
-        samples.replace(s.history);
+        samples.replace(if live { s.history } else { Vec::new() });
         graph.queue_draw();
         for (i, (a, b)) in parts.iter().enumerate() {
             let p = s.delay.map(|d| d.parts()[i]);

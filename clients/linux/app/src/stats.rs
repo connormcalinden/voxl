@@ -157,6 +157,10 @@ impl Stats {
                 d.latest = Snapshot {
                     since: clock(),
                     disconnects: d.latest.disconnects,
+                    // GTK can handle Hello before the connection thread
+                    // announces Connected.
+                    stripes: d.latest.stripes,
+                    resolution: d.latest.resolution.clone(),
                     ..Snapshot::default()
                 };
             } else {
@@ -316,10 +320,8 @@ pub fn snapshot(session: &Session) -> Snapshot {
         // settings. Keep the table empty but include the last sample in a report.
         s.measured = Some((utc(at), delay));
     }
-    if s.measured.is_some() {
-        session.stats.0.lock().latest.measured = s.measured.clone();
-    }
-    s.state = status(&session.state()).into();
+    let state = session.state();
+    s.state = status(&state).into();
     s.transport = match session.connection().map(|c| c.transport()) {
         Some(Transport::Quic {
             loss_pct,
@@ -328,8 +330,16 @@ pub fn snapshot(session: &Session) -> Snapshot {
             format!("QUIC ({loss_pct:.1}% lost, {recovered} recovered)")
         }
         Some(Transport::Websocket) => "WebSocket".into(),
+        None if !s.transport.is_empty() => s.transport,
         None => "—".into(),
     };
+    if state == ConnectionState::Connected {
+        let mut d = session.stats.0.lock();
+        if d.connected {
+            d.latest.measured.clone_from(&s.measured);
+            d.latest.transport.clone_from(&s.transport);
+        }
+    }
     s
 }
 
@@ -399,6 +409,11 @@ pub fn overlay(session: &Rc<Session>) -> gtk::Widget {
         let (Some(session), Some(label)) = (weak.upgrade(), target.upgrade()) else {
             return;
         };
+        if session.state() != ConnectionState::Connected {
+            label.set_opacity(0.);
+            return;
+        }
+        label.set_opacity(1.);
         let mut d = session.stats.0.lock();
         d.tick();
         let s = d.latest.clone();
